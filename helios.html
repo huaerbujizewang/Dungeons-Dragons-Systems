@@ -3909,23 +3909,32 @@
                     continue;
                 }
 
-                if (line.startsWith("*") && !line.startsWith("**") && !line.startsWith("* ")) {
-                    const mottoLines = [];
-                    let current = line;
-                    while (index < lines.length) {
-                        mottoLines.push(current);
-                        if (current.endsWith("*")) break;
-                        index += 1;
-                        current = index < lines.length ? lines[index].trim() : "";
+                const mottoStart = line.match(/^(\*{3}|\*)(?!\*)(\S)/);
+                if (mottoStart) {
+                    const marker = mottoStart[1];
+                    let mottoEnd = index;
+                    let closed = false;
+                    while (mottoEnd < lines.length) {
+                        const current = lines[mottoEnd].trim();
+                        // An unclosed motto must not consume the following section.
+                        if (mottoEnd > index && (/^(#{1,6}\s|\||---$|\[\[)/.test(current) || isMarkdownListLine(current))) break;
+                        if (current.endsWith(marker) && !current.endsWith(`\\${marker}`) &&
+                            (mottoEnd > index || current.length >= marker.length * 2)) {
+                            closed = true;
+                            break;
+                        }
+                        mottoEnd += 1;
                     }
-                    const cleaned = mottoLines.map((mottoLine, mottoIndex) => {
-                        let value = mottoLine;
-                        if (mottoIndex === 0) value = value.replace(/^\*/, "");
-                        if (mottoIndex === mottoLines.length - 1) value = value.replace(/\*$/, "");
-                        return value;
-                    }).filter(Boolean);
-                    html.push(`<p class="nation-motto"><em>${cleaned.map(renderInlineMarkdown).join("<br>")}</em></p>`);
-                    continue;
+                    if (closed) {
+                        const mottoLines = lines.slice(index, mottoEnd + 1).map(value => value.trim());
+                        mottoLines[0] = mottoLines[0].slice(marker.length);
+                        mottoLines[mottoLines.length - 1] = mottoLines[mottoLines.length - 1].slice(0, -marker.length);
+                        const body = mottoLines.filter(Boolean).map(renderInlineMarkdown).join("<br>");
+                        const emphasis = `<em>${body}</em>`;
+                        html.push(`<p class="nation-motto">${marker.length === 3 ? `<strong>${emphasis}</strong>` : emphasis}</p>`);
+                        index = mottoEnd;
+                        continue;
+                    }
                 }
 
                 if (/^(={6,}|_{6,})$/.test(line)) {
@@ -4324,14 +4333,13 @@
         }
 
         function isMarkdownListLine(line) {
-            return /^(\* |•\s*|- \[[ xX]\] |\[[ xX]\] )/.test(line);
+            return /^([*+-] |•\s*|\[[ xX]\] )/.test(line);
         }
 
         function stripMarkdownListMarker(line) {
             return line
-                .replace(/^\* /, "")
+                .replace(/^[*+-] /, "")
                 .replace(/^•\s*/, "")
-                .replace(/^- (\[[ xX]\] )/, "$1")
                 .replace(/^(\[[ xX]\] )/, "$1");
         }
 
@@ -4359,7 +4367,9 @@
         function renderInlineMarkdown(value) {
             return escapeHTML(value)
                 .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, `<img class="inline-portrait" src="$2" alt="$1">`)
+                .replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>")
                 .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+                .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>")
                 .replace(/\[ \]/g, `<span class="checkbox-mark" aria-hidden="true"></span>`)
                 .replace(/\[[xX]\]/g, `<span class="checkbox-mark" aria-hidden="true">✓</span>`);
         }
