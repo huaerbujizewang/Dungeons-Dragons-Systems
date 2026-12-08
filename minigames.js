@@ -33,7 +33,7 @@
             await session.open(discard);
             window.MiniGameSession = { storage: session.adapter };
             const frame = document.createElement('iframe');
-            frame.title = '地牢营造'; frame.src = 'minigames/dungeon-keeper/index.html?v=0.14.6-trail-fix';
+            frame.title = '地牢营造'; frame.src = 'minigames/dungeon-keeper/index.html?v=0.14.6-dragon-balance';
             frame.setAttribute('allow', 'autoplay; fullscreen');
             $('game-host').replaceChildren(frame); $('game-host').hidden = false;
             $('lobby').hidden = true;
