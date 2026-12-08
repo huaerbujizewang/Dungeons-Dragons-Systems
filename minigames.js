@@ -58,7 +58,7 @@
                 const name = document.createElement('strong'); name.textContent = person.name;
                 button.append(name); button.onclick = () => enter(person); $('characters').append(button);
             }
-            $('message').textContent = data?.length ? '选择本次游玩的核心队友' : '这个账号尚无核心队友，请联系 DM 添加后再进入。';
+            $('message').textContent = data?.length ? '选择本次游玩的玩家角色' : '这个账号尚无玩家角色，请联系 DM 添加后再进入。';
         } catch (error) { report(error); }
     }
     $('sync').onclick = async () => {
@@ -73,7 +73,7 @@
             $('game-host').replaceChildren(); $('lobby').hidden = false; $('game-host').hidden = true;
             $('sync').hidden = $('switch').hidden = true; $('identity').textContent = '';
             $('save-status').textContent = ''; character = null; await list();
-        } catch (error) { if (!session.blocked) $('save-status').textContent = '未能保存，暂不切换队友，请重试。'; }
+        } catch (error) { if (!session.blocked) $('save-status').textContent = '未能保存，暂不切换角色，请重试。'; }
         finally { busy = false; }
     };
     $('retry').onclick = () => character ? enter(character) : list();
