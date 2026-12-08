@@ -2046,7 +2046,9 @@
 
   function drawMovementTrail(unit, x, y, radius) {
     const motion = dungeon.movement.get(unit);
-    if (!motion || dungeon.clock - motion.movedAt > .09 || motion.speed < 1.80) return;
+    // Movement state can exist before a unit has actually moved.
+    if (!motion || ![motion.movedAt,motion.speed,motion.angle,x,y,radius].every(Number.isFinite) ||
+        radius <= 0 || dungeon.clock - motion.movedAt > .09 || motion.speed < 1.80) return;
     ctx.save();
     ctx.translate(x,y);
     ctx.rotate(motion.angle);
