@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>地牢营造</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="world.js"></script>
+  <script defer src="bestiary.js"></script>
+  <script defer src="adventurers.js"></script>
+  <script defer src="mainline.js"></script>
+  <script defer src="data.js"></script>
+  <script defer src="spell-catalog.js"></script>
+  <script defer src="spell-effects.js"></script>
+  <script defer src="spells.js"></script>
+  <script defer src="spell-runtime.js"></script>
+  <script defer src="campaign.js"></script>
+  <script defer src="gazette.js"></script>
+  <script defer src="encounters.js"></script>
+  <script defer src="dialogue.js"></script>
+  <script defer src="boss-combat.js"></script>
+  <script defer src="simulation.js"></script>
+  <script defer src="audio.js"></script>
+  <script defer src="game.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◆</span>
+      <h1>地牢营造</h1>
+    </div>
+    <div class="currencies">
+      <div class="currency"><span>金币</span><strong id="gold">140</strong></div>
+      <div class="currency"><span>宝藏价值</span><strong id="treasure">70</strong></div>
+    </div>
+    <nav class="top-actions" aria-label="游戏功能">
+      <button id="effects" type="button" aria-pressed="true" title="音效">音效</button>
+      <button id="music" type="button" aria-pressed="false" title="背景音乐">音乐</button>
+      <button id="upgrade-open" type="button">地牢升级</button>
+      <button id="codex-open" type="button">图鉴</button>
+      <button id="bank-open" type="button" hidden>深渊银行</button>
+      <button id="save-open" type="button">存档</button>
+      <button id="rewind-day" type="button" disabled>回到上一天</button>
+      <button id="menu-open" type="button">主界面</button>
+    </nav>
+  </header>
+
+  <main class="workspace">
+    <aside class="build panel" aria-label="建造">
+      <div class="panel-heading">
+        <h2>布防</h2>
+        <button id="undo" type="button" title="撤销上一步 Ctrl+Z">撤销</button>
+      </div>
+      <nav class="build-tabs" aria-label="布防分类">
+        <button id="tools-tab-intro" type="button" data-build-tab="intro" aria-pressed="false" hidden>开局</button>
+        <button id="tools-tab-monsters" type="button" data-build-tab="monsters" aria-pressed="true">怪物</button>
+        <button id="tools-tab-traps" type="button" data-build-tab="traps" aria-pressed="false">陷阱</button>
+        <button id="tools-tab-buildings" type="button" data-build-tab="buildings" aria-pressed="false">建筑</button>
+      </nav>
+      <p class="capacity-strip" id="capacities"></p>
+      <div class="build-scroll" id="tools"></div>
+    </aside>
+
+    <section class="main-column" aria-label="地牢">
+      <section class="arena panel">
+        <div class="arena-heading">
+          <div class="status"><i></i><strong id="phase">建造阶段</strong><span id="wave">探险 01</span><span id="difficulty-label">简单</span></div>
+          <div class="arena-actions">
+            <button id="guard-patrol" type="button" aria-pressed="false" aria-controls="patrol-toolbar">巡逻</button>
+            <button id="room-toggle" type="button" aria-pressed="true" title="显示房间边界与开口">房间</button>
+            <button id="path-toggle" type="button" aria-pressed="true" title="显示冒险队当前视野、已探查区域和本次目标">探查</button>
+            <button id="pause" type="button" title="空格键 暂停或继续" disabled>暂停</button>
+            <div class="speed" aria-label="战斗速度">
+              <button type="button" data-speed="1" aria-pressed="true">1×</button>
+              <button type="button" data-speed="2" aria-pressed="false">2×</button>
+              <button type="button" data-speed="4" aria-pressed="false">4×</button>
+            </div>
+          </div>
+        </div>
+        <nav id="floor-nav" class="floor-nav" aria-label="地牢楼层"></nav>
+        <div id="patrol-toolbar" class="patrol-toolbar" hidden>
+          <p id="patrol-status" role="status"></p>
+          <div class="patrol-actions">
+            <button id="patrol-save" class="primary" type="button" hidden>保存路线</button>
+            <button id="patrol-undo" type="button" hidden>撤掉末点</button>
+            <button id="patrol-clear" type="button" hidden>清空路线</button>
+            <button id="patrol-cancel" type="button">取消</button>
+          </div>
+        </div>
+        <div class="canvas-frame" id="canvas-frame">
+          <canvas id="map" tabindex="0" aria-label="地牢格子地图，方向键移动光标，回车选择"></canvas>
+        </div>
+        <footer class="arena-footer">
+          <div class="legend" aria-label="地图图例">
+            <span><i class="legend-raider"></i>冒险者</span>
+            <span><i class="legend-monster"></i>怪物</span>
+            <span><i class="legend-trap"></i>陷阱</span>
+            <span><i class="legend-vault"></i>宝库</span>
+          </div>
+          <span class="coordinates" id="coordinates"></span>
+        </footer>
+      </section>
+
+      <section class="journal panel" aria-label="事件记录">
+        <div class="panel-heading"><h2>事件记录</h2><span id="timer">00:00</span></div>
+        <ol id="log"></ol>
+      </section>
+    </section>
+
+    <aside class="right-column" aria-label="探险与单位面板">
+      <button id="gazette-open" class="gazette-strip" aria-haspopup="dialog" type="button" hidden>
+        <span id="gazette-summary"></span><span id="gazette-new" hidden>新刊</span>
+      </button>
+      <section class="panel summary">
+        <div class="panel-heading"><h2 id="expedition-title">下一支队伍</h2></div>
+        <div class="summary-body">
+          <strong id="party-name"></strong>
+          <p id="party-detail"></p>
+          <div class="attraction" id="next-party-track">
+            <div class="attraction-track" aria-hidden="true"><i id="attraction-bar"></i></div>
+            <span id="next-threshold"></span>
+          </div>
+          <p id="guide" class="guide" hidden></p>
+          <button id="start" class="primary" type="button">开启探险 <span aria-hidden="true">→</span></button>
+        </div>
+      </section>
+      <section class="panel inspect" aria-label="查看面板">
+        <div class="panel-heading"><h2>查看面板</h2><button id="inspect-clear" type="button" hidden>清除</button></div>
+        <div id="inspector"></div>
+      </section>
+      <section class="panel stats">
+        <div class="panel-heading"><h2 id="stats-title">累计战报</h2><button id="stats-toggle" type="button">本轮</button></div>
+        <dl id="stats"></dl>
+      </section>
+    </aside>
+  </main>
+
+  <div id="toast" role="status" hidden></div>
+  <dialog id="upgrade-dialog" aria-labelledby="upgrade-title">
+    <div class="dialog-heading">
+      <h2 id="upgrade-title">地牢升级</h2><span id="upgrade-gold"></span>
+      <button data-close="upgrade-dialog" type="button">关闭</button>
+    </div>
+    <div class="dialog-body upgrade-grid" id="upgrade-content"></div>
+    <p class="upgrade-message" id="upgrade-message" role="status"></p>
+  </dialog>
+
+  <dialog id="discovery" aria-labelledby="discovery-title">
+    <div class="dialog-heading"><h2 id="discovery-title">首次遭遇</h2><span id="discovery-count"></span></div>
+    <div id="discovery-body" class="dialog-body"></div>
+    <div class="dialog-footer"><button id="discovery-next" type="button" class="primary">继续</button></div>
+  </dialog>
+  <dialog id="codex" aria-labelledby="codex-title">
+    <div class="dialog-heading"><h2 id="codex-title">地牢图鉴</h2><button data-close="codex" type="button">关闭</button></div>
+    <div id="codex-tabs" class="codex-tabs" aria-label="图鉴分类"></div>
+    <div class="codex-content">
+      <div id="codex-list"></div>
+      <div id="codex-detail"></div>
+    </div>
+  </dialog>
+  <dialog id="save" aria-labelledby="save-title">
+    <div class="dialog-heading"><h2 id="save-title">存档</h2><button data-close="save" type="button">关闭</button></div>
+    <div class="dialog-body">
+      <p id="save-details"></p>
+      <div class="save-actions">
+        <button id="save-now" class="primary" type="button">手动存档</button>
+        <button id="load-now" type="button">读取手动存档</button>
+        <button id="export-save" type="button">导出存档</button>
+        <button type="button" data-import="import-save">导入存档</button>
+        <input id="import-save" type="file" accept=".json,application/json" hidden>
+      </div>
+      <p id="save-status" class="save-status" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="main-menu" aria-labelledby="menu-title">
+    <div class="menu-inner">
+      <section class="menu-content">
+        <h2 id="menu-title">地牢营造</h2>
+        <div id="menu-actions" class="menu-actions">
+          <button id="menu-continue" class="primary" type="button" hidden>继续游戏</button>
+          <button id="menu-new" class="primary" type="button">新建经营</button>
+          <button id="menu-load" type="button">读取存档</button>
+          <button id="menu-sandbox" type="button">进入沙盒</button>
+          <button type="button" data-import="menu-import-save">导入存档</button>
+          <input id="menu-import-save" type="file" accept=".json,application/json" hidden>
+        </div>
+        <form id="new-campaign" class="menu-content-panel" hidden>
+          <label for="campaign-name">存档名称</label>
+          <input id="campaign-name" maxlength="24" autocomplete="off" required>
+          <label for="campaign-difficulty">难度</label>
+          <select id="campaign-difficulty" aria-describedby="difficulty-summary">
+            <option value="easy">简单</option>
+            <option value="normal">普通</option>
+            <option value="hard">困难</option>
+            <option value="extreme">极难</option>
+          </select>
+          <p id="difficulty-summary">基础招募价格与冒险者面板。</p>
+          <div class="save-actions">
+            <button type="submit" class="primary">开始经营</button>
+            <button type="button" data-menu-back>返回</button>
+          </div>
+        </form>
+        <section id="menu-slots" class="menu-content-panel" hidden>
+          <h3>读取存档</h3>
+          <div id="slot-list"></div>
+          <button type="button" data-menu-back>返回</button>
+        </section>
+        <p id="menu-status" class="save-status" role="status"></p>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="story" aria-labelledby="story-speaker">
+    <div class="story-layout">
+      <div class="story-portrait" id="story-portrait" hidden><img id="speaker-art" alt=""></div>
+      <div class="story-content">
+        <h2 id="story-speaker"></h2>
+        <section id="story-reward" class="story-reward" aria-labelledby="story-reward-title" hidden>
+          <h3 id="story-reward-title">首期守约奖励</h3>
+          <p>已免费解锁【地精老大】，并获赠 1 次免费招募机会。</p>
+        </section>
+        <p id="story-line"></p>
+        <button id="story-next" class="primary" type="button">继续</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="first-report" aria-labelledby="first-report-title">
+    <div class="dialog-heading"><h2 id="first-report-title">第一天战报</h2></div>
+    <div class="dialog-body"><dl id="first-report-stats" class="attributes"></dl></div>
+    <div class="dialog-footer"><button id="first-report-close" class="primary" type="button">关闭战报</button></div>
+  </dialog>
+  <dialog id="gazette" aria-labelledby="gazette-title">
+    <div class="dialog-heading"><h2 id="gazette-title">灰石镇小报</h2><button data-close="gazette" type="button">关闭</button></div>
+    <div class="dialog-body">
+      <p id="gazette-edition"></p>
+      <div id="gazette-headlines"></div>
+      <aside id="gazette-ad" aria-label="中缝广告"></aside>
+    </div>
+  </dialog>
+  <dialog id="interest-collection" aria-labelledby="interest-title">
+    <div class="dialog-heading"><h2 id="interest-title">深渊银行</h2></div>
+    <div class="dialog-body">
+      <p>老板，有钱交利息吗？</p>
+      <dl id="interest-stats" class="attributes"></dl>
+      <p id="interest-note" role="status"></p>
+    </div>
+    <div class="dialog-footer">
+      <button id="interest-skip" type="button">不交利息</button>
+      <button id="interest-pay" type="button" class="primary">交利息</button>
+    </div>
+  </dialog>
+  <dialog id="monster-unlock" aria-labelledby="monster-unlock-title">
+    <div class="dialog-heading">
+      <h2 id="monster-unlock-title"></h2><button data-close="monster-unlock" type="button">取消</button>
+    </div>
+    <div class="dialog-body">
+      <p id="monster-unlock-summary"></p>
+      <p id="monster-unlock-balance"></p>
+    </div>
+    <div class="dialog-footer"><button id="monster-unlock-confirm" class="primary" type="button">解锁</button></div>
+  </dialog>
+  <dialog id="debt-ending" aria-labelledby="ending-title">
+    <div class="dialog-heading"><h2 id="ending-title">结局 · 深渊抵债人</h2></div>
+    <div class="story-layout">
+      <div class="story-portrait"><img src="assets/portraits/story/xila-normal.webp" alt="茜拉"></div>
+      <p id="ending-text" class="ending-text"></p>
+    </div>
+    <div class="dialog-footer">
+      <button id="ending-rewind" type="button" disabled>回到上一天</button>
+      <button id="ending-load" type="button">读取存档</button>
+      <button id="ending-restart" type="button" class="primary">重新开局</button>
+    </div>
+    <p id="ending-status" class="save-status" role="status"></p>
+  </dialog>
+  <dialog id="bank" aria-labelledby="bank-title">
+    <div class="dialog-heading"><h2 id="bank-title">深渊银行</h2><button data-close="bank" type="button">关闭</button></div>
+    <div class="dialog-body">
+      <dl id="bank-stats" class="attributes"></dl>
+      <form id="repay-form">
+        <label for="repay-amount">偿还本金</label>
+        <input id="repay-amount" type="number" step="1" min="1" inputmode="numeric" required>
+        <button type="submit" class="primary">还款</button>
+        <button id="repay-max" type="button">用可用余额偿还</button>
+      </form>
+      <p id="bank-status" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="vault-withdraw" aria-labelledby="vault-withdraw-title">
+    <div class="dialog-heading"><h2 id="vault-withdraw-title">从宝库取出金币</h2><button data-close="vault-withdraw" type="button">关闭</button></div>
+    <div class="dialog-body">
+      <p id="vault-withdraw-hint"></p>
+      <form id="vault-withdraw-form">
+        <label for="vault-withdraw-amount">取出金额</label>
+        <input id="vault-withdraw-amount" type="number" step="1" min="1" inputmode="numeric" required>
+        <button type="submit" class="primary">取出</button>
+        <button id="vault-withdraw-all" type="button">全部取出</button>
+      </form>
+      <p id="vault-withdraw-error" role="status" hidden></p>
+    </div>
+  </dialog>
+</body>
+</html>

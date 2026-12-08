@@ -1,0 +1,4001 @@
+"use strict";
+
+const fiveFootReach = 5 / DATA.feetPerTile + 1e-8;
+const deploymentTiles = 8;
+const threatBudget = [50,100,200,400,500,1100];
+const isFireBreath = power => power.shape === "cone" && power.damageType === "火焰";
+
+class Dungeon {
+  constructor(onEvent, sandbox = false, snapshot = null, newCampaign = false, difficulty = "easy") {
+    this.onEvent = onEvent;
+    this.sandbox = sandbox;
+    Object.assign(this, structuredClone(DATA.start), {
+      units: [], trapStates: [], pending: [], effects: [], shots: [], history: [], log: [],
+      raid: null, lastRaid: null, clock: 0, nextId: 1
+    });
+    snapshot = WORLD.migrate(snapshot);
+    if (snapshot) Object.assign(this, snapshot);
+    this.difficulty = this.difficulty ?? difficulty;
+    if (!Object.hasOwn(DATA.difficulties,this.difficulty)) this.difficulty = "easy";
+    this.progress ??= WORLD.fresh();
+    this.specialRoster ??= {};
+    this.specialWait ??= {};
+    this.newsQueue ??= [];
+    this.expeditionDay ??= this.total.raids + 1;
+    if (this.total.captured || this.lastRaid?.captured) {
+      delete this.total.captured;
+      if (this.lastRaid) delete this.lastRaid.captured;
+      for (const entry of this.log) entry.text = entry.text.replace(/，被俘 \d+ 人(?=。守军与机关已恢复。)/, "");
+    }
+    this.encounterSeed ??= Math.floor(Math.random() * 4294967296);
+    if (newCampaign) {
+      this.gold = 100;
+      this.placements = [];
+      this.campaign = CAMPAIGN.create();
+    }
+    if (this.campaign) this.campaign.mainline ??= MAINLINE.fresh();
+    if (this.campaign?.collection?.week === 1 && this.campaign.collection.phase === "paid") {
+      this.grantRecruitReward(1);
+      delete this.campaign.collection;
+    }
+    this.guardFloor = null;
+    this.movement = new WeakMap();
+    this.finishTargets = new Map();
+    this.safetyWake = new WeakMap();
+    this.checkFinishingAt = 0;
+    this.contacts = new Map(snapshot?.contacts);
+    this.visibleCells = new Set();
+    this.rooms ??= DATA.starterRooms(this.tiles);
+    this.nextRoomId ??= Math.max(0, ...this.rooms.map(room => room.id)) + 1;
+    this.normalizeRooms();
+    if (this.raid) {
+      if (this.units.some(unit => this.downed(unit))) delete this.raid.finishedAt;
+      if (this.raid.boss == null) this.clearSpeech();
+      else this.restoreBossBubbles();
+      this.raid.search.planAt = 0;
+      this.raid.search.observeAt = 0;
+      for (const unit of this.units) {
+        if (unit.vexTarget != null && unit.vexUntil > this.clock && !unit.vex) {
+          unit.vex = { [unit.vexTarget]: unit.vexUntil };
+        }
+        if (this.openingDay && unit.faction === "raiders" && DATA.openingParty.party.includes(unit.type)) {
+          const hp = this.unitStats(unit.faction,unit.type,unit.level).hp;
+          if (unit.maxHp > hp) {
+            if (unit.hp > 0) unit.hp = Math.max(1,unit.hp - (unit.maxHp - hp));
+            unit.maxHp = hp;
+          }
+        }
+        if (unit.swing && unit.hp > 0) this.showSwing(unit);
+        if (unit.faction !== "monsters" || unit.hp <= 0) continue;
+        if (this.entryProtected(unit.home)) unit.hp = 0;
+        else if (this.entryProtected(this.cellAt(unit.x, unit.y))) {
+          Object.assign(unit, this.point(unit.home), { step: null, target: null });
+        }
+      }
+    }
+  }
+
+  roomAt(cell) {
+    return this.roomIndex.get(cell);
+  }
+
+  closedRoomAt(cell) {
+    const room = this.roomAt(cell);
+    return room?.enclosed ? room : null;
+  }
+
+  roomBoundary(cells) {
+    const interior = new Set(cells);
+    const openings = new Set();
+    const doors = new Set();
+    for (const cell of cells) {
+      for (const neighbor of this.adjacent(cell)) {
+        if (interior.has(neighbor)) continue;
+        if (WORLD.walkable(this.tiles[neighbor]) && this.tiles[neighbor] !== 2) openings.add(neighbor);
+        if (this.tiles[neighbor] === 2 && this.adjacent(neighbor).some(cell =>
+          WORLD.walkable(this.tiles[cell]) && this.tiles[cell] !== 2 && !interior.has(cell))) doors.add(neighbor);
+      }
+    }
+    return { enclosed: openings.size === 0 && doors.size > 0, openings: [...openings], doors: [...doors] };
+  }
+
+  normalizeRooms() {
+    const distinct = new Set();
+    const rooms = [];
+    let roomNumber = 1;
+    for (const room of this.rooms) {
+      const automatic = room.automatic ?? /^房间 \d+(?: · \d+)*$/.test(room.name);
+      const unvisited = new Set(room.cells.filter(cell => WORLD.walkable(this.tiles[cell]) && this.tiles[cell] !== 2 && !distinct.has(cell)));
+      let part = 0;
+      while (unvisited.size) {
+        const first = unvisited.values().next().value;
+        const cells = [first];
+        unvisited.delete(first);
+        for (let index = 0; index < cells.length; index++) {
+          const cell = cells[index];
+          distinct.add(cell);
+          for (const edge of this.adjacent(cell)) {
+            if (unvisited.delete(edge)) cells.push(edge);
+          }
+        }
+        rooms.push({
+          id: part ? this.nextRoomId++ : room.id,
+          name: automatic ? "房间 " + roomNumber++ : part ? room.name.slice(0, 14) + " · " + (part + 1) : room.name,
+          automatic, cells, ...this.roomBoundary(cells)
+        });
+        part++;
+      }
+    }
+    this.rooms = rooms;
+    this.roomIndex = new Map(rooms.flatMap(room => room.cells.map(cell => [cell, room])));
+  }
+
+  planCells(area) {
+    const cells = [];
+    for (let y = area.top; y <= area.bottom; y++) {
+      for (let x = area.left; x <= area.right; x++) {
+        const cell = this.cell(x, y);
+        if (WORLD.walkable(this.tiles[cell]) && this.tiles[cell] !== 2) cells.push(cell);
+      }
+    }
+    if (!cells.length) return false;
+    const planned = new Set(cells);
+    for (const room of this.rooms) room.cells = room.cells.filter(cell => !planned.has(cell));
+    const id = this.nextRoomId++;
+    this.rooms.push({ id, name: "房间 " + id, automatic:true, cells });
+    return true;
+  }
+
+  editRoom(id, name) {
+    if (this.campaign?.collection) return "请先处理当前账单。";
+    if (this.raid) return "探险期间不可改建。";
+    const room = this.rooms.find(entry => entry.id === id);
+    if (!room) return "找不到这间房。";
+    const old = this.buildingState();
+    if (name === null) this.rooms = this.rooms.filter(entry => entry.id !== id);
+    else {
+      const label = name.trim();
+      if (!label || label.length > 18) return "房间名称需要 1 至 18 个字。";
+      if (label === room.name) return null;
+      room.name = label;
+      room.automatic = false;
+    }
+    this.commitBuild(old, "plan");
+    return null;
+  }
+
+  reliefAvailable() {
+    return !this.sandbox && !this.giftRemaining("arrows") && this.gold < DATA.traps.arrows.cost && !this.placements.some(entry =>
+      (DATA.traps[entry.type] || DATA.monsters[entry.type]) && !this.entryProtected(entry.cell));
+  }
+
+  get treasure() {
+    return this.vaults.reduce((total, vault) => total + vault.value, 0);
+  }
+
+  vaultAt(cell) {
+    return this.vaults.find(vault => vault.cell === cell);
+  }
+
+  cell(x, y) {
+    return y * DATA.width + x;
+  }
+
+  point(cell) {
+    return { x: cell % DATA.width + 0.5, y: Math.floor(cell / DATA.width) + 0.5 };
+  }
+
+  rectangle(a, b) {
+    const x = [a % DATA.width, b % DATA.width].sort((first, second) => first - second);
+    const y = [Math.floor(a / DATA.width), Math.floor(b / DATA.width)].sort((first, second) => first - second);
+    return { left: x[0], right: x[1], top: y[0], bottom: y[1] };
+  }
+
+  cellAt(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) ||
+        x < 0 || y < 0 || x >= DATA.width || y >= DATA.height) return -1;
+    return this.cell(Math.floor(x), Math.floor(y));
+  }
+
+  adjacent(cell) {
+    const x = cell % DATA.width;
+    const y = Math.floor(cell / DATA.width);
+    const result = [];
+    if (x > 0) result.push(cell - 1);
+    if (x < DATA.width - 1) result.push(cell + 1);
+    if (y > 0) result.push(cell - DATA.width);
+    if (y < DATA.height - 1) result.push(cell + DATA.width);
+    return result;
+  }
+
+  dimensions(floor) {
+    return WORLD.dimensions[this.progress.floors[floor]];
+  }
+
+  stairAt(cell) {
+    for (const [upper, lower] of this.progress.stairs) {
+      if (upper === cell) return lower;
+      if (lower === cell) return upper;
+    }
+    return null;
+  }
+
+  neighbors(cell, tiles = this.tiles) {
+    const neighbors = this.adjacent(cell).filter(next => WORLD.walkable(tiles[next]));
+    const stair = this.stairAt(cell);
+    if (stair != null && WORLD.walkable(tiles[stair])) neighbors.push(stair);
+    return neighbors;
+  }
+
+  groundCell(cell) {
+    if (!Number.isInteger(cell) || cell < 0 || cell >= this.tiles.length) return false;
+    const floor = WORLD.floorOf(cell);
+    const dimensions = this.dimensions(floor);
+    if (!dimensions) return false;
+    const [width, height] = dimensions;
+    const column = cell % WORLD.width;
+    const row = Math.floor(cell / WORLD.width) % WORLD.stride;
+    return column > 0 && column < width - 1 && row > 0 && row < height - 1;
+  }
+
+  availableTool(key) {
+    const monster = WORLD.packFor(WORLD.monsterPacks, key);
+    const trap = WORLD.packFor(WORLD.trapPacks, key);
+    return (!monster || this.progress.owned.includes(monster)) &&
+      (!trap || trap === "basic" || this.progress.owned.includes(trap));
+  }
+
+  capacityUsed() {
+    const used = [0,0,0,0];
+    for (const entry of this.placements) {
+      const monster = DATA.monsters[entry.type];
+      if (monster) used[monster.size === "large" ? 1 : monster.size === "huge" ? 2 : 0]++;
+      else if (DATA.traps[entry.type]) used[3]++;
+    }
+    return used;
+  }
+
+  upgradePrice(kind, id) {
+    if (kind === "expand") return WORLD.expansion[this.progress.floors[id]];
+    if (kind === "floor") return id === this.progress.floors.length && this.progress.floors[id - 1] === 3 ? WORLD.floors[id] : undefined;
+    if (kind === "population") return WORLD.populationCost[this.progress.population];
+    if (kind === "monsterPack") return !this.progress.owned.includes(id) ? WORLD.monsterPacks[id]?.cost : undefined;
+    if (kind === "trapPack") return id !== "basic" && !this.progress.owned.includes(id) ? WORLD.trapPacks[id]?.cost : undefined;
+    if (kind === "trapRank" && (id === "basic" || this.progress.owned.includes(id))) {
+      return WORLD.trapPacks[id]?.upgrade[(this.progress.trapRanks[id] ?? 1) - 1];
+    }
+  }
+
+  buyUpgrade(kind, id) {
+    if (this.raid || this.campaign?.collection) return "当前不能升级。";
+    const price = this.upgradePrice(kind, id);
+    if (!Number.isSafeInteger(price)) return "此升级尚不可用或已达上限。";
+    if (!this.sandbox && this.gold < price) return "金币不足。";
+    if (kind === "floor") {
+      const busy = new Set([...this.placements.flatMap(entry=>this.footprint(entry.cell,
+        this.unitSpan(DATA.monsters[entry.type]))), ...this.vaults.map(vault => vault.cell),
+        ...this.progress.stairs.flat()]);
+      const upper = this.tiles.findLastIndex((tile, cell) => tile === 1 && WORLD.floorOf(cell) === id - 1 &&
+        !busy.has(cell) && !this.entryProtected(cell) && this.route(DATA.entrance, cell) !== null);
+      if (upper < 0) return "上一层需要一个与入口连通的空地板来安置楼梯。";
+      const offset = id * WORLD.stride;
+      for (let y = 5; y <= 11; y++) for (let x = 2; x <= 10; x++) this.tiles[this.cell(x, y + offset)] = 1;
+      this.progress.stairs.push([upper, this.cell(3, offset + 8)]);
+      this.progress.floors.push(0);
+    } else if (kind === "expand") this.progress.floors[id]++;
+    else if (kind === "population") this.progress.population++;
+    else if (kind === "monsterPack" || kind === "trapPack") this.progress.owned.push(id);
+    else this.progress.trapRanks[id] = (this.progress.trapRanks[id] ?? 1) + 1;
+    if (!this.sandbox) this.gold -= price;
+    this.guardFloor = null;
+    this.history = [];
+    this.onEvent("campaign");
+    return null;
+  }
+
+  trapStats(type) {
+    const base = DATA.traps[type];
+    const id = WORLD.packFor(WORLD.trapPacks, type) ?? "basic";
+    const rank = this.progress.trapRanks[id] ?? 1;
+    const control = !base.dice?.[0];
+    return { ...base, rank, dc: base.dc == null ? undefined : base.dc + (control ? rank - 1 : Number(rank === 3)),
+      toHit: base.toHit == null ? undefined : base.toHit + Number(rank === 3),
+      escapeDC: base.escapeDC == null ? undefined : base.escapeDC + rank - 1,
+      dice: control ? base.dice : [base.dice[0], base.dice[1], base.dice[2] + rank - 1] };
+  }
+
+  entryProtected(cell) {
+    if (cell < 0 || cell >= this.tiles.length) return false;
+    if (WORLD.floorOf(cell) !== 0) return false;
+    const x = Math.abs(cell % DATA.width - DATA.entrance % DATA.width);
+    const y = Math.abs(Math.floor(cell / DATA.width) - Math.floor(DATA.entrance / DATA.width));
+    return Math.max(x, y) <= DATA.entranceBuffer;
+  }
+
+  guardTerrain() {
+    if (!this.guardFloor) this.guardFloor = this.tiles.map((tile, cell) => this.entryProtected(cell) ? 0 : tile);
+    return this.guardFloor;
+  }
+
+  route(from, to, occupied = null, tiles = this.tiles, unit = null) {
+    if (from === to) return [];
+    if (!WORLD.walkable(tiles[from]) || !WORLD.walkable(tiles[to])) return null;
+    for (const { cell, previous } of this.reachableCells(from,occupied,tiles,unit,to)) {
+      if (cell !== to) continue;
+      const path = [];
+      for (let step = to; step !== from; step = previous[step]) path.push(step);
+      return path.reverse();
+    }
+    return null;
+  }
+
+  *reachableCells(from, occupied, tiles, unit, destination = null) {
+    const stats = unit && DATA.groups[unit.faction][unit.type];
+    const span = this.unitSpan(stats);
+    const previous = new Int16Array(this.tiles.length).fill(-1);
+    const costs = new Int32Array(this.tiles.length).fill(-1);
+    const buckets = [[from]];
+    costs[from] = 0;
+    for (let cost = 0; cost < buckets.length; cost++) {
+      for (const cell of buckets[cost] ?? []) {
+        if (costs[cell] !== cost) continue;
+        yield {cell,cost,previous};
+        for (const next of this.neighbors(cell, tiles)) {
+          if (next !== destination && occupied?.has(next)) continue;
+          if (span > 1 && !this.fitsAt(next,span,tiles)) continue;
+          const water = stats && tiles[next] === 6;
+          const terrainCost = water ? stats.swim ? Math.max(1, Math.round(4 * stats.speed / stats.swim)) : 8 : 4;
+          const nextCost = cost + terrainCost;
+          if (costs[next] !== -1 && costs[next] <= nextCost) continue;
+          costs[next] = nextCost;
+          previous[next] = cell;
+          (buckets[nextCost] ??= []).push(next);
+        }
+      }
+    }
+  }
+
+  unitSpan(stats) {
+    return stats?.size === "huge" ? 3 : stats?.size === "large" ? 2 : 1;
+  }
+
+  footprint(cell,span) {
+    if (cell < 0 || cell%DATA.width+span > DATA.width ||
+        WORLD.floorOf(cell) !== WORLD.floorOf(cell + (span-1)*DATA.width)) return [];
+    const cells = [];
+    for (let y=0; y<span; y++) for (let x=0; x<span; x++) cells.push(cell+y*DATA.width+x);
+    return cells;
+  }
+
+  fitsAt(cell,span,tiles=this.tiles) {
+    const footprint = this.footprint(cell,span);
+    return footprint.length === span*span && footprint.every(point=>WORLD.walkable(tiles[point]));
+  }
+
+  squeezing(unit) {
+    const span = this.unitSpan(DATA.groups[unit.faction][unit.type]);
+    return span > 1 && !this.fitsAt(this.cellAt(unit.x,unit.y),span);
+  }
+
+  deploymentArea(cell, tiles=this.tiles, closed=this.closedRoomAt(cell)) {
+    if (closed) return new Set(closed.cells.filter(point=>WORLD.walkable(tiles[point]) && !this.entryProtected(point)));
+    const queue = [cell];
+    const cells = new Set(queue);
+    for (let index=0; index<queue.length; index++) for (const next of this.adjacent(queue[index])) {
+      if (tiles[next] === 2 || !WORLD.walkable(tiles[next]) || cells.has(next)) continue;
+      cells.add(next);
+      queue.push(next);
+    }
+    return new Set([...cells].filter(point=>!this.entryProtected(point)));
+  }
+
+  roomDeployment(cell) {
+    const area = this.deploymentArea(cell);
+    const used = this.placements.filter(entry=>DATA.monsters[entry.type] && area.has(entry.cell)).length;
+    return {used,limit:Math.floor(area.size/deploymentTiles)};
+  }
+
+  occupant(cell) {
+    return this.placements.find(entry=>this.footprint(entry.cell,this.unitSpan(DATA.monsters[entry.type])).includes(cell));
+  }
+
+  doorOpen(cell) {
+    return Boolean(this.raid?.breachedDoors?.includes(cell)) || this.units.some(unit => unit.hp > 0 &&
+      this.distance(unit, this.point(cell)) < 0.82);
+  }
+
+  trace(from, to, clear, allowEndpoint = false) {
+    let x = Math.floor(from.x);
+    let y = Math.floor(from.y);
+    const endX = Math.floor(to.x);
+    const endY = Math.floor(to.y);
+    if (WORLD.rowFloor(from.y) !== WORLD.rowFloor(to.y) ||
+        this.cellAt(from.x, from.y) < 0 || this.cellAt(to.x, to.y) < 0) return false;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const stepX = Math.sign(dx);
+    const stepY = Math.sign(dy);
+    const deltaX = dx ? Math.abs(1 / dx) : Infinity;
+    const deltaY = dy ? Math.abs(1 / dy) : Infinity;
+    let crossX = dx ? Math.abs(((stepX > 0 ? x + 1 : x) - from.x) / dx) : Infinity;
+    let crossY = dy ? Math.abs(((stepY > 0 ? y + 1 : y) - from.y) / dy) : Infinity;
+    while (x !== endX || y !== endY) {
+      if (x === endX) crossX = Infinity;
+      if (y === endY) crossY = Infinity;
+      if (Math.abs(crossX - crossY) < 1e-8) {
+        if (!clear(this.cell(x + stepX, y)) || !clear(this.cell(x, y + stepY))) return false;
+        x += stepX;
+        y += stepY;
+        crossX += deltaX;
+        crossY += deltaY;
+      } else if (crossX < crossY) {
+        x += stepX;
+        crossX += deltaX;
+      } else {
+        y += stepY;
+        crossY += deltaY;
+      }
+      if (allowEndpoint && x === endX && y === endY) return true;
+      if (!clear(this.cell(x, y))) return false;
+    }
+    return true;
+  }
+
+  sight(from, to, revealObstacle = false, known = null) {
+    if (SPELL_RUNTIME.cannotSee(this,from) || (!revealObstacle && SPELL_RUNTIME.cannotSee(this,to,from))) return false;
+    return this.trace(from, to, cell => {
+      const tile = known ? known[cell] : this.tiles[cell];
+      return !SPELL_RUNTIME.cannotSee(this,this.point(cell),from) && WORLD.walkable(tile) && (tile !== 2 || this.doorOpen(cell));
+    }, revealObstacle);
+  }
+
+  combatDistance(a,b) {
+    const ordinary = this.distance(a,b);
+    if (!Number.isFinite(ordinary) || !a.faction || !b.faction) return ordinary;
+    const spanA = this.unitSpan(DATA.groups[a.faction][a.type]);
+    const spanB = this.unitSpan(DATA.groups[b.faction][b.type]);
+    if (spanA===1 && spanB===1) return ordinary;
+    const gap = delta=>Math.max(0,Math.abs(delta)-(delta>=0 ? spanA-1 : spanB-1));
+    return Math.hypot(gap(b.x-a.x),gap(b.y-a.y));
+  }
+
+  distance(a, b) {
+    return WORLD.rowFloor(a.y) === WORLD.rowFloor(b.y) ? Math.hypot(a.x - b.x, a.y - b.y) : Infinity;
+  }
+
+  get openingDay() {
+    return Boolean(this.campaign && this.total.raids === 0);
+  }
+
+  giftRemaining(type) {
+    if (!this.campaign) return 0;
+    const total = type === CAMPAIGN.rewardMonster && CAMPAIGN.rewardStages.includes(this.campaign.stage) ?
+      1 : CAMPAIGN.gifts[type] ?? 0;
+    if (!total) return 0;
+    return Math.max(0, total -
+      this.placements.filter(entry => entry.type === type && entry.gift).length);
+  }
+
+  giftsPlaced() {
+    return Object.keys(CAMPAIGN.gifts).every(type => !this.giftRemaining(type));
+  }
+
+  restrictedMonster(type) {
+    return Boolean(DATA.monsters[type]?.unlock && (this.campaign ? !this.campaign.unlocked.includes(type) :
+      WORLD.packFor(WORLD.monsterPacks, type) && !this.progress.sandboxUnlocked?.includes(type)));
+  }
+
+  unlockMonster(type) {
+    if (this.campaign?.collection) return "请先处理当前账单。";
+    if (this.raid) return "探险期间不可解锁怪物。";
+    if (!this.availableTool(type)) return "请先购买对应怪物组合包。";
+    if (!this.restrictedMonster(type)) return null;
+    const { unlock, name } = DATA.monsters[type];
+    if (!this.sandbox && this.gold < unlock) return "金币不足。";
+    if (!this.sandbox) this.gold -= unlock;
+    const unlocked = this.campaign ? this.campaign.unlocked : (this.progress.sandboxUnlocked ??= []);
+    unlocked.push(type);
+    this.history = [];
+    this.writeLog(`已花费 ${unlock} 金币解锁${name}。`, "loss");
+    this.onEvent("campaign");
+    return null;
+  }
+
+  repay(amount) {
+    if (this.campaign?.collection) return "请先处理当前账单。";
+    if (!this.campaign || !Number.isSafeInteger(amount) || amount <= 0) return "请输入要偿还的整数金币。";
+    if (amount > this.campaign.principal) return "还款金额超过剩余本金。";
+    if (amount > this.gold) return "金币不足。";
+    this.gold -= amount;
+    this.campaign.principal -= amount;
+    this.history = [];
+    this.writeLog(this.campaign.principal ? `已偿还 ${amount} 金币本金。` : "本金已全部还清。深渊银行停止计息。", "gain");
+    this.onEvent("campaign");
+    return null;
+  }
+
+  advanceCampaign() {
+    const bank = this.campaign;
+    if (!bank) return;
+    const day = bank.day++;
+    if (bank.stage === "battle") bank.stage = "report";
+    if (day % CAMPAIGN.daysPerWeek || (!bank.principal && !bank.arrears)) return;
+    const week = day / CAMPAIGN.daysPerWeek;
+    bank.collection = { week, due: CAMPAIGN.bill(bank, day), phase: week === 1 ? "notice" : "choice", line: 0 };
+  }
+
+  grantRecruitReward(week) {
+    const bank = this.campaign;
+    if (CAMPAIGN.rewardStages.includes(bank.stage)) return;
+    if (!bank.unlocked.includes(CAMPAIGN.rewardMonster)) bank.unlocked.push(CAMPAIGN.rewardMonster);
+    bank.stage = week === 1 ? "reward" : "rewardLate";
+    bank.line = 0;
+  }
+
+  settleInterest(pay) {
+    const bank = this.campaign;
+    const bill = bank?.collection;
+    if (bill?.phase !== "choice") return "当前没有待付的账单。";
+    if (pay && this.gold < bill.due) return "金币不足。";
+    this.history = [];
+    if (pay) {
+      this.gold -= bill.due;
+      if (bill.week === 1 || (bill.week === 2 && bank.arrears > 0)) this.grantRecruitReward(bill.week);
+      bank.arrears = 0;
+      delete bank.collection;
+      this.writeLog(`第 ${bill.week} 周账单已付 ${bill.due} 金币。`, "loss");
+    } else {
+      bank.arrears = bill.due;
+      bill.phase = bank.graceUsed ? "seized" : "grace";
+      bank.graceUsed = true;
+      this.writeLog(bill.phase === "grace" ? `欠息 ${bill.due} 金币，银行宽限至下周。` :
+        "再次违约，深渊银行查封了地牢。", "loss");
+    }
+    this.onEvent("campaign");
+    return null;
+  }
+
+  get raidDay() {
+    return this.campaign?.day ?? this.expeditionDay;
+  }
+
+  updateGazette() {
+    if (this.raidDay >= 2 && (this.campaign || this.gazette || this.newsQueue.length)) {
+      this.gazette = GAZETTE.publish(this,this.raidDay);
+    }
+  }
+
+  hasNews(id) {
+    if (id==="victorRich" && this.victorMapsDay != null) {
+      return this.raidDay>=this.victorMapsDay && this.raidDay < this.victorMapsDay+3;
+    }
+    return (this.raid ? this.raid.news ?? [] :
+      GAZETTE.active(this.gazette,this.raidDay)).includes(id);
+  }
+
+  get attractionValue() {
+    return this.treasure + (this.hasNews("chamber") ? 20 : 0);
+  }
+
+  castSpell(id, request) {
+    return SPELLS.cast(this,id,request);
+  }
+
+  recruitmentPrice(type) {
+    return Math.ceil(DATA.monsters[type].cost * DATA.difficulties[this.difficulty].price / 100);
+  }
+
+  raiderDifficulty(type, opening = this.openingDay) {
+    return DATA.difficulties[opening && DATA.openingParty.party.includes(type) ? "easy" : this.difficulty];
+  }
+
+  unitStats(group, type, level = 1, opening = this.openingDay) {
+    const base = DATA.combatant(group, type, level, opening && group === "raiders");
+    if (group !== "raiders") return base;
+    const {bonus,hp,damage} = this.raiderDifficulty(type,opening);
+    if (!bonus && !(this.raid?.news?.length || this.gazette)) return base;
+    const front = type === "fighter" || type === "cleric";
+    const armor = front && this.hasNews("armor");
+    return {
+      ...base, ac: base.ac + Number(armor) + bonus, difficultyBonus:bonus, damagePercent:damage,
+      hp:Math.round(base.hp*hp/100),
+      ...(base.spellSaveDC == null ? {} : {
+        spellSaveDC:base.spellSaveDC+bonus, spellAttackBonus:base.spellAttackBonus+bonus
+      }),
+      speed: Math.max(5, base.speed - 5 * (Number(this.hasNews("rain")) + Number(this.hasNews("shields")))),
+      toHit: base.toHit + bonus - Number(this.hasNews("helmets")) - Number(type === "archer" && this.hasNews("strings")),
+      bounty: base.special ? base.bounty :
+        base.bounty - 3 * Number(this.hasNews("miners")) + 4 * Number(this.hasNews("bets")) + 4 * Number(armor),
+      dice: type === "mage" && this.hasNews("scrolls") ? [base.dice[0], base.dice[1], base.dice[2] + 2] : base.dice
+    };
+  }
+
+  attraction() {
+    if (this.openingDay) return DATA.openingParty;
+    const scheduled = this.campaign?.mainline.scheduled;
+    if (scheduled && !this.followupLevel) {
+      const chapter = MAINLINE.chapters[scheduled.index];
+      return {boss:scheduled.index,party:chapter.party,level:chapter.level,levelLabel:chapter.level + " 级"};
+    }
+    const first = DATA.tiers.findLast(tier => this.attractionValue >= tier.min);
+    const tier = this.followupLevel ? DATA.tiers.find(tier => tier.level === this.followupLevel) : first;
+    return ENCOUNTERS.withSpecial(tier,this.encounterSeed,this.total.raids+1,this.raidDay,this.specialRoster,this.specialWait);
+  }
+
+  raidParty() {
+    if (this.raid?.party) return this.raid.party;
+    return [...this.units.filter(unit => unit.faction === "raiders").map(unit => unit.type), ...this.pending];
+  }
+
+  setGuardOrder(cell, kind, value) {
+    if (this.raid || this.campaign?.collection) return "只能在建设阶段设置指令。";
+    const guard = this.placements.find(entry => entry.cell === cell && DATA.monsters[entry.type]);
+    if (!guard) return "请选择守军。";
+    if (kind === "target") {
+      if (!["near","weak","caster","carrier"].includes(value)) return "无效目标偏好。";
+    } else if (kind !== "clear") {
+      if (!["station","relay","ambush","rally"].includes(kind) || !this.groundCell(value) ||
+          WORLD.floorOf(cell) !== WORLD.floorOf(value) ||
+          !WORLD.walkable(this.guardTerrain()[value]) ||
+          this.route(cell,value,null,this.guardTerrain(),{faction:"monsters",type:guard.type}) === null) {
+        return "目标必须在本层且可以到达。";
+      }
+      if (kind === "relay" && !this.relaySites().some(site => site.cell === value)) {
+        return "请选择发报器。";
+      }
+    }
+    const old = this.buildingState();
+    if (kind === "clear") delete guard.orders;
+    else (guard.orders ??= {})[kind] = value;
+    this.commitBuild(old, "patrol");
+    return null;
+  }
+
+  patrolPath(cell, waypoints, tiles = this.guardTerrain()) {
+    if (!waypoints.length) return [];
+    const type = this.placements.find(entry => entry.cell === cell && DATA.monsters[entry.type])?.type;
+    const guard = type ? {faction:"monsters",type} : null;
+    if (!tiles[cell] || new Set(waypoints).size !== waypoints.length || waypoints.includes(cell)) return null;
+    const path = [cell];
+    for (const waypoint of [...waypoints, cell]) {
+      if (!Number.isInteger(waypoint) || !tiles[waypoint]) return null;
+      const leg = this.route(path.at(-1), waypoint, null, tiles, guard);
+      if (!leg) return null;
+      path.push(...leg);
+    }
+    return path;
+  }
+
+  setPatrol(cell, waypoints) {
+    if (this.raid || this.campaign?.collection) return "只能在布防时编辑巡逻。";
+    const guard = this.placements.find(entry => entry.cell === cell && DATA.monsters[entry.type]);
+    if (!guard) return "请选择地图上的守军。";
+    if (!this.patrolPath(cell, waypoints)) return "巡逻点必须连通，且不能经过入口禁区。";
+    const old = this.buildingState();
+    if (waypoints.length) guard.patrol = [...waypoints];
+    else delete guard.patrol;
+    this.commitBuild(old, "patrol");
+    return null;
+  }
+
+  followPatrol(unit, dt) {
+    const waypoints = unit.patrol;
+    if (!waypoints?.length) return false;
+    let index = unit.patrolIndex ?? 0;
+    const target = index === waypoints.length ? unit.home : waypoints[index];
+    if (this.distance(unit, this.point(target)) < 0.08) {
+      index = (index + 1) % (waypoints.length + 1);
+      unit.patrolIndex = index;
+    }
+    this.walk(unit, index === waypoints.length ? unit.home : waypoints[index], dt);
+    return true;
+  }
+
+  writeLog(text, type = "neutral") {
+    this.log.unshift({ text, type, at: this.clock, wave: this.raid?.number });
+    this.log.length = Math.min(this.log.length, 80);
+    this.onEvent("log");
+  }
+
+  buildingState() {
+    const { gold, vaults, tiles, placements, rooms, nextRoomId } = this;
+    return structuredClone({ gold, vaults, tiles, placements, rooms, nextRoomId });
+  }
+
+  withdrawVault(cell, amount) {
+    if (this.raid) return "探险期间不能从宝库取钱。";
+    if (this.campaign?.collection) return "请先处理当前账单。";
+    const vault = this.vaultAt(cell);
+    if (!vault) return "找不到这座宝库。";
+    if (!Number.isSafeInteger(amount) || amount <= 0) return "请输入大于零的整数金额。";
+    if (amount > vault.value) return "这座宝库的库存不足。";
+    const previous = this.buildingState();
+    vault.value -= amount;
+    this.gold += amount;
+    this.writeLog(`从宝库取出 ${amount} 金币，宝藏价值降低 ${amount}。`, "gain");
+    this.commitBuild(previous, "withdraw");
+    return null;
+  }
+
+  change(tool, cell, source = null) {
+    if (this.campaign?.collection) return "请先处理当前账单。";
+    if (this.raid) return "探险期间不可改建。";
+    const { monsters, traps, buildings } = DATA;
+    const item = monsters[tool] || traps[tool] || buildings[tool];
+    if (!item) return "请选择建造项目。";
+    if (!this.availableTool(tool)) return "请先购买对应组合包。";
+    const crossFloor = source != null && WORLD.floorOf(source) !== WORLD.floorOf(cell);
+    if (crossFloor && ["room","plan"].includes(tool)) return "请选择同一楼层上的目标。";
+    const gift = source === null && this.giftRemaining(tool) > 0;
+    const rewardPending = gift && tool === CAMPAIGN.rewardMonster;
+    if (source === null && (monsters[tool] || traps[tool] || tool === "relief")) {
+      const size = monsters[tool]?.size;
+      const slot = monsters[tool] ? size === "large" ? 1 : size === "huge" ? 2 : 0 : 3;
+      if (this.capacityUsed()[slot] >= WORLD.capacity[this.progress.population][slot]) {
+        return rewardPending ? "免费地精老大仍在库存。请腾出一个普通人口名额或升级容量。" :
+          WORLD.labels[slot] + "容量已满，请先升级人口容量。";
+      }
+    }
+    const old = this.buildingState();
+    const spot = this.occupant(cell);
+    const vault = this.vaultAt(cell);
+    if (source === null && this.restrictedMonster(tool)) return "先在怪物面板解锁。";
+    let cost = source === null && !gift ? monsters[tool] ? this.recruitmentPrice(tool) : item.cost : 0;
+    if (tool === "plan") {
+      const inside = point => Number.isInteger(point) && point >= 0 && point < this.tiles.length;
+      if (!inside(source) || !inside(cell) || !this.groundCell(source) || !this.groundCell(cell)) return "请选择房间的两个对角格。";
+      if (!this.planCells(this.rectangle(source, cell))) return "选区内没有可划入房间的地板。";
+    } else if (tool === "hoard") {
+      if (!vault) return "请选择要存放宝物的宝库。";
+      vault.value += item.value;
+    } else {
+      if (!this.groundCell(cell) || cell === DATA.entrance || this.stairAt(cell) != null) return "入口、楼梯和外缘岩层不可改建。";
+
+      if (tool === "room") {
+        const area = this.rectangle(source, cell);
+        if (!this.groundCell(source)) return "房间不能延伸到外缘岩层。";
+        let excavated = 0;
+        for (let y = area.top; y <= area.bottom; y++) {
+          for (let x = area.left; x <= area.right; x++) {
+            const tile = this.cell(x, y);
+            if (this.tiles[tile]) continue;
+            this.tiles[tile] = 1;
+            excavated++;
+          }
+        }
+        if (!excavated) return "选区里没有可开挖的岩层。";
+        cost = excavated * item.cost;
+        this.planCells(area);
+      } else if (tool === "sell") {
+        if (spot) {
+          const price = monsters[spot.type] ? this.recruitmentPrice(spot.type) :
+            (traps[spot.type] || buildings[spot.type]).cost;
+          cost = spot.relief || spot.gift ? 0 : -Math.floor(price / 2);
+          this.placements = this.placements.filter(entry => entry !== spot);
+        } else if (vault) {
+          if (vault.value > 0) return "有宝物的宝库可以搬迁。";
+          cost = -Math.floor(buildings.vault.cost / 2);
+          this.vaults = this.vaults.filter(item => item !== vault);
+        } else if (this.tiles[cell] === 2) {
+          cost = -Math.floor(buildings.door.cost / 2);
+          this.tiles[cell] = 1;
+        } else return "这里没有可出售的布置。";
+      } else if (monsters[tool] || traps[tool] || tool === "vault" || tool === "relay" || tool === "relief") {
+        if (tool === "relay" && !this.closedRoomAt(cell)) return "发报器需要已围合并有门的规划房间。";
+        if (tool === "relief" && (source !== null || !this.reliefAvailable())) return "已有可用布防或金币充足。";
+        if ((monsters[tool] || traps[tool] || tool === "relief") && this.entryProtected(cell)) {
+          return "入口周围 4 格内不能放置怪物或机关。";
+        }
+        const tile = this.tiles[cell];
+        if ((spot && spot.cell !== source) || vault || (tool === "needle" ? tile !== 2 :
+            !(tile === 1 || ((monsters[tool] || traps[tool]) && tile === 6)))) {
+          return tool === "needle" ? "请选择尚未装机关的门。" : "请选择空地板。";
+        }
+        if (this.route(DATA.entrance, cell) === null) return "请先接通这个位置。";
+        const span = this.unitSpan(monsters[tool]);
+        if (monsters[tool]) {
+          const area = this.deploymentArea(cell);
+          const limit = Math.floor(area.size/deploymentTiles);
+          const used = this.placements.filter(entry=>DATA.monsters[entry.type] && entry.cell !== source && area.has(entry.cell)).length;
+          if (used >= limit && !area.has(source)) return `该区域的驻军已满（${limit} 名，每 8 格可部署 1 名）。`;
+          const footprint = this.footprint(cell,span);
+          if (footprint.length !== span*span || footprint.some(point=>this.stairAt(point) != null ||
+              !area.has(point) || this.vaultAt(point) || (this.occupant(point) && this.occupant(point).cell!==source))) {
+            return `需要 ${span}×${span} 格完整、空出的部署区。`;
+          }
+        }
+        if (tool === "vault") {
+          if (source === null) this.vaults.push({ cell, value: 0 });
+          else {
+            const original = this.vaultAt(source);
+            if (!original) return "找不到要搬迁的宝库。";
+            original.cell = cell;
+          }
+        }
+        else if (source !== null) {
+          const entry = this.placements.find(placement => placement.cell === source && placement.type === tool);
+          if (!entry) return "找不到要移动的布置。";
+          entry.cell = cell;
+          if (crossFloor && monsters[tool]) {
+            delete entry.patrol;
+            const target = entry.orders?.target;
+            entry.orders = target ? { target } : undefined;
+          }
+          if (tool === "relay" && !crossFloor) {
+            for (const guard of this.placements) if (guard.orders?.relay === source) guard.orders.relay = cell;
+          }
+        } else this.placements.push(tool === "relief" ? { cell, type: "arrows", relief: true } :
+          gift ? { cell, type: tool, gift: true } : { cell, type: tool });
+      } else {
+        const tile = { floor: 1, wall: 0, door: 2, water: 6 }[tool];
+        if (spot || vault) return "先移动或出售格子里的布置。";
+        if (this.tiles[cell] === tile) return "这里已经是这种地形。";
+        if ((tool === "door" || tool === "water") && this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
+        this.tiles[cell] = tile;
+      }
+    }
+
+    if (!this.sandbox && cost > this.gold) {
+      Object.assign(this, old);
+      this.normalizeRooms();
+      return "金币不足。";
+    }
+    const reachable = this.vaults.every(vault => this.route(DATA.entrance, vault.cell) !== null) &&
+      this.placements.every(entry => this.route(DATA.entrance, entry.cell) !== null) &&
+      this.progress.stairs.every(pair => this.route(DATA.entrance, pair[1]) !== null);
+    if (!reachable) {
+      Object.assign(this, old);
+      this.normalizeRooms();
+      return "改建会切断入口与宝库或布置的通路。";
+    }
+    if (this.placements.some(entry => entry.patrol?.length)) {
+      const tiles = this.tiles.map((tile, point) => this.entryProtected(point) ? 0 : tile);
+      if (this.placements.some(entry => entry.patrol?.length && !this.patrolPath(entry.cell, entry.patrol, tiles))) {
+        Object.assign(this, old);
+        this.normalizeRooms();
+        return "改建会切断巡逻路线，请先调整相关守军的巡逻点。";
+      }
+    }
+    if (["plan","room","floor","wall","door","sell"].includes(tool) &&
+        this.placements.some(entry=>DATA.monsters[entry.type])) {
+      this.normalizeRooms();
+      const examined = new Set();
+      const previousRooms = new Map(old.rooms.filter(room=>room.enclosed)
+        .flatMap(room=>room.cells.map(point=>[point,room])));
+      for (const guard of this.placements) {
+        if (!DATA.monsters[guard.type] || examined.has(guard.cell)) continue;
+        const area = this.deploymentArea(guard.cell);
+        for (const point of area) examined.add(point);
+        const count = this.placements.filter(entry=>DATA.monsters[entry.type] && area.has(entry.cell)).length;
+        if (count <= Math.floor(area.size/deploymentTiles)) continue;
+        const before = this.deploymentArea(guard.cell,old.tiles,previousRooms.get(guard.cell) ?? null);
+        if ([...area].every(point=>before.has(point)) && area.size===before.size) continue;
+        Object.assign(this,old);
+        this.normalizeRooms();
+        return "改建会让这个区域的驻军超过部署上限。";
+      }
+    }
+    if (!this.sandbox) this.gold -= cost;
+    if (gift && tool === CAMPAIGN.rewardMonster && this.campaign.stage === "rewardDeploy") {
+      this.campaign.stage = "rewardPlaced";
+    }
+    this.commitBuild(old, tool);
+    return null;
+  }
+
+  commitBuild(old, tool) {
+    this.guardFloor = null;
+    this.normalizeRooms();
+    this.clearInvalidOrders();
+    this.history.push(old);
+    if (this.history.length > 24) this.history.shift();
+    this.onEvent("build", tool);
+  }
+
+  clearInvalidOrders() {
+    const relayCells = new Set(this.relaySites().map(site => site.cell));
+    for (const guard of this.placements) {
+      if (!guard.orders) continue;
+      const placement = { faction:"monsters",type:guard.type };
+      for (const kind of ["station","ambush","rally","relay"]) {
+        const target = guard.orders[kind];
+        if (target == null) continue;
+        if ((kind !== "relay" || relayCells.has(target)) && WORLD.floorOf(guard.cell) === WORLD.floorOf(target) &&
+            this.route(guard.cell,target,null,this.guardTerrain(),placement) !== null) continue;
+        delete guard.orders[kind];
+        const label = {station:"驻守",ambush:"伏击",rally:"集结",relay:"发报联动"}[kind];
+        this.writeLog(DATA.monsters[guard.type].name + "的" + label + "目标已失效，指令已清除。");
+      }
+    }
+  }
+
+  undo() {
+    if (this.campaign?.collection || this.raid || !this.history.length) return;
+    const previous = this.history.pop();
+    Object.assign(this, previous);
+    if (!previous.rooms) {
+      this.rooms = DATA.starterRooms(this.tiles);
+      this.nextRoomId = 5;
+    }
+    this.guardFloor = null;
+    this.normalizeRooms();
+    this.onEvent("build");
+  }
+
+  startRaid(previousWave = null) {
+    const story = this.campaign?.mainline;
+    if (this.campaign?.collection || story?.defeated || story?.scenes.length || this.raid ||
+        (this.openingDay && !this.giftsPlaced())) return;
+    if (!previousWave && !this.followupLevel) this.onEvent("checkpoint");
+    if (!previousWave) {
+      this.clearInvalidOrders();
+      for (const guard of this.placements) {
+        if (!guard.patrol?.length || this.patrolPath(guard.cell,guard.patrol)) continue;
+        delete guard.patrol;
+        this.writeLog(DATA.monsters[guard.type].name + "的旧巡逻路线空间不足，已清除。");
+      }
+      this.clock = 0;
+      this.effects = [];
+      this.units = [];
+      this.trapStates = this.placements.filter(entry => DATA.traps[entry.type])
+        .map(entry => ({ ...entry, ready: 0, ...(DATA.traps[entry.type].turret ? {hp:DATA.traps[entry.type].hp} : {}) }));
+    } else {
+      this.units = this.units.filter(unit => unit.faction === "monsters");
+      for (const guard of this.units) {
+        guard.target = null;
+        delete guard.combo;
+        delete guard.swing;
+      }
+      this.effects = this.effects.filter(effect => effect.kind !== "swing");
+    }
+    if (this.openingDay) Object.assign(this.campaign, { stage: "battle", line: 0 });
+    const tier = this.attraction();
+    const label = tier.boss == null ? DATA.partyLabel(tier.party) : MAINLINE.chapters[tier.boss].name;
+    this.history = [];
+    this.shots = [];
+    this.contacts.clear();
+    this.visibleCells.clear();
+    this.finishTargets.clear();
+    this.checkFinishingAt = this.clock;
+    this.speechState = null;
+    this.deferredRetreat = null;
+    this.pending = [...tier.party];
+    this.raid = {
+      number: this.total.raids + 1, name: label, level: tier.level, startTreasure:this.treasure,
+      startAttraction:this.attractionValue, visitedRooms:[],
+      boss:tier.boss, bossVault:tier.boss == null ? undefined : this.vaults[0]?.cell ?? DATA.start.vaults[0].cell,
+      day:this.raidDay, wave:this.followupLevel ? 2 : 1,
+      party: [...tier.party], levelLabel: tier.levelLabel,
+      entryLine: tier.entry, exitLine: tier.exit, tactics: tier.tactics,
+      size: tier.party.length, killed: 0, escaped: 0, earned: 0, stolen: 0,
+      spawnAt: this.clock, retreat: false, engaged: false,
+      news: GAZETTE.active(this.gazette,this.raidDay),
+      blessedByTemple: !tier.party.some(type => type === "cleric" || type === "noviceCleric") && this.hasNews("blessing"),
+      capacity: tier.party.length * (12 + 4 * (tier.level - 1)),
+      search: { tiles: Array.from(this.tiles, () => 0), checked: [], vaults: [],
+        drops: previousWave?.search.drops ?? [], planAt: this.clock, goal: null, progress: 0 }
+    };
+    const wave = this.raid.wave;
+    delete this.followupLevel;
+    if (previousWave) {
+      for (const key of ["breachedDoors","disabledRelays","relayAlarms","spellZones","hexGrease"]) {
+        if (previousWave[key]) this.raid[key] = previousWave[key];
+      }
+      this.clearSpeech();
+    } else {
+      for (const entry of this.placements) {
+        if (DATA.monsters[entry.type] && !this.entryProtected(entry.cell)) {
+          const guard = this.spawn(entry.type, "monsters", entry.cell);
+          if (entry.patrol?.length) guard.patrol = [...entry.patrol];
+          if (entry.orders) guard.orders = {...entry.orders};
+        }
+      }
+      if (this.placements.some(entry => DATA.monsters[entry.type] && this.entryProtected(entry.cell))) {
+        this.writeLog("旧布置中位于入口禁布区的怪物本轮不会出战，搬出禁区即可恢复。");
+      }
+    }
+    if (tier.boss != null) {
+      this.raid.cues = {};
+      this.raid.capacity = this.vaultAt(this.raid.bossVault)?.value ?? 0;
+      MAINLINE.enqueue(story,MAINLINE.chapters[tier.boss].cues.entry);
+    }
+    this.spawnNext();
+    this.writeLog(`第 ${this.raidDay} 天，第 ${this.raid.wave} 波，${label}进入地牢。`);
+    this.onEvent(wave === 2 && previousWave ? "wave" : "start");
+  }
+
+  roll(sides) {
+    return Math.floor(Math.random() * sides) + 1;
+  }
+
+  dice([count, sides, bonus], critical = false) {
+    for (let i = 0; i < count * (critical ? 2 : 1); i++) bonus += this.roll(sides);
+    return Math.max(0, bonus);
+  }
+
+  spawn(type, faction, cell) {
+    const level = faction === "raiders" ? this.raid.level : 1;
+    const stats = this.unitStats(faction, type, level);
+    const unit = {
+      id: this.nextId++, type, faction, home: cell, ...this.point(cell),
+      hp: stats.hp, maxHp: stats.hp, level: stats.level ?? level, loot: [], healSlots: [...(stats.healSlots || [])],
+      initiative: this.roll(20) + (stats.initiative ?? stats.dex), ready: null, healReady: 0,
+      step: null, target: null, facing: faction === "raiders" ? 0 : Math.PI
+    };
+    if (faction === "raiders") {
+      if (this.hasNews("ale")) unit.initiative -= 3;
+      if (this.hasNews("herbs")) unit.hp = Math.max(1, unit.hp - 2);
+      unit.tempHp = Math.max(this.raid.blessedByTemple ? 2 : 0,stats.temp ?? 0);
+      if (stats.potions) unit.potions = stats.potions;
+      if (stats.scrolls) unit.scrolls = stats.scrolls.slice(0,2 + (this.encounterSeed % 2));
+      if (stats.prepared?.length) {
+        unit.spellSlots = unit.level >= 5 ? [4,3,2] : [4,2];
+      }
+      if (stats.mainline) BOSS_COMBAT.setup(this,unit,stats);
+      else if (stats.special) this.specialRoster[type] = {state:"visiting"};
+    }
+    if (stats.layOnHands) unit.layPool = level * 5;
+    if (stats.smite) unit.smiteUses = stats.glory ? 1 : 1 + (level >= 3 ? 3 : 2);
+    if (stats.inspire) unit.inspirationUses = Math.max(1, stats.cha);
+    if (stats.rage) unit.rageUses = level >= 3 ? 3 : 2;
+    if (stats.innate) unit.innateUses = 2;
+    if (stats.mark) unit.markUses = 2 + (level >= 3 ? 3 : 2);
+    if (stats.daggers) unit.daggers = stats.daggers;
+    if (stats.ammo) unit.ammo = stats.ammo;
+    if (stats.faith) unit.faithUses = stats.faith;
+    if (stats.spellDC) unit.hexUsed = [];
+    this.units.push(unit);
+    this.onEvent("discover", { faction, type, id: unit.id, level:unit.level,
+      opening:this.openingDay && faction === "raiders" && ["fighter","archer"].includes(type) });
+    return unit;
+  }
+
+  spawnNext() {
+    if (!this.pending.length) return;
+    const unit = this.spawn(this.pending.shift(), "raiders", DATA.entrance);
+    this.invalidateSpeech();
+    const arrivals = this.livingRaiders();
+    if (DATA.raiders[unit.type].special) {
+      if (arrivals.length >= 2) this.speak(unit,"entry",{key:"entry."+unit.type,priority:4});
+    } else if (arrivals.length === 2) this.speak(arrivals.find(raider=>DATA.raiders[raider.type].special) ?? arrivals[0],"entry");
+    this.raid.spawnAt = this.clock + 0.76;
+  }
+
+  livingRaiders() {
+    return this.units.filter(unit => unit.faction === "raiders" && unit.hp > 0);
+  }
+
+  clearSpeech() {
+    for (const speaker of this.units) delete speaker.speech;
+    this.raid.speechAt = this.clock;
+    this.speechState = null;
+  }
+
+  invalidateSpeech() {
+    const state = this.speechState;
+    if (state && (state.unit.hp <= 0 ||
+        (state.present != null && state.present !== this.livingRaiders().length))) this.clearSpeech();
+  }
+
+  speak(unit, moment, { key = moment, priority, allowed } = {}) {
+    if (!unit || unit.hp <= 0 || unit.faction !== "raiders" || (moment === "entry" && this.openingDay)) return false;
+    if (this.raid.boss != null) return this.bossCue(unit.type,moment === "rogueDisarm" || moment === "druidMist" ||
+      moment === "sorcererDoor" ? "special" : moment);
+    if (moment === "entry" && this.livingRaiders().length < 2) return false;
+    const size = this.raid.size ?? this.raidParty().length;
+    const contextual = ["dangerAlone","dangerDeep","dangerShallow","aidStart","aidSuccess","aidFail","retreat", "panic", "snatch", "packed", "contact", "loot", "wounded", "greedyStays",
+      "paladinRally", "bardRally", "healing", "downed", "greedyDowned", "lastSurvivor"].includes(moment);
+    const present = contextual ? this.livingRaiders().length : null;
+    if (present === 1 && ["paladinRally", "bardRally", "healing", "downed", "greedyDowned"].includes(moment)) return false;
+    if (moment === "lastSurvivor" && present !== 1) return false;
+    if (present === 1 && ["contact", "wounded", "greedyStays", "loot"].includes(moment)) {
+      key = moment === "contact" ? "contact.alone" :
+        moment === "loot" ? "loot.alone" : "wounded.alone." + unit.id;
+    }
+    if (moment === "loot" && present > 1 && this.raid.killed > 0) key = "loot.afterLoss";
+
+    const leaving = ["retreat","panic","snatch","packed","dangerAlone","dangerShallow"].includes(moment);
+    const importance = priority ?? (moment === "lastSurvivor" ? 6 : leaving ? 5 : 1);
+    const spoken = this.raid.spoken ??= {};
+    if (spoken[key]) return false;
+    if (leaving && this.speechState?.moment === "lastSurvivor" && this.raid.speechAt > this.clock) {
+      this.deferredRetreat = { unit, moment, key };
+      return false;
+    }
+    const currentPriority = this.raid.speechPriority ?? 1;
+    if (!leaving && moment !== "lastSurvivor" && this.raid.speechAt > this.clock &&
+        (currentPriority >= importance || (currentPriority >= 3 && this.clock - (this.raid.speechSince ?? 0) < 0.55))) return false;
+
+    const script = moment === "entry" ? this.raid.entryLine : null;
+    const isRawScript = script && !DIALOGUE.legacy.has(script);
+    const profile = DATA.raiders[unit.type];
+    const type = unit.type === "noviceCleric" ? "cleric" : unit.type;
+    const killed = this.raid.killed;
+    let pool = DIALOGUE.legacy.get(script) ?? moment;
+    let lines;
+    if (moment === "entry" && !script) {
+      pool = !this.raid.party && unit.type === "fighter" ? "fighterEntry" :
+        !this.raid.party && unit.type === "archer" ? "archerEntry" : DIALOGUE.entry(profile);
+    }
+    if (moment === "contact") {
+      pool = present === 1 ? "contactAlone" : type === "archer" || type === "hunter" || type === "ranger" ? "archerContact" :
+        profile.spell && type !== "cleric" ? "mageContact" : type === "cleric" ? "clericContact" : "fighterContact";
+      if (pool === "fighterContact" && !profile.shield) allowed = [1, 2];
+    }
+    if (moment === "loot" || moment === "snatch") {
+      const noviceParty = killed > 0 && this.raidParty().some(member => DATA.raiders[member]?.npc);
+      pool = present === 1 ? "lootAlone" : killed > 0 ? (noviceParty ? "greedyLootAfterLoss" : "lootAfterLoss") : "loot";
+    }
+    if (moment === "retreat" || moment === "panic") {
+      lines = DIALOGUE.retreat(unit, { present, size, killed, engaged: this.raid.engaged });
+    }
+    if (moment === "packed" && present === 1) pool = "packedAlone";
+    if (present === 1 && (moment === "wounded" || moment === "greedyStays")) pool = "woundedAlone";
+    if (moment === "lastSurvivor") {
+      if (killed !== size - 1) allowed = [0];
+      else if (DIALOGUE.fragile(type)) lines = [...DIALOGUE.pools.lastSurvivor, ...DIALOGUE.pools.fragileLastSurvivor];
+    }
+    const specialLines = profile.lines;
+    if (specialLines) {
+      const key = moment === "dangerAlone" ? "alone" : moment === "dangerDeep" ? "deep" :
+        moment === "trapPain" || moment === "wounded" ? "pain" : moment === "dangerShallow" ? "retreat" :
+        moment === "retreat" || moment === "packed" ? (unit.type === "victor" ? this.carried(unit) ? "rich" : "empty" :
+          present === 1 ? "alone" : unit.type === "toby" && unit.scrolls?.length ? "" : "retreat") : moment;
+      if (specialLines[key]) { lines = [specialLines[key]]; allowed = undefined; }
+    }
+    lines ??= ADVENTURERS.dialogue[pool] ?? DIALOGUE.pools[pool];
+    if (!lines?.length) return false;
+    if (allowed) lines = lines.filter((line, index) => allowed.includes(index));
+    const seed = this.encounterSeed ^ Math.imul(this.raid.number, 0x9e3779b1) ^ unit.id;
+    if (!lines.length) return false;
+    const line = isRawScript && !specialLines?.entry ? script : DIALOGUE.pick(lines, seed, key);
+    this.clearSpeech();
+    spoken[key] = true;
+    const duration = Math.max(3, Math.min(7, line.length * 0.15));
+    this.raid.speechAt = this.clock + duration;
+    this.raid.speechSince = this.clock;
+    this.raid.speechPriority = importance;
+    unit.speech = { text: line, until: this.clock + duration };
+    this.speechState = { unit, present, moment };
+    return true;
+  }
+
+  nearbyRaider(point, radius = 5) {
+    return this.units.filter(unit => unit.faction === "raiders" && unit.hp > 0 &&
+      !(unit.blindUntil > this.clock) && this.distance(unit, point) <= radius && this.sight(unit, point))
+      .sort((a, b) => this.distance(a, point) - this.distance(b, point))[0];
+  }
+
+  carried(unit) {
+    return unit.loot.reduce((total, item) => total + item.value, 0);
+  }
+
+  combatText(point, text, color = "#e1e9d9", emphasis = false) {
+    const stack = point.id == null ? 0 : this.effects.filter(effect => effect.kind === "text" &&
+      effect.unit === point.id && this.clock - effect.start < 0.5).length;
+    this.effects.push({
+      kind: "text", unit: point.id, x: point.x, y: point.y - 0.54, text, color, emphasis,
+      drift: stack === 0 ? 0 : (stack % 2 ? 1 : -1) * Math.min(0.7, (0.23 + stack * 0.15)),
+      lift: Math.min(0.38, stack * 0.12), start: this.clock, until: this.clock + 1.15
+    });
+  }
+
+  sparks(point, angle, color, style = "hit") {
+    this.effects.push({ kind: "impact", x: point.x, y: point.y, angle, color, style,
+      start: this.clock, until: this.clock + (style === "critical" ? 0.48 : 0.35) });
+  }
+
+  downed(unit) {
+    return unit.faction === "raiders" && unit.hp === 0 && Boolean(unit.deathSaves);
+  }
+
+  prone(unit) {
+    return this.downed(unit) || unit.proneUntil > this.clock;
+  }
+
+  nextDeathSave(unit) {
+    const turn = unit.ready ?? Math.max(0.05, (23 - unit.initiative) * 0.065);
+    const elapsed = Math.floor((this.clock - turn + 1e-8) / DATA.round);
+    return turn + Math.max(0, elapsed + 1) * DATA.round;
+  }
+
+  restoreHealth(unit, amount, recovery = "healing") {
+    if (SPELL_RUNTIME.has(this,unit,"noHeal")) return 0;
+    const max = unit.maxHp + (SPELL_RUNTIME.effect(this,unit,"aid")?.bonus ?? 0);
+    const healed = Math.max(0, Math.min(max - unit.hp, amount));
+    if (!healed) return 0;
+    const downed = this.downed(unit);
+    const failures = recovery === "natural20" ? unit.deathSaves.failures : 0;
+    unit.hp += healed;
+    if (failures) unit.deathSaves = { successes: 0, failures };
+    else delete unit.deathSaves;
+    if (downed) {
+      this.safetyWake.delete(unit);
+      if (recovery === "safe") delete unit.proneUntil;
+      else unit.proneUntil = Math.max(unit.proneUntil ?? 0, this.clock + DATA.round / 2);
+      this.invalidateSpeech();
+      const name = DATA.raiders[unit.type].name;
+      const message = recovery === "natural20" ? "掷出自然 20，恢复 1 HP 并苏醒。" :
+        recovery === "safe" ? "脱离守军威胁，恢复 1 HP 并起身。" : "受到治疗，恢复了意识。";
+      this.writeLog(name + message, "loss");
+    }
+    return healed;
+  }
+
+  failDeathSave(unit, count) {
+    const saves = unit.deathSaves;
+    if (saves.nextAt === null) this.safetyWake.delete(unit);
+    saves.failures += count;
+    if (saves.failures >= 3) this.killRaider(unit);
+    else {
+      saves.nextAt ??= this.nextDeathSave(unit);
+      this.combatText(unit, `死亡豁免 · 失败 ${saves.failures}/3`, "#ff958a");
+    }
+  }
+
+  rollDeathSave(unit) {
+    const saves = unit.deathSaves;
+    if (saves.nextAt == null || this.clock < saves.nextAt) return;
+    const roll = this.roll(20);
+    saves.nextAt += DATA.round;
+    if (roll === 20) {
+      this.restoreHealth(unit, 1, "natural20");
+      this.combatText(unit, "自然 20 · 苏醒 +1", "#9ce8a5");
+    } else if (roll < 10) this.failDeathSave(unit, roll === 1 ? 2 : 1);
+    else if (++saves.successes === 3) {
+      unit.deathSaves = { successes: 0, failures: 0, nextAt: null };
+      this.combatText(unit, "死亡豁免 · 稳定", "#b7dbd7");
+    } else this.combatText(unit, `死亡豁免 · 成功 ${saves.successes}/3`, "#b7dbd7");
+  }
+
+  hurt(unit, damage, { critical = false, shield = false, save = false, angle = 0, physical = false, damageType,
+    secondary, source, attacker = source } = {}) {
+    if (SPELL_RUNTIME.has(this,unit,"banished")) return;
+    const downed = this.downed(unit);
+    if (unit.hp <= 0 && !downed) return;
+    const adjusted = (amount,type,isPhysical) => {
+      if (type === "火焰" && DATA.monsters[unit.type]?.fireImmune) return 0;
+      if (type === "毒素" && DATA.raiders[unit.type]?.poisonImmune) return 0;
+      amount = SPELL_RUNTIME.reduceDamage(this,unit,amount,type);
+      return (isPhysical && unit.ragingUntil > this.clock) ||
+        (type === "毒素" && DATA.raiders[unit.type]?.poisonResist) || SPELL_RUNTIME.resistance(this,unit,type) ?
+        Math.floor(amount/2) : amount;
+    };
+    damage = adjusted(damage,damageType,physical);
+    for (const part of Array.isArray(secondary) ? secondary : secondary ? [secondary] : []) {
+      damage += adjusted(part.amount,part.type,["钝击","穿刺","挥砍"].includes(part.type));
+    }
+    if (attacker?.faction === "raiders") {
+      damage = Math.round(damage * this.raiderDifficulty(attacker.type).damage / 100);
+    }
+    if (unit.arcaneWard > 0 && damage > 0) {
+      const absorbed = Math.min(damage,unit.arcaneWard);
+      unit.arcaneWard -= absorbed;
+      damage -= absorbed;
+      this.combatText(unit,"防护结界 −"+absorbed);
+      if (!damage) return;
+    }
+    if (DATA.raiders[unit.type]?.uncanny && source && this.sight(unit,source) && damage>0 &&
+        !(unit.reactionAt > this.clock) && (physical || critical)) {
+      damage = Math.floor(damage/2);
+      unit.reactionAt = this.clock+DATA.round;
+      this.combatText(unit,"直觉闪避");
+    }
+    if (damage > 0) {
+      SPELL_RUNTIME.consume(unit,SPELL_RUNTIME.effect(this,unit,"sleeping"));
+      if (unit.faction === "raiders") unit.lastHurtAt = this.clock;
+    }
+    const absorbed = Math.min(unit.tempHp ?? 0, damage);
+    if (absorbed) unit.tempHp -= absorbed;
+    if (downed) {
+      if (damage - absorbed >= unit.maxHp) this.killRaider(unit);
+      else if (damage > 0) this.failDeathSave(unit, critical ? 2 : 1);
+      return;
+    }
+    const color = unit.faction === "raiders" ? "#ffb08c" : "#a4f0d6";
+    const before = unit.hp;
+    unit.hp = Math.max(0, unit.hp - (damage - absorbed));
+    if ((unit.markTarget != null || unit.concentration != null) && damage > 0 &&
+        (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2)))))) {
+      delete unit.markTarget;
+      delete unit.markUntil;
+      delete unit.concentration;
+      delete unit.faithUntil;
+    }
+    if (!damage) {
+      if (save) {
+        this.combatText(unit, "豁免 · 0", "#c4deed");
+      } else if (shield) {
+        this.combatText(unit, "格挡", "#e2eaff");
+        this.sparks(unit, angle, "#d6e6ff", "shield");
+        this.onEvent("sound", "shield");
+      } else {
+        this.combatText(unit, "未命中");
+        this.onEvent("sound", "miss");
+      }
+      return;
+    }
+    const damageColor = critical ? "#ffd07a" : color;
+    this.combatText(unit, (critical ? "暴击 " : save ? "豁免 " : "") + "−" + damage, damageColor, critical);
+    this.sparks(unit, angle, damageColor, critical ? "critical" : "hit");
+    unit.flashUntil = this.clock + 0.16;
+    this.onEvent("sound", critical ? "critical" : "impact");
+    if (unit.hp > 0) {
+      if (unit.faction === "raiders" && before > unit.maxHp * 0.28 && unit.hp <= unit.maxHp * 0.28) {
+        const greedy = (unit.type === "thug" || unit.type === "barbarian") && !this.raid.retreat &&
+          !unit.fleeing && this.units.some(other => other.hp > 0 && other.faction === unit.faction && this.carried(other) > 0);
+        this.speak(unit, greedy ? "greedyStays" : "wounded", { key: "wounded." + unit.id, priority: 3 });
+      }
+      return;
+    }
+    if (unit.swing) {
+      this.effects = this.effects.filter(effect => effect.kind !== "swing" || effect.source !== unit.id);
+      delete unit.swing;
+    }
+    delete unit.combo;
+    this.effects.push({ kind: "ring", x: unit.x, y: unit.y, radius: 0.5, color, until: this.clock + 0.55 });
+    if (unit.faction === "raiders") {
+      delete unit.firstAidFailed;
+      unit.deathSaves = { successes: 0, failures: unit.deathSaves?.failures ?? 0, nextAt: this.nextDeathSave(unit) };
+      if (this.raid.boss != null) {
+        if (unit.vaultProof) this.raid.proofDrop = this.cellAt(unit.x,unit.y);
+        delete unit.vaultProof;
+        delete unit.wolfUntil;
+        this.bossCue(unit.type,"down");
+      }
+      unit.step = null;
+      unit.target = null;
+      delete unit.ragingUntil;
+      this.movement.delete(unit);
+      this.checkFinishingAt = this.clock;
+      this.invalidateSpeech();
+      const witness = this.nearbyRaider(unit);
+      const survivors = this.livingRaiders();
+      const instantDeath = damage - absorbed - before >= unit.maxHp;
+      if (survivors.length > 1 && witness) {
+        const greedy = witness.level <= 1 && (witness.type === "thug" || witness.type === "burglar");
+        const allowed = [0, 2];
+        if (DATA.raiders[unit.type].range <= 5 && !DATA.raiders[unit.type].healAbility) allowed.push(1);
+        if (survivors.some(ally => ally !== witness && ["cleric", "noviceCleric"].includes(ally.type))) allowed.push(3);
+        this.speak(witness, greedy ? "greedyDowned" : "downed",
+          { key: "downed." + unit.id, priority: 4, allowed: greedy ? undefined : allowed });
+      }
+      if (unit.loot.length) {
+        const search = this.raid.search;
+        const cell = this.cellAt(unit.x, unit.y);
+        const drop = search.drops.find(item => item.cell === cell);
+        if (drop) drop.loot.push(...unit.loot);
+        else search.drops.push({ cell, loot: unit.loot });
+        unit.loot = [];
+        search.planAt = 0;
+        this.writeLog("携宝者倒下，宝藏掉在原地。");
+        const recovered = this.units.reduce((sum, ally) => ally.faction === "raiders" && ally.hp > 0 ?
+          sum + this.carried(ally) : sum, this.raid.stolen);
+        const stillReady = this.raid.tactics === "snatch" ? recovered > 0 : recovered >= this.raid.capacity;
+        if (this.raid.packed && !stillReady && !this.raid.fearRetreat) {
+          this.raid.retreat = false;
+          this.raid.packed = false;
+          search.goal = null;
+          for (const ally of this.units) {
+            if (ally.faction === "raiders") ally.step = null;
+          }
+        }
+      }
+      if (instantDeath) this.killRaider(unit);
+      else this.writeLog(`${DATA.raiders[unit.type].name}倒地，开始进行死亡豁免。`);
+    } else this.writeLog(`${DATA.monsters[unit.type].name}倒下，将在休整时恢复。`, "loss");
+  }
+
+  killRaider(unit) {
+    if (!this.downed(unit)) return;
+    delete unit.deathSaves;
+    this.raid.killed++;
+    this.specialOutcome(unit,false);
+    const survivors = this.livingRaiders();
+    if (survivors.length === 1 && !this.pending.length && !this.units.some(ally => this.downed(ally))) {
+      this.speak(survivors[0], "lastSurvivor");
+    }
+    const bounty = this.unitStats("raiders", unit.type, unit.level).bounty;
+    if (DATA.raiders[unit.type]?.mainline) {
+      unit.corpseAt = this.clock;
+      unit.killBounty = bounty;
+    }
+    this.raid.earned += bounty;
+    this.gold += bounty;
+    this.writeLog(`${DATA.raiders[unit.type].name}死亡，回收 ${bounty} 金币。`, "gain");
+  }
+
+  specialOutcome(unit,escaped,amount=0) {
+    const card = ADVENTURERS.cards[unit.type];
+    if (!card) return;
+    let id = unit.type + (escaped ? "Escaped" : "Dead");
+    if (unit.type === "victor" && escaped && amount) {
+      id = "victorRich";
+      this.victorMapsDay = this.raidDay+1;
+    }
+    this.specialRoster[unit.type] = escaped && card.returns ? {
+      state:"returning",returnDay:this.raidDay + (unit.type === "jack" ? 6+this.roll(8) : 14)
+    } : {state:escaped ? "retired" : "dead"};
+    if (GAZETTE.articles[id]) this.newsQueue.push({id,day:this.raidDay+1});
+  }
+
+  checkDanger(raiders) {
+    if (this.pending.length || !raiders.length) return;
+    if (this.raid.fearRetreat) {
+      this.raid.retreat = true;
+      this.raid.fightingDanger = false;
+      return;
+    }
+    const budget = raiders.reduce((sum,unit) => sum + threatBudget[unit.level],0);
+    let visibleXP = 0;
+    let danger;
+    let witness;
+    for (const guard of this.units) {
+      if (guard.faction !== "monsters" || guard.hp <= 0) continue;
+      const observer = raiders.find(unit => !(unit.blindUntil > this.clock) && !SPELL_RUNTIME.has(this,unit,"blind") &&
+        !SPELL_RUNTIME.concealed(this,unit,guard) && this.distance(unit,guard) <= DATA.raiders[unit.type].sight &&
+        this.sight(unit,guard));
+      if (!observer) continue;
+      const xp = DATA.monsters[guard.type].xp ?? 0;
+      visibleXP += xp;
+      if (!danger || xp > DATA.monsters[danger.type].xp) {
+        danger = guard;
+        witness = observer;
+      }
+    }
+    if (!danger || visibleXP < Math.ceil(budget * 1.25)) {
+      this.raid.fightingDanger = !this.raid.fearRetreat && raiders.length>=2 &&
+        (this.raid.dangerUntil ?? 0)>this.clock && this.units.some(unit=>unit.id===this.raid.dangerId && unit.hp>0);
+      return;
+    }
+    this.raid.fightingDanger = false;
+    if (raiders.length === 1) {
+      if (!this.raid.fearRetreat) {
+        if (!this.raid.retreat) this.retreat("最后一名冒险者发现高危怪物，立即撤退。","dangerAlone",witness);
+        else this.speak(witness,"dangerAlone",{priority:6});
+      }
+      this.raid.fearRetreat = true;
+      return;
+    }
+    if (this.raid.fearRetreat) return;
+    const loaded = raiders.some(unit=>this.carried(unit)>0);
+    const commitment = (this.raid.visitedRooms?.length ?? 0) >= 4 || this.raid.touchedTreasure || loaded;
+    if (!commitment) {
+      if (!this.raid.retreat) this.retreat("冒险队发现守军过强，立即折返。","dangerShallow",witness);
+      this.raid.fearRetreat = true;
+      return;
+    }
+    this.raid.fightingDanger = true;
+    this.raid.dangerId = danger.id;
+    this.raid.dangerUntil = this.clock+2;
+    this.raid.retreat = false;
+    if (!this.raid.retreat) {
+      const named = raiders.find(unit=>DATA.raiders[unit.type].lines?.deep && this.sight(unit,danger));
+      this.speak(named ?? witness,"dangerDeep",{priority:5,allowed:loaded ? undefined : [0,2,3]});
+    }
+  }
+
+  ambushZone(unit, target) {
+    const cell = unit.orders?.ambush;
+    if (cell == null) return true;
+    const room = this.roomAt(cell);
+    return room ? this.roomAt(this.cellAt(target.x,target.y)) === room :
+      this.distance(target,this.point(cell)) <= 1.08;
+  }
+
+  planFinishingBlows() {
+    if (this.clock < this.checkFinishingAt) return;
+    this.checkFinishingAt = this.clock + 0.2;
+    for (const [guard, target] of this.finishTargets) {
+      if (guard.hp <= 0 || !this.downed(target) ||
+          (!guard.ambushTriggered && !this.ambushZone(guard,target))) this.finishTargets.delete(guard);
+    }
+    const downed = this.units.filter(unit => this.downed(unit));
+    if (!downed.length) return;
+    const guards = this.units.filter(unit => unit.faction === "monsters" && unit.hp > 0 && this.canFight(unit));
+    const assigned = new Set(this.finishTargets.values());
+    const tiles = this.guardTerrain();
+    for (const target of downed) {
+      if (assigned.has(target)) {
+        this.safetyWake.delete(target);
+        continue;
+      }
+      const targetCell = this.cellAt(target.x, target.y);
+      let best = null;
+      let bestScore = Infinity;
+      let reachable = false;
+      if (tiles[targetCell]) {
+        for (const guard of guards) {
+          if (!guard.ambushTriggered && !this.ambushZone(guard,target)) continue;
+          const stats = DATA.monsters[guard.type];
+          if ((stats.ranged ?? stats.range > 5) && !stats.meleeFallback) continue;
+          const distance = this.combatDistance(guard,target);
+          const path = distance <= fiveFootReach && this.sight(guard,target) ? [] :
+            this.adjacent(targetCell).map(cell=>this.route(this.cellAt(guard.x,guard.y),cell,null,tiles,guard))
+              .filter(Boolean).sort((a,b)=>a.length-b.length)[0];
+          if (!path) continue;
+          reachable = true;
+          const score = path.length + distance * 0.1;
+          if (score < bestScore && !this.finishTargets.has(guard)) {
+            best = guard;
+            bestScore = score;
+          }
+        }
+      }
+      if (reachable) {
+        this.safetyWake.delete(target);
+        if (best) this.finishTargets.set(best, target);
+      } else if (target.deathSaves.nextAt === null) {
+        const wakeAt = this.safetyWake.get(target) ?? this.clock + 1.5;
+        if (this.clock >= wakeAt) {
+          this.safetyWake.delete(target);
+          this.restoreHealth(target, 1, "safe");
+          this.combatText(target, "起身 +1", "#9ce8a5");
+        } else this.safetyWake.set(target, wakeAt);
+      }
+    }
+  }
+
+  stateFor(unit) {
+    if (!this.movement.has(unit)) this.movement.set(unit, {});
+    return this.movement.get(unit);
+  }
+
+  terrainFor(unit) {
+    return unit.faction === "raiders" ? this.raid.search.tiles : this.guardTerrain();
+  }
+
+  clearStep(unit, to, tiles, throughOpenDoor = false) {
+    const offsets = [[0, 0], [0.17, 0], [-0.17, 0], [0, 0.17], [0, -0.17]];
+    return offsets.every(([x, y]) => {
+      const from = { x: unit.x + x, y: unit.y + y };
+      const target = { x: to.x + x, y: to.y + y };
+      return this.trace(from, target, cell =>
+        (WORLD.walkable(tiles[cell]) && tiles[cell] !== 2) || (throughOpenDoor && tiles[cell] === 2 && this.doorOpen(cell)));
+    });
+  }
+
+  walk(unit, target, dt) {
+    if (SPELL_RUNTIME.restraint(this,unit) || this.prone(unit) || unit.restrainedUntil > this.clock || unit.paralyzedUntil > this.clock) return false;
+    const here = this.cellAt(unit.x, unit.y);
+    const tiles = this.terrainFor(unit);
+    if (!WORLD.walkable(tiles[here]) || !WORLD.walkable(tiles[target])) return false;
+    const move = this.stateFor(unit);
+    if (move.goal !== target) {
+      move.goal = target;
+      move.retryAt = 0;
+      move.waitingForTraffic = false;
+      unit.step = null;
+    }
+    if (move.yieldStair) {
+      const { cell, landing, until } = move.yieldStair;
+      if (this.clock < until && this.units.some(other => other !== unit && other.hp > 0 &&
+          this.distance(other,landing) < .72)) {
+        const aside = this.point(cell);
+        if (this.distance(unit,aside) > .08) this.moveToward(unit,aside,dt,tiles);
+        return true;
+      }
+      delete move.yieldStair;
+      unit.step = null;
+    }
+    if (move.retryAt > this.clock) return Boolean(move.waitingForTraffic);
+    if (!unit.step) {
+      const enemies = this.units.filter(other => other.hp > 0 && other.faction !== unit.faction);
+      const occupied = new Set(enemies.flatMap(other => this.footprint(this.cellAt(other.x,other.y),
+        this.unitSpan(DATA.groups[other.faction][other.type]))));
+      const avoided = unit.knownTraps?.filter(cell => this.trapStates.some(trap => trap.cell === cell && !trap.disabled)) ?? [];
+      const careful = avoided.length ? this.route(here, target, new Set([...occupied, ...avoided]), tiles, unit) : null;
+      if (unit.type === "ranger" && careful && !this.raid.spoken?.rangerDetour) {
+        const direct = this.route(here, target, occupied, tiles, unit);
+        if (direct?.some(cell => avoided.includes(cell))) {
+          const first = this.point(careful[0] ?? here);
+          const forward = this.point(direct[0] ?? here);
+          const left = (forward.x - unit.x) * (first.y - unit.y) < (forward.y - unit.y) * (first.x - unit.x);
+          this.speak(unit, "rangerDetour", { priority: 2, allowed: left ? undefined : [1, 2] });
+        }
+      }
+      let path = careful || this.route(here, target, occupied, tiles, unit) || this.route(here, target, null, tiles, unit);
+      if (!path) {
+        move.retryAt = this.clock + 0.17;
+        move.waitingForTraffic = false;
+        return false;
+      }
+
+      let tilesToAvoid = careful ? new Set(avoided) : new Set();
+      if (move.waitingForTraffic) {
+        const allies = this.units.filter(other => other !== unit && other.hp > 0 &&
+          other.faction === unit.faction && this.distance(unit, other) < 3.1)
+          .map(other => this.cellAt(other.x, other.y)).filter(cell => cell !== here);
+        const blocked = new Set([...occupied, ...tilesToAvoid, ...allies]);
+        const detour = this.route(here, target, blocked, tiles, unit);
+        if (detour && detour.length <= path.length + 3) {
+          path = detour;
+          tilesToAvoid = new Set([...tilesToAvoid, ...allies]);
+        }
+      }
+      let next = path[0] ?? here;
+      if (this.stairAt(here) === next) {
+        const center = this.point(here);
+        if (this.distance(unit, center) > 0.08) return this.moveToward(unit, center, dt, tiles);
+        const landing = this.point(next);
+        const blockers = this.units.filter(other => other !== unit && other.hp > 0 && this.distance(other,landing) < .62);
+        if (blockers.length) {
+          // Opposing traffic must clear one end before another unit enters the stairs.
+          if (blockers.some(other => this.stateFor(other).goal != null &&
+              WORLD.floorOf(this.stateFor(other).goal) === WORLD.floorOf(here))) {
+            const aside = this.adjacent(here).find(cell => WORLD.walkable(tiles[cell]) && tiles[cell] !== 2 &&
+              !this.units.some(other => other !== unit && other.hp > 0 && this.distance(other,this.point(cell)) < .62));
+            if (aside != null && here < next) {
+              move.yieldStair = {cell:aside,landing,until:this.clock+2};
+              this.moveToward(unit,this.point(aside),dt,tiles);
+            }
+          }
+          return true;
+        }
+        Object.assign(unit, landing, { step: null });
+        return true;
+      }
+      const smoothingTiles = tilesToAvoid.size ? tiles.map((value, cell) => tilesToAvoid.has(cell) ? 0 : value) : tiles;
+      for (const cell of path.slice(1, 5)) {
+        const point = this.point(cell);
+        if (path.slice(0,path.indexOf(cell)+1).some(step => tiles[step] === 6) || tiles[here] === 6 ||
+            this.unitSpan(DATA.groups[unit.faction][unit.type]) > 1 ||
+            tiles[here] === 2 || tiles[cell] === 2 || !this.clearStep(unit, point, smoothingTiles)) continue;
+        const dx = point.x - unit.x;
+        const dy = point.y - unit.y;
+        const lengthSquared = dx * dx + dy * dy;
+        const blocked = enemies.some(enemy => {
+          const projection = ((enemy.x - unit.x) * dx + (enemy.y - unit.y) * dy) / lengthSquared;
+          if (projection <= 0 || projection >= 1) return false;
+          return Math.hypot(enemy.x - unit.x - projection * dx, enemy.y - unit.y - projection * dy) < 0.62;
+        });
+        if (!blocked) next = cell;
+      }
+      unit.step = { cell: next };
+    }
+    const goal = this.point(unit.step.cell);
+    const moved = this.moveToward(unit, goal, dt, tiles);
+    if (moved) {
+      move.waitingForTraffic = false;
+      if (this.distance(unit, goal) < 0.0001) unit.step = null;
+      return true;
+    }
+    unit.step = null;
+    move.waitingForTraffic = Boolean(move.collision);
+    move.retryAt = this.clock + (move.waitingForTraffic ? 0.18 : 0.12);
+    return move.waitingForTraffic;
+  }
+
+  moveToward(unit, goal, dt, tiles) {
+    const motion = this.stateFor(unit);
+    motion.collision = false;
+    if (this.prone(unit) || SPELL_RUNTIME.restraint(this,unit) || SPELL_RUNTIME.has(this,unit,"lethargic")) return false;
+    const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
+    const source = fear && this.units.find(other=>other.id===fear.source);
+    if (source && this.sight(unit,source) && this.distance(goal,source) < this.distance(unit,source)) return false;
+    const distance = this.distance(unit, goal);
+    if (distance < 0.0001 || unit.restrainedUntil > this.clock || unit.paralyzedUntil > this.clock) return false;
+    const raider = unit.faction === "raiders";
+    const stats = raider ? BOSS_COMBAT.form(this,unit,this.unitStats(unit.faction, unit.type, unit.level)) :
+      DATA.monsters[unit.type];
+    const fromCell = this.cellAt(unit.x, unit.y);
+    const toCell = this.cellAt(goal.x, goal.y);
+    const slowDoor = cell => this.tiles[cell] === 2 && !this.raid?.breachedDoors?.includes(cell);
+    const slowed = slowDoor(toCell) || slowDoor(fromCell);
+    const terrain = this.tiles[fromCell];
+    const fast = SPELL_RUNTIME.has(this,unit,"haste") ? 2 : 1;
+    const long = SPELL_RUNTIME.has(this,unit,"longstrider") ? 10 : 0;
+    const slowedBySpell = unit.slowUntil > this.clock || SPELL_RUNTIME.has(this,unit,"slow10");
+    const spiritSlow = unit.faction === "monsters" && SPELL_RUNTIME.zoneAt(this,unit,"spiritGuardians");
+    const speed = Math.max(0, (terrain === 6 && stats.swim ? stats.swim : stats.speed) * fast *
+      (spiritSlow ? .5 : 1) + long - (slowedBySpell ? 10 : 0));
+    const pace = speed / DATA.feetPerTile / DATA.round;
+    const thorns = this.raid?.thorns?.find(area => area.until > this.clock && this.distance(area,unit) <= 4 &&
+      this.units.some(source => source.id === area.source && source.hp > 0 && source.concentration === area.id));
+    const ice = SPELL_RUNTIME.zoneAt(this,unit,"ice","swarm","web","entangle");
+    const difficult = ice || thorns || this.greaseAt(unit) || this.squeezing(unit) || (terrain === 6 && !stats.swim);
+    const doorPace = raider ? 0.62 + (stats.door ?? 0) + 0.13 * Number(this.hasNews("miners")) -
+      0.19 * Number(this.hasNews("locksmiths")) : 0.62;
+    const exploring = raider && !unit.target && !unit.fleeing && !this.raid?.retreat && this.hasNews("detox");
+    const travel = Math.min(distance, pace * dt * (unit.target ? 1 : 1.65) * (slowed ? doorPace : 1) *
+      (difficult ? 0.5 : 1) * (exploring ? 0.82 : 1));
+    const angle = Math.atan2(goal.y - unit.y, goal.x - unit.x);
+    motion.intentAngle = angle;
+    const trial = travel >= distance ? goal :
+      { x: unit.x + travel * Math.cos(angle), y: unit.y + travel * Math.sin(angle) };
+    const trialCell = this.cellAt(trial.x,trial.y);
+    const span = this.unitSpan(stats);
+    if (!WORLD.walkable(tiles[trialCell]) || (span > 1 && trialCell !== fromCell &&
+        !this.fitsAt(trialCell,span,tiles))) return false;
+    const leavingEntry = unit.faction === "raiders" && this.entryProtected(fromCell);
+    const blockers = this.units.filter(other => {
+      if (other === unit || other.hp <= 0) return false;
+      if (leavingEntry && other.faction !== unit.faction) return false;
+      const otherSpan = this.unitSpan(DATA.groups[other.faction][other.type]);
+      if (this.distance(trial,other) !== Infinity && (span > 1 || otherSpan > 1)) {
+        const overlap = (first,second) => first.x+.38 > second.x-.38 && first.y+.38 > second.y-.38;
+        const at = (point,length) => ({x:point.x+length-1,y:point.y+length-1});
+        const hit = (point) => overlap(at(point,span),other) && overlap(at(other,otherSpan),point);
+        if (hit(trial) && !hit(unit)) return true;
+      }
+      const separation = this.distance(trial, other);
+      return separation < (other.faction === unit.faction ? 0.46 : 0.59) &&
+        separation < this.distance(unit, other) - 0.001 && this.sight(trial, other);
+    });
+    const queue = blockers.some(other => {
+      if (other.faction !== unit.faction || other.swing) return true;
+      const movement = this.stateFor(other);
+      const sameDirection = movement.movedAt + 0.22 > this.clock && Math.cos(movement.angle - angle) > 0.5;
+      const waitingAhead = movement.waitingForTraffic && movement.retryAt > this.clock &&
+        Math.cos(movement.intentAngle - angle) > 0.65;
+      const holdingFront = other.target != null && this.units.some(enemy => enemy.id === other.target && enemy.hp > 0 &&
+        this.distance(other, enemy) <= 1.06 && this.sight(other, enemy));
+      return sameDirection || waitingAhead || holdingFront;
+    });
+    if (queue || (blockers.length && this.clock - (unit.blockedSince ?? this.clock) < 0.34)) {
+      motion.collision = true;
+      unit.blockedSince ??= this.clock;
+      return false;
+    }
+    motion.movedAt = this.clock;
+    motion.angle = angle;
+    Object.assign(unit, trial, { facing: angle });
+    const crossed = this.cellAt(unit.x, unit.y);
+    if (thorns && crossed !== fromCell) {
+      const source = this.units.find(caster => caster.id === thorns.source);
+      this.hurt(unit,this.dice([2,4,0]),{damageType:"穿刺",source});
+    }
+    if (raider && crossed !== fromCell && slowDoor(crossed) && unit.hp > 0) {
+      this.tryNeedle(unit,crossed);
+      if (stats.breaksDoor) {
+        this.breachDoor(unit, crossed);
+        this.speak(unit, unit.type === "miner" ? "pickDoor" : "axeDoor", { key: "breach." + crossed, priority: 3 });
+      } else if (unit.type === "rogue" || unit.type === "victor") {
+        this.speak(unit, "rogueDoor", { key: "lock." + crossed, priority: 2 });
+      }
+    }
+    if (!blockers.length) delete unit.blockedSince;
+    return true;
+  }
+
+  takeCover(unit, stats, threats, dt) {
+    if ((stats.abilities?.[3] ?? 0) < 8 || this.unitSpan(stats) < 2) return false;
+    const archers = threats.filter(({enemy}) => DATA.raiders[enemy.type]?.range>5);
+    const motion = this.stateFor(unit);
+    if (!archers.length && !threats.length && motion.coverCell != null && motion.holdCoverUntil > this.clock) {
+      if (this.distance(unit,this.point(motion.coverCell)) > .1) this.walk(unit,motion.coverCell,dt);
+      return true;
+    }
+    if (!archers.length || threats.some(({distance})=>distance <= 1.06)) return false;
+    const here = this.cellAt(unit.x,unit.y);
+    const tiles = this.guardTerrain();
+    if ((motion.coverUntil ?? 0) <= this.clock) {
+      motion.coverUntil = this.clock+1;
+      motion.coverCell = null;
+      const exposed = archers[0].enemy;
+      const path = this.route(here,this.cellAt(exposed.x,exposed.y),null,tiles,unit);
+      if (path) return false;
+      for (const {cell,cost} of this.reachableCells(here,null,tiles,unit)) {
+        if (cost > 24) break;
+        if (cell !== here && archers.every(({enemy})=>this.footprint(cell,this.unitSpan(stats))
+          .every(point=>!this.sight(enemy,this.point(point))))) {
+          motion.coverCell = cell;
+          motion.holdCoverUntil = this.clock+6;
+          break;
+        }
+      }
+    }
+    return motion.coverCell != null && this.walk(unit,motion.coverCell,dt);
+  }
+
+  approachMelee(unit, enemy, reach, dt) {
+    const distance = this.distance(unit, enemy);
+    if (distance <= reach || distance > reach + 1.6) return false;
+    const fraction = (distance - reach + 0.13) / distance;
+    const point = { x: unit.x + (enemy.x - unit.x) * fraction, y: unit.y + (enemy.y - unit.y) * fraction };
+    const tiles = this.terrainFor(unit);
+    if (!this.canFight(point) || !tiles[this.cellAt(point.x, point.y)] || !this.clearStep(unit, point, tiles, true) ||
+        !this.moveToward(unit, point, dt, tiles)) return false;
+    unit.step = null;
+    return true;
+  }
+
+  approachingDoor(unit, destination) {
+    const tiles = this.terrainFor(unit);
+    const here = this.cellAt(unit.x, unit.y);
+    if (tiles[here] !== 2 && !this.adjacent(here).some(cell => tiles[cell] === 2)) return false;
+    const route = this.route(here, destination, null, tiles);
+    return Boolean(route?.length && (tiles[here] === 2 || tiles[route[0]] === 2));
+  }
+
+  canFight(point) {
+    const cell = this.cellAt(point.x, point.y);
+    return cell >= 0 && !this.entryProtected(cell) && !SPELL_RUNTIME.has(this,point,"banished");
+  }
+
+  canThreaten(unit, enemy, allowDowned = false) {
+    return unit.hp > 0 && (enemy.hp > 0 || (allowDowned && this.downed(enemy))) && enemy.faction !== unit.faction &&
+      this.canFight(unit) && this.canFight(enemy) && SPELL_RUNTIME.effect(this,unit,"charmed")?.source !== enemy.id;
+  }
+
+  visibleEnemies(unit, stats, origins = [unit]) {
+    if (unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind")) return [];
+    return this.units.filter(enemy => this.canThreaten(unit, enemy) &&
+      !SPELL_RUNTIME.concealed(this,unit,enemy))
+      .map(enemy => ({ enemy, distance: this.combatDistance(unit,enemy) }))
+      .filter(({ enemy, distance }) => distance <= stats.sight + 1e-8 && origins.some(origin => this.sight(origin,enemy)) &&
+        (enemy.hidden == null || distance <= 1.06 || stats.passive >= enemy.hidden || this.glowing(enemy)));
+  }
+
+  chooseTarget(unit, threats, ranged) {
+    let chosen;
+    let bestScore = Infinity;
+    for (const entry of threats) {
+      const enemy = entry.enemy;
+      const shielded = DATA.groups[enemy.faction][enemy.type].shield;
+      const bias = unit.orders?.target === "weak" ? 8 * (1 - enemy.hp / enemy.maxHp) :
+        unit.orders?.target === "caster" ? 10 * Number(Boolean(DATA.raiders[enemy.type]?.spell || DATA.raiders[enemy.type]?.healAbility)) :
+        unit.orders?.target === "carrier" ? 12 * Number(this.carried(enemy) > 0) : 0;
+      const backline = DATA.raiders[unit.type]?.backline && (DATA.monsters[enemy.type]?.range > 5 ||
+      DATA.monsters[enemy.type]?.altAttack || DATA.monsters[enemy.type]?.spellDC) ? 7 : 0;
+    const score = entry.distance * (ranged ? 0.24 : 1) - bias - backline +
+        (ranged && shielded ? 0.7 : 0) -
+        (ranged ? (1 - enemy.hp / enemy.maxHp) * 2.2 : 0) -
+        (enemy.id === unit.target ? 0.36 : 0);
+      if (score < bestScore) {
+        chosen = entry;
+        bestScore = score;
+      }
+    }
+    return chosen;
+  }
+
+  combatContact(unit, stats, personal) {
+    if (personal) {
+      const enemy = personal.enemy;
+      unit.lastSeen = { id: enemy.id, x: enemy.x, y: enemy.y, until: this.clock + 3.3 };
+      return unit.lastSeen;
+    }
+    const here = this.cellAt(unit.x, unit.y);
+    if (unit.faction === "raiders") {
+      let nearest;
+      let distance = stats.sight + 2;
+      for (const contact of this.contacts.values()) {
+        const nextDistance = this.distance(unit, contact);
+        if (contact.until > this.clock && nextDistance < distance) {
+          nearest = contact;
+          distance = nextDistance;
+        }
+      }
+      if (nearest && this.cellAt(nearest.x, nearest.y) !== here) return nearest;
+    }
+    const memory = unit.lastSeen;
+    const enemy = memory && this.units.find(other => other.id === memory.id);
+    if (memory && enemy && this.canThreaten(unit, enemy) && memory.until > this.clock &&
+        this.distance(unit, memory) > 0.48) return memory;
+    const warning = unit.guardAlarm;
+    if (!warning || warning.until <= this.clock || this.distance(unit, warning) <= 0.48) return null;
+    return warning;
+  }
+
+  relaySites() {
+    return this.placements.filter(entry => entry.type === "relay" && !this.raid?.disabledRelays?.includes(entry.cell))
+      .map(entry => ({ ...this.point(entry.cell), cell:entry.cell, room: this.closedRoomAt(entry.cell) }))
+      .filter(site => site.room);
+  }
+
+  alarmInReach(from, receiver) {
+    return this.distance(from, receiver) <= DATA.alarmRange && this.sight(from, receiver);
+  }
+
+  receiveAlarm(unit, alarm, room, radio = alarm.radio) {
+    if (radio && unit.orders?.relay != null && unit.orders.relay !== alarm.relayCell) return false;
+    if (unit.guardAlarm && unit.guardAlarm.sentAt >= alarm.sentAt) return false;
+    unit.guardAlarm = { ...alarm, room: room?.id ?? null, radio, forwardAt: this.clock + DATA.alarmStep };
+    const movement = this.stateFor(unit);
+    delete movement.tactic;
+    return true;
+  }
+
+  shareRoomAlarm(from, room, alarm, guards, radio = alarm.radio) {
+    for (const guard of guards) {
+      if (guard !== from && this.closedRoomAt(this.cellAt(guard.x, guard.y)) === room &&
+          this.alarmInReach(from, guard)) this.receiveAlarm(guard, alarm, room, radio);
+    }
+  }
+
+  sendRelayAlarm(from, room, alarm, sites) {
+    const sender = sites.find(site => site.room === room && this.alarmInReach(from, site));
+    if (alarm.radio || !sender) return;
+    const signals = this.raid.relayAlarms ??= {};
+    if (signals[room.id]?.sentAt >= alarm.sentAt) return;
+    if (!signals[room.id] || signals[room.id].until <= this.clock) {
+      this.writeLog(room.name + "的发报器发出了警报。");
+      this.speak(this.nearbyRaider(sender), "relay", { key: "relay." + room.id, priority: 3 });
+    }
+    signals[room.id] = { ...alarm, room: room.id, forwardAt: this.clock + DATA.alarmStep };
+    if (this.hasNews("relay")) {
+      const pulses = this.raid.relayPulses ??= {};
+      if ((pulses[room.id] ?? 0) <= this.clock) {
+        pulses[room.id] = this.clock + DATA.round;
+        for (const raider of this.units) {
+          if (raider.faction !== "raiders" || !this.canThreaten(from, raider) || !this.alarmInReach(sender, raider)) continue;
+          raider.confusedUntil = this.clock + 0.9;
+          this.combatText(raider, "混乱");
+        }
+      }
+    }
+  }
+
+  warnGuards(victim, attacker, origin) {
+    if (victim.faction !== "monsters" || !this.raid || !origin || !this.canFight(origin)) return;
+    if (attacker?.faction === victim.faction) return;
+    const room = this.closedRoomAt(this.cellAt(victim.x, victim.y));
+    const alarm = { id: attacker?.id ?? null, x: origin.x, y: origin.y, sentAt: this.clock,
+      until: this.clock + (room ? 36 : 10), radio: false };
+    this.receiveAlarm(victim, alarm, room);
+    if (!room) return;
+    const guards = this.units.filter(unit => unit.faction === "monsters" && unit.hp > 0);
+    this.shareRoomAlarm(victim, room, alarm, guards);
+    this.sendRelayAlarm(victim, room, alarm, this.relaySites());
+  }
+
+  passGuardAlarms() {
+    if (this.clock < (this.raid.guardSignalAt || 0)) return;
+    this.raid.guardSignalAt = this.clock + DATA.alarmStep;
+    const guards = this.units.filter(unit => unit.faction === "monsters" && unit.hp > 0);
+    const senders = guards.flatMap(unit => {
+      const alarm = unit.guardAlarm;
+      const room = this.closedRoomAt(this.cellAt(unit.x, unit.y));
+      return alarm?.until > this.clock && alarm.forwardAt <= this.clock && room?.id === alarm.room ?
+        [{ unit, alarm, room }] : [];
+    });
+    const signals = this.raid.relayAlarms || {};
+    for (const [id, packet] of Object.entries(signals)) if (packet.until <= this.clock) delete signals[id];
+    if (!senders.length && !Object.keys(signals).length) return;
+    const sites = this.relaySites();
+    for (const { unit, room, alarm } of senders) {
+      this.shareRoomAlarm(unit, room, alarm, guards);
+      this.sendRelayAlarm(unit, room, alarm, sites);
+    }
+    for (const site of sites) {
+      const newest = Object.values(signals).filter(alarm =>
+        alarm.room !== site.room.id && alarm.forwardAt <= this.clock)
+        .reduce((best, alarm) => !best || alarm.sentAt > best.sentAt ? alarm : best, null);
+      if (newest) this.shareRoomAlarm(site, site.room, {...newest, relayCell:site.cell}, guards, true);
+    }
+  }
+
+  combatPosition(unit, stats, contact, threats, mode) {
+    const motion = this.stateFor(unit);
+    const here = this.cellAt(unit.x, unit.y);
+    const target = this.cellAt(contact.x, contact.y);
+    const cached = motion.tactic;
+    if (cached?.mode === mode && cached.until > this.clock &&
+        (cached.target === target || (Number.isInteger(cached.cell) && contact.id != null && cached.enemy === contact.id &&
+          this.adjacent(cached.target).includes(target)))) return cached.cell;
+    const tiles = this.terrainFor(unit);
+    const ranged = stats.ranged ?? stats.range > 5;
+    const range = Math.min(stats.range / DATA.feetPerTile, stats.sight);
+    const allies = this.units.filter(other => other !== unit && other.hp > 0 && other.faction === unit.faction);
+    const enemies = threats.map(entry => entry.enemy);
+    const occupied = new Set(enemies.map(enemy => this.cellAt(enemy.x, enemy.y)));
+    const safeDistance = point => Math.min(this.distance(point, contact),
+      ...enemies.map(enemy => this.distance(point, enemy)));
+    const currentSafety = safeDistance(unit);
+    const maxSteps = mode === "back" ? 4 : ranged ? 6 : 10;
+    const queue = [{ cell: here, steps: 0 }];
+    const visited = new Set([here]);
+    let best = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < queue.length; i++) {
+      const { cell, steps } = queue[i];
+      const point = this.point(cell);
+      const distance = this.distance(point, contact);
+      const safety = safeDistance(point);
+      const firing = distance <= range + 0.06 && this.canFight(point) && this.sight(point, contact, false, tiles) &&
+        (!ranged || this.projectilePath(point, contact));
+      const eligible = mode === "back" ?
+        steps > 0 && safety > currentSafety + 0.48 && safety > 1.3 :
+        cell !== target && firing;
+      if (eligible) {
+        const crowd = allies.reduce((penalty, ally) => penalty +
+          (this.cellAt(ally.x, ally.y) === cell ? 2.1 : 0) +
+          (this.stateFor(ally).tactic?.cell === cell ? 1.4 : 0), 0);
+        const score = steps * (mode === "back" ? 0.8 : 1) + crowd +
+          (mode === "back" ? (firing ? 0 : 1.6) - Math.min(3.5, safety) * 1.45 :
+            ranged ? Math.max(0, 2.65 - safety) * 2.35 : distance);
+        if (score < bestScore) {
+          best = cell;
+          bestScore = score;
+        }
+      }
+      if (steps >= maxSteps) continue;
+      for (const next of this.neighbors(cell, tiles)) {
+        if (visited.has(next) || next === target || occupied.has(next)) continue;
+        visited.add(next);
+        queue.push({ cell: next, steps: steps + 1 });
+      }
+    }
+    motion.tactic = { mode, target, enemy: contact.id, cell: best, until: this.clock + 0.65 };
+    return best;
+  }
+
+  restrain(unit, dc, source = null, mode = "restrained") {
+    Object.assign(unit, { restrainedUntil:this.clock + 600, escapeDC:dc, escapeAt:this.clock, restrainedBy:source, holdMode:mode });
+  }
+
+  savingThrow(unit, ability, dc) {
+    const held = unit.paralyzedUntil > this.clock || SPELL_RUNTIME.has(this,unit,"paralyzed") ||
+      SPELL_RUNTIME.has(this,unit,"stunned");
+    if ((this.downed(unit) || held) && (ability === "str" || ability === "dex")) return false;
+    let roll = this.roll(20);
+    const disadvantage = ability === "dex" && (this.squeezing(unit) || SPELL_RUNTIME.restraint(this,unit) || (unit.holdMode !== "grappled" &&
+      unit.restrainedUntil > this.clock));
+    const advantage = ability === "con" && (unit.type === "ben" || unit.type === "dominic" || unit.type === "vera") &&
+      Boolean(unit.concentration) || ability === "dex" && SPELL_RUNTIME.has(this,unit,"haste") ||
+      (ability === "wis" || ability === "cha") && SPELL_RUNTIME.has(this,unit,"beacon");
+    if (advantage !== disadvantage) roll = advantage ? Math.max(roll,this.roll(20)) : Math.min(roll,this.roll(20));
+    const aura = unit.faction === "raiders" && this.units.some(other=>other.faction==="raiders" &&
+      other.hp>0 && DATA.raiders[other.type].aura && this.distance(unit,other)<=2);
+    const bonus = (aura ? 2 : 0) + this.unitStats(unit.faction,unit.type,unit.level).savingThrows[ability] +
+      SPELL_RUNTIME.saveModifier(this,unit);
+    if (roll+bonus >= dc) return true;
+    if (!unit.inspiration || unit.hp <= 0) return false;
+    unit.inspiration = false;
+    return this.roll(20)+bonus >= dc;
+  }
+
+  breathOrigins(position, span) {
+    const origins = [];
+    for (let y = 0; y < span; y++) {
+      for (let x = 0; x < span; x++) origins.push({x:position.x+x,y:position.y+y});
+    }
+    return origins;
+  }
+
+  inFireBreath(origin,target,angle,reach) {
+    const distance = this.distance(origin,target);
+    return distance <= reach+1e-8 &&
+      (distance < .5 || Math.cos(Math.atan2(target.y-origin.y,target.x-origin.x)-angle) >= Math.cos(Math.PI/6)-1e-8) &&
+      this.projectilePath(origin,target);
+  }
+
+  aimFireBreath(unit, stats, power, position, enemies) {
+    const reach = power.reach / DATA.feetPerTile;
+    const allies = this.units.filter(other => other !== unit && other.hp > 0 && other.faction === unit.faction &&
+      !DATA.monsters[other.type]?.fireImmune);
+    let best;
+    for (const origin of this.breathOrigins(position,this.unitSpan(stats))) {
+      if (!this.fitsAt(this.cellAt(origin.x,origin.y),1,this.guardTerrain())) continue;
+      const exposed = enemies.filter(enemy => this.distance(origin,enemy) <= reach+1e-8 && this.sight(origin,enemy) &&
+        this.projectilePath(origin,enemy));
+      for (const enemy of exposed) {
+        const distance = this.distance(origin,enemy);
+        const angle = Math.atan2(enemy.y-origin.y,enemy.x-origin.x);
+        const inCone = target => this.inFireBreath(origin,target,angle,reach);
+        if (allies.some(inCone)) continue;
+        const count = exposed.filter(inCone).length;
+        if (!best || count > best.count || (count === best.count && distance < best.distance)) {
+          best = {origin,angle,count,distance};
+        }
+      }
+    }
+    return best;
+  }
+
+  moveForFireBreath(unit, stats, power, threats, contact, dt) {
+    if (!contact || unit.orders?.station != null || unit.blindUntil > this.clock ||
+        SPELL_RUNTIME.has(this,unit,"blind") || (unit.powerReady?.[power.name] ?? 0) > this.clock ||
+        unit.powerReady?.[power.name] === -1) return false;
+    const motion = this.stateFor(unit);
+    const target = this.cellAt(contact.x,contact.y);
+    if (motion.breath?.target !== target || motion.breath.until <= this.clock) {
+      motion.breath = {target,until:this.clock+.5};
+      const here = this.cellAt(unit.x,unit.y);
+      const enemies = threats.length ? threats.map(({enemy}) => enemy) : [contact];
+      const tiles = this.guardTerrain();
+      const occupied = new Set(this.units.filter(other => other.hp > 0 && other !== unit).flatMap(other =>
+        this.footprint(this.cellAt(other.x,other.y),this.unitSpan(DATA.groups[other.faction][other.type]))));
+      for (const {cell,cost} of this.reachableCells(here,occupied,tiles,unit)) {
+        if (cost > 32) break;
+        if (WORLD.floorOf(cell) !== WORLD.floorOf(here) ||
+            this.footprint(cell,this.unitSpan(stats)).some(point => occupied.has(point))) continue;
+        if (this.aimFireBreath(unit,stats,power,this.point(cell),enemies)) {
+          motion.breath.cell = cell;
+          break;
+        }
+      }
+    }
+    const cell = motion.breath.cell;
+    return cell != null && this.walk(unit,cell,dt);
+  }
+
+  tryMonsterAbility(unit, stats, threats) {
+    if (!threats.length || unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind") ||
+        unit.combo || (unit.ready ?? 0) > this.clock) return false;
+    const closest = [...threats].sort((a,b)=>a.distance-b.distance)[0];
+    if (stats.faith && unit.faithUses > 0 && !(unit.faithUntil > this.clock)) {
+      this.castSpell("shield-of-faith",{mode:"monster",caster:unit});
+    }
+    if (stats.charge && closest.distance > 1.06 && closest.distance <= stats.speed / DATA.feetPerTile &&
+        this.clearStep(unit,closest.enemy,this.guardTerrain(),true) && (unit.chargeAt ?? 0) <= this.clock) {
+      const factor = (closest.distance - 1) / closest.distance;
+      const goal = {x:unit.x + (closest.enemy.x-unit.x)*factor, y:unit.y + (closest.enemy.y-unit.y)*factor};
+      unit.chargeAt = this.clock + DATA.round;
+      if (this.moveToward(unit,goal,DATA.round,this.guardTerrain())) this.combatText(unit,"冲锋");
+    }
+    if (stats.net && !unit.netUsed && closest.distance <= 3 && !(closest.enemy.restrainedUntil > this.clock)) {
+      unit.netUsed = true;
+      unit.ready = this.clock + DATA.round;
+      if (!this.savingThrow(closest.enemy,"dex",stats.net)) this.restrain(closest.enemy,stats.net);
+      this.combatText(unit,"粘性捕网");
+      return true;
+    }
+    for (const power of stats.powers ?? []) {
+      const states = unit.powerReady ??= {};
+      if (states[power.name] === -1 || (states[power.name] ?? 0) > this.clock) continue;
+      const breath = isFireBreath(power);
+      if (!breath && closest.distance > power.reach / DATA.feetPerTile) continue;
+      const aim = breath ? this.aimFireBreath(unit,stats,power,unit,threats.map(({enemy})=>enemy)) : null;
+      if (breath && !aim) continue;
+      if (power.recharge && states[power.name] > 0) {
+        if (this.roll(6) < power.recharge) {
+          states[power.name] = this.clock + DATA.round;
+          continue;
+        }
+        states[power.name] = 0;
+      }
+      if (aim) {
+        const {origin,angle} = aim;
+        const reach = power.reach / DATA.feetPerTile;
+        const targets = this.units.filter(target => target !== unit && (target.hp > 0 || this.downed(target)) &&
+          this.inFireBreath(origin,target,angle,reach));
+        unit.step = null;
+        this.applyMonsterPower(unit,power,origin,targets,angle);
+        return true;
+      }
+      const origin = power.shape === "pulse" || power.shape === "cone" ? unit : closest.enemy;
+      const angle = Math.atan2(closest.enemy.y-unit.y,closest.enemy.x-unit.x);
+      const targets = power.shape === "pair" ?
+        threats.filter(t => t.distance <= power.reach / DATA.feetPerTile).slice(0,2).map(t => t.enemy) :
+        this.units.filter(target => target !== unit && (target.hp > 0 || this.downed(target)) &&
+          this.projectilePath(origin,target) && this.distance(origin,target) <= (power.radius ?? power.reach) / DATA.feetPerTile &&
+          (power.shape !== "cone" || this.distance(unit,target) < .5 ||
+            Math.cos(Math.atan2(target.y-unit.y,target.x-unit.x)-angle) >= .866));
+      if (!targets.length || (power.shape !== "pulse" && targets.some(target => target.faction === unit.faction))) continue;
+      if (power.spellId) {
+        if (!this.castSpell(power.spellId,{mode:"monster",caster:unit,power,origin,targets}).ok) continue;
+      } else this.applyMonsterPower(unit,power,origin,targets,angle);
+      return true;
+    }
+    return false;
+  }
+
+  applyFaith(unit) {
+    unit.faithUses--;
+    unit.faithUntil = this.clock + 600;
+    unit.concentration = "faith";
+    this.combatText(unit,SPELLS.get("shield-of-faith").name);
+  }
+
+  applyMonsterPower(unit,power,origin,targets,angle) {
+    unit.powerReady[power.name] = power.once ? -1 : this.clock + DATA.round;
+    unit.ready = this.clock + DATA.round;
+    if (power.shape === "thorns") {
+      delete unit.faithUntil;
+      unit.concentration = this.clock;
+      (this.raid.thorns ??= []).push({ x:origin.x, y:origin.y, source:unit.id, id:unit.concentration, until:this.clock+600 });
+    } else for (const target of targets) {
+      if (power.shape === "pulse" && target.faction === unit.faction) continue;
+      const saved = this.savingThrow(target,power.save,power.dc);
+      if (power.dice) {
+        const damage = this.dice(power.dice) + (power.extraDice ? this.dice(power.extraDice) : 0);
+        this.hurt(target,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:power.damageType});
+      }
+      if (!saved && power.prone) target.proneUntil = this.clock + DATA.round/2;
+      if (!saved && power.paralyze) {
+        delete unit.faithUntil;
+        unit.concentration = this.clock;
+        Object.assign(target,{paralyzedUntil:this.clock+60,paralyzeDC:power.dc,paralyzeSaveAt:this.clock+DATA.round,
+          paralyzeSource:unit.id,paralyzeId:unit.concentration});
+      }
+    }
+    this.combatText(unit,power.spellId ? SPELLS.get(power.spellId).name : power.name);
+    const reach = (power.radius ?? power.reach) / DATA.feetPerTile;
+    if (power.shape === "cone" && power.damageType === "火焰" && Number.isFinite(angle)) {
+      unit.facing = angle;
+      const tiles = [];
+      for (let y = Math.floor(origin.y-reach); y <= Math.floor(origin.y+reach); y++) {
+        for (let x = Math.floor(origin.x-reach); x <= Math.floor(origin.x+reach); x++) {
+          const cell = this.cellAt(x+.5,y+.5);
+          if (cell >= 0 && this.projectilePath(origin,{x:x+.5,y:y+.5})) tiles.push(cell);
+        }
+      }
+      this.effects.push({kind:"fireBreath",x:origin.x,y:origin.y,angle,reach,tiles,start:this.clock,until:this.clock+.68});
+    } else {
+      this.effects.push({kind:"ring",x:origin.x,y:origin.y,radius:reach,
+        color:power.damageType==="火焰" ? "#f5a267" : "#b9a8df",until:this.clock+.5});
+    }
+    this.onEvent("sound","magic");
+    this.raid.engaged = true;
+  }
+
+  redirectAttack(attacker, defender) {
+    if (defender.hp <= 0 || !DATA.monsters[defender.type]?.redirect || defender.reactionAt > this.clock ||
+        defender.blindUntil > this.clock || !this.sight(defender, attacker)) return defender;
+    const ally = this.units.filter(unit => unit !== defender && unit.faction === defender.faction &&
+      unit.hp > 0 && this.canFight(unit) && this.distance(unit, defender) <= 1.06)
+      .sort((a, b) => this.distance(a, defender) - this.distance(b, defender))[0];
+    if (!ally) return defender;
+    const { x, y } = defender;
+    Object.assign(defender, { x: ally.x, y: ally.y, step: null, reactionAt: this.clock + DATA.round });
+    Object.assign(ally, { x, y, step: null });
+    for (const effect of this.effects) {
+      if (effect.kind !== "swing") continue;
+      if (effect.source === ally.id) Object.assign(effect, { x, y });
+      if (effect.source === defender.id) Object.assign(effect, { x: defender.x, y: defender.y });
+    }
+    this.combatText(defender, "挡刀");
+    return ally;
+  }
+
+  glowing(unit) {
+    if (SPELL_RUNTIME.has(this,unit,"faerie")) return true;
+    const mark = unit.faerie;
+    return mark?.until > this.clock && this.units.some(caster =>
+      caster.id === mark.source && caster.hp > 0 && caster.concentration === mark.id);
+  }
+
+  startRage(unit) {
+    if (!(unit.rageUses > 0) || unit.ragingUntil > this.clock || unit.bonusUntil > this.clock) return;
+    unit.rageUses--;
+    unit.ragingUntil = this.clock + DATA.round;
+    unit.bonusUntil = this.clock + DATA.round;
+    this.combatText(unit, "狂暴", "#ffaf77");
+  }
+
+  prepareStrike(unit, enemy, stats) {
+    if (stats.rage) {
+      this.startRage(unit);
+      if (unit.ragingUntil > this.clock) unit.ragingUntil = this.clock + DATA.round;
+    }
+    if (unit.bonusUntil > this.clock) return;
+    if (stats.innate && unit.innateUses > 0 && !(unit.innateUntil > this.clock)) {
+      unit.innateUses--;
+      unit.innateUntil = this.clock + 60;
+      unit.bonusUntil = this.clock + DATA.round;
+      this.combatText(unit, "先天术法", "#ffb7da");
+    }
+    if (!stats.mark || (unit.markUntil > this.clock && unit.markTarget &&
+        this.units.some(other => other.id === unit.markTarget && other.hp > 0))) return;
+    this.castSpell("hunters-mark",{mode:"rider",caster:unit,target:enemy});
+  }
+
+  applyHunterMark(unit,enemy) {
+    if (!(unit.markUntil > this.clock)) {
+      if (!(unit.markUses > 0)) return;
+      unit.markUses--;
+      unit.markUntil = this.clock + 3600;
+    }
+    unit.markTarget = enemy.id;
+    unit.bonusUntil = this.clock + DATA.round;
+    this.combatText(enemy, SPELLS.get("hunters-mark").name, "#b8efff");
+  }
+
+  classDamage(unit, enemy, stats, critical, advantage, disadvantage) {
+    let extra = 0;
+    if (stats.rage && unit.ragingUntil > this.clock) extra += 2;
+    if ((stats.mark && unit.markTarget === enemy.id && unit.markUntil > this.clock) ||
+        SPELL_RUNTIME.effect(this,enemy,"hunterMark")?.source === unit.id) {
+      extra += this.dice([1, 6, 0], critical);
+    }
+    if (stats.hunter && enemy.hp < enemy.maxHp && !(unit.hunterExtraAt > this.clock)) {
+      unit.hunterExtraAt = this.clock+DATA.round;
+      extra += this.dice([1,8,0],critical);
+    }
+    if (stats.sneak && !(disadvantage && !advantage) && !(unit.sneakAt > this.clock)) {
+      const nearbyAlly = this.units.some(ally => ally !== unit && ally.faction === unit.faction &&
+        ally.hp > 0 && (ally.proneUntil ?? 0) <= this.clock &&
+        this.distance(ally, enemy) <= 1.06 && this.sight(ally, enemy));
+      if ((advantage && !disadvantage) || nearbyAlly) {
+        unit.sneakAt = this.clock + DATA.round;
+        const trip = unit.type === "kane" && this.combatDistance(unit,enemy) <= fiveFootReach &&
+          DATA.monsters[enemy.type]?.size !== "huge" && !this.prone(enemy);
+        extra += this.dice([Math.ceil(unit.level / 2)-Number(trip), 6, 0], critical);
+        if (trip && !this.savingThrow(enemy,"dex",15+(stats.difficultyBonus ?? 0))) enemy.proneUntil = this.clock+DATA.round;
+        this.combatText(unit, "偷袭", "#ddc0fb");
+      }
+    }
+    if (stats.glory && !(unit.bonusUntil > this.clock) && (unit.smiteUses > 0 || unit.spellSlots[0] > 0 &&
+        !(unit.slotUntil > this.clock))) {
+      if (unit.smiteUses > 0) unit.smiteUses--;
+      else {
+        unit.spellSlots[0]--;
+        unit.slotUntil = this.clock+DATA.round;
+      }
+      unit.bonusUntil = this.clock+DATA.round;
+      extra += this.dice([DATA.monsters[enemy.type]?.role?.match(/邪魔|不死/) ? 3 : 2,8,0],critical);
+      this.combatText(unit,"至圣斩");
+      if (unit.channelDivinity > 0) {
+        unit.channelDivinity--;
+        let boost = this.dice([2,8,unit.level]);
+        for (const ally of this.livingRaiders().filter(ally=>this.distance(unit,ally)<=6)
+          .sort((a,b)=>a.hp/a.maxHp-b.hp/b.maxHp)) {
+          const value = Math.min(boost,Math.ceil(boost/2));
+          ally.tempHp = Math.max(ally.tempHp ?? 0,value);
+          boost -= value;
+        }
+        this.combatText(unit,"激励斩");
+      }
+    } else if (!stats.glory && stats.smite && unit.smiteUses > 0 && !(unit.bonusUntil > this.clock)) {
+      extra += this.castSpell("divine-smite",{mode:"rider",caster:unit,target:enemy,critical}).damage;
+    }
+    return extra;
+  }
+
+  applyDivineSmite(unit,critical) {
+    unit.smiteUses--;
+    unit.bonusUntil = this.clock + DATA.round;
+    this.combatText(unit,SPELLS.get("divine-smite").name,"#ffdc8c");
+    return this.dice([2,8,0],critical);
+  }
+
+  burstDamage(stats, critical) {
+    let extra = stats.cha;
+    let damage = 0;
+    let count = stats.dice[0] * (critical ? 2 : 1);
+    while (count-- > 0) {
+      const face = this.roll(8);
+      damage += face;
+      if (face === 8 && extra > 0) {
+        count++;
+        extra--;
+      }
+    }
+    return damage + stats.dice[2];
+  }
+
+  rollAttack(unit, enemy, stats, threats) {
+    this.prepareStrike(unit, enemy, stats);
+    const targetStats = this.unitStats(enemy.faction, enemy.type, enemy.level);
+    const distance = this.combatDistance(unit,enemy);
+    let defense = SPELL_RUNTIME.armor(this,enemy,enemy.wolfUntil > this.clock ? 12+(targetStats.difficultyBonus ?? 0) : targetStats.ac,targetStats.dex) +
+      (enemy.faithUntil > this.clock && !SPELL_RUNTIME.has(this,enemy,"faith") ? 2 : 0);
+    const close = distance <= fiveFootReach;
+    const ranged = stats.ranged ?? stats.range > 5;
+    const downed = this.downed(enemy);
+    const prone = this.prone(enemy);
+    const mocked = SPELL_RUNTIME.effect(this,unit,"mocked");
+    const frightened = SPELL_RUNTIME.effect(this,unit,"frightened");
+    const feared = frightened && this.units.find(other=>other.id===frightened.source && this.sight(unit,other));
+    const disadvantage = Boolean(mocked || feared || SPELL_RUNTIME.restraint(this,unit) || SPELL_RUNTIME.has(this,unit,"blind") || SPELL_RUNTIME.has(this,unit,"poison") ||
+      SPELL_RUNTIME.has(this,enemy,"blur") || this.squeezing(unit) || unit.sapUntil > this.clock || unit.blindUntil > this.clock || unit.poisonUntil > this.clock ||
+      (unit.restrainedUntil > this.clock && (unit.holdMode !== "grappled" || unit.restrainedBy !== enemy.id)) ||
+      this.prone(unit) || (prone && !close) ||
+      (ranged && (threats.some(item => item.enemy.hp > 0 && item.distance <= fiveFootReach) ||
+        distance > stats.range / DATA.feetPerTile)));
+    unit.vex ??= {};
+    for (const id of Object.keys(unit.vex)) if (unit.vex[id] <= this.clock) delete unit.vex[id];
+    const guide = SPELL_RUNTIME.effect(this,enemy,"guided");
+    const paralyzed = enemy.paralyzedUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"paralyzed");
+    const advantage = Boolean(guide || paralyzed || SPELL_RUNTIME.restraint(this,enemy) || SPELL_RUNTIME.has(this,enemy,"stunned") ||
+      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || downed || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") || enemy.paralyzedUntil > this.clock || (stats.spell && unit.innateUntil > this.clock) ||
+      unit.vex[enemy.id] || enemy.blindUntil > this.clock || this.glowing(enemy) ||
+      (prone && close) || (unit.hidden != null && unit.hidden > targetStats.passive) ||
+      unit.wolfUntil > this.clock && this.units.some(ally=>ally!==unit && ally.faction===unit.faction &&
+        ally.hp>0 && this.combatDistance(ally,enemy)<=fiveFootReach && !SPELL_RUNTIME.has(this,ally,"stunned") &&
+        !SPELL_RUNTIME.has(this,ally,"paralyzed")));
+    delete unit.hidden;
+    let rolled = this.roll(20);
+    if (advantage !== disadvantage) {
+      const other = this.roll(20);
+      rolled = advantage ? Math.max(rolled, other) : Math.min(rolled, other);
+    }
+    unit.sapUntil = 0;
+    delete unit.vex[enemy.id];
+    const naturalCritical = rolled === 20 || stats.champion && rolled === 19;
+    let total = rolled + stats.toHit + SPELL_RUNTIME.attackModifier(this,unit,enemy);
+    SPELL_RUNTIME.consume(unit,mocked);
+    SPELL_RUNTIME.consume(enemy,guide);
+    if (rolled > 1 && !naturalCritical && total < defense && unit.inspiredUntil > this.clock) {
+      delete unit.inspiredUntil;
+      total += this.roll(6);
+      this.combatText(unit, "吟游激励", "#efb5e1");
+    }
+    const maneuverSpent = stats.battleMaster && rolled > 1 && total < defense && unit.superiority > 0;
+    if (maneuverSpent) {
+      unit.superiority--;
+      total += this.roll(8);
+      this.combatText(unit,"精准攻击");
+    }
+    if (rolled !== 1) defense = BOSS_COMBAT.shield(this,enemy,unit,total,defense,naturalCritical);
+    const hit = naturalCritical || (rolled !== 1 && total >= defense);
+    const critical = naturalCritical || (hit && (downed || paralyzed) && close);
+    if (hit && enemy.hp > 0 && targetStats.spellDC && !(enemy.reactionAt > this.clock) &&
+        !(enemy.blindUntil > this.clock) && this.sight(enemy, unit)) {
+      enemy.reactionAt = this.clock + DATA.round;
+      if (!this.savingThrow(unit, "wis", targetStats.spellDC)) {
+        this.combatText(enemy, "倒霉");
+        return { damage: 0, critical: false, shield: false, hit: false };
+      }
+    }
+    const bonusDice = hit && advantage && !disadvantage ? stats.advantageDice : null;
+    const bonus = bonusDice ? this.dice(bonusDice, critical) : 0;
+    const base = hit ? (stats.burst ? this.burstDamage(stats, critical) : this.dice(stats.dice, critical)) : 0;
+    const extra = hit ? this.classDamage(unit, enemy, stats, critical, advantage, disadvantage) : 0;
+    let tripDamage = 0;
+    if (hit && stats.battleMaster && !maneuverSpent && unit.superiority>0 && DATA.monsters[enemy.type]?.size === "large" &&
+        !this.prone(enemy)) {
+      unit.superiority--;
+      tripDamage = this.dice([1,8,0],critical);
+      if (!this.savingThrow(enemy,"str",15+(stats.difficultyBonus ?? 0))) enemy.proneUntil = this.clock+DATA.round;
+      this.combatText(unit,"绊摔攻击");
+    }
+    if (hit && unit.wolfUntil > this.clock && this.unitSpan(DATA.monsters[enemy.type]) === 1) {
+      enemy.proneUntil = this.clock+DATA.round;
+    }
+    const secondary = hit && stats.extraDice && !(stats.extraType === "火焰" && DATA.monsters[enemy.type]?.fireImmune) ?
+      this.dice(stats.extraDice, critical) : 0;
+    const shield = !hit && rolled > 1 && targetStats.shield && total >= defense - 2;
+    const physical = stats.damageType ? ["穿刺", "挥砍", "钝击", "挥砍 / 穿刺"].includes(stats.damageType) :
+      !stats.spell && stats.weapon !== "bolt" && stats.weapon !== "hexStick";
+    const result = { damage: base + bonus + extra + tripDamage + Number(hit && unit.type==="vera")*stats.cha,
+      critical, shield, hit, mastery: stats.mastery, physical,
+      damageType: stats.damageType, onHit: stats.onHit,
+      secondary:secondary ? {amount:secondary,type:stats.extraType} : undefined,
+      poisonArrow:stats.poisonArrow ? (unit.level>=4 ? 14 : 12)+(stats.difficultyBonus ?? 0) : 0 };
+    if (unit.faction === "monsters" && ranged && bonusDice && !critical) result.advantageDamage = true;
+    return result;
+  }
+
+  attack(unit, enemy, stats, threats) {
+    if (stats.spellId) {
+      if (!this.castSpell(stats.spellId,{mode:"attack",caster:unit,target:enemy,stats,threats}).ok) this.finishStrike(unit);
+    } else this.launchAttack(unit,enemy,stats,threats);
+  }
+
+  launchAttack(unit, enemy, stats, threats) {
+    if (!this.canThreaten(unit, enemy, unit.faction === "monsters")) return;
+    SPELL_RUNTIME.clearInvisibility(this,unit);
+    const angle = Math.atan2(enemy.y - unit.y, enemy.x - unit.x);
+    unit.facing = angle;
+    if (unit.combo) unit.combo.waiting = true;
+    if (!(stats.ranged ?? stats.range > 5)) {
+      const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
+      const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
+      unit.swing = { target: enemy.id, angle, second, start: this.clock, impactAt: this.clock + windup };
+      unit.step = null;
+      this.showSwing(unit);
+      this.onEvent("sound", "swing");
+      return;
+    }
+
+    if (stats.weapon === "dagger") unit.daggers--;
+    if (unit.ammo != null) unit.ammo--;
+    enemy = this.redirectAttack(unit, enemy);
+    const result = this.rollAttack(unit, enemy, stats, threats);
+    const distance = this.distance(unit, enemy);
+    const flight = Math.min(0.72, Math.max(0.20, distance / 12));
+    const offset = result.hit || result.shield ? 0 : 0.43;
+    this.shots.push({
+      ...result, x: unit.x, y: unit.y,
+      toX: enemy.x - Math.sin(angle) * offset, toY: enemy.y + Math.cos(angle) * offset,
+      source: unit.id, target: enemy.id, weapon: stats.weapon,
+      color: stats.spell ? "#ff9e5e" : stats.weapon === "bow" ? "#e6d4a5" : stats.color,
+      start: this.clock, lastAt: this.clock, until: this.clock + flight
+    });
+    this.onEvent("sound", stats.spell || stats.weapon === "bolt" ? "magic" : "bow");
+  }
+
+  showSwing(unit) {
+    const stats = DATA.groups[unit.faction][unit.type];
+    const { angle, start, impactAt } = unit.swing;
+    this.effects.push({ kind: "swing", source: unit.id, x: unit.x, y: unit.y, angle, start, impactAt,
+      weapon: stats.weapon, color: stats.color, until: impactAt + 0.29 });
+  }
+
+  finishStrike(unit) {
+    if (!unit?.combo) return;
+    if (unit.combo.remaining > 0 && unit.hp > 0) {
+      unit.combo.waiting = false;
+      unit.combo.nextAt = this.clock + 0.15;
+    } else delete unit.combo;
+  }
+
+  impact(unit, enemy, result, angle, projectile = null) {
+    const origin = projectile ?? unit;
+    if (enemy.hp <= 0 && !this.downed(enemy)) return;
+    if (projectile && unit?.faction === "monsters" && result.hit && !result.critical &&
+        this.downed(enemy) && this.distance(origin, enemy) <= fiveFootReach) {
+      const stats = DATA.monsters[unit.type];
+      const weapon = stats.altAttack?.weapon === result.weapon ? stats.altAttack : stats;
+      const [count, sides] = weapon.dice ?? stats.dice;
+      let extraDamage = this.dice([count, sides, 0]);
+      const bonusDice = weapon.advantageDice ?? stats.advantageDice;
+      if (result.advantageDamage && bonusDice) extraDamage += this.dice([bonusDice[0], bonusDice[1], 0]);
+      result = { ...result, damage: result.damage + extraDamage, critical: true };
+    }
+    if (result.hit && result.mastery === "sap") enemy.sapUntil = this.clock + DATA.round;
+    if (result.damage > 0 || result.shield) this.warnGuards(enemy, unit, origin);
+    if (result.hit && enemy.hp > 0 && projectile && result.physical && DATA.monsters[enemy.type]?.deflect &&
+        (enemy.deflectAt ?? 0) <= this.clock && (enemy.reactionAt ?? 0) <= this.clock) {
+      const deflected = Math.max(0, result.damage - this.dice([1,10,6]));
+      Object.assign(enemy, { deflectAt:this.clock + DATA.round, reactionAt:this.clock + DATA.round });
+      if (!deflected && unit?.hp > 0 && this.distance(enemy,unit) <= 12 && this.sight(enemy,unit) &&
+          !this.savingThrow(unit, "dex", 17)) this.hurt(unit, this.dice([1,10,6]), { damageType:"力场" });
+      result = {...result, damage:deflected};
+    }
+    if (result.hit && unit && result.damage > 0) {
+      if (result.onHit === "vitality") unit.tempHp = Math.max(unit.tempHp ?? 0, result.damage);
+      if (result.onHit === "prone") enemy.proneUntil = Math.max(enemy.proneUntil ?? 0, this.clock + DATA.round / 2);
+      if (result.onHit === "poison") enemy.poisonUntil = this.clock + DATA.round * 2;
+      if (result.onHit === "pincer" && enemy.hp > 0) {
+        this.restrain(enemy, 12, unit.id, "grappled");
+        unit.pincerTarget = enemy.id;
+      }
+    }
+    if (!result.hit && unit?.hp > 0 && DATA.monsters[enemy.type]?.stickyShield &&
+        origin === unit && this.distance(unit, enemy) <= fiveFootReach && (enemy.reactionAt ?? 0) <= this.clock) {
+      enemy.reactionAt = this.clock + DATA.round;
+      if (!this.savingThrow(unit, "str", 11)) this.restrain(unit, 11, enemy.id, "grappled");
+    }
+    const frost = !projectile && result.hit && enemy.tempHp > 0 ? SPELL_RUNTIME.effect(this,enemy,"agathys") : null;
+    const venom = result.hit && result.poisonArrow && enemy.hp > 0 &&
+      !this.savingThrow(enemy,"con",result.poisonArrow) ? {amount:this.dice([1,4,0]),type:"毒素"} : undefined;
+    this.hurt(enemy, result.damage, { critical: result.critical, shield: result.shield, physical: result.physical, angle,
+      damageType: result.damageType, source: origin,attacker:unit,
+      secondary:[result.secondary,venom].filter(Boolean) });
+    if (frost && unit?.hp > 0) this.hurt(unit,frost.amount,{damageType:"寒冷",source:enemy});
+    const fire = result.hit && !projectile && unit?.hp > 0 && this.distance(unit,enemy) <= fiveFootReach &&
+      SPELL_RUNTIME.effect(this,enemy,"fireShield");
+    if (fire) this.hurt(unit,this.dice([2,8,0]),{damageType:fire.type,source:enemy});
+    if (result.damage > 0 && enemy.hp > 0 && unit?.hp > 0 && result.mastery === "vex") {
+      unit.vex ??= {};
+      unit.vex[enemy.id] = this.clock + DATA.round + 0.9;
+    }
+  }
+
+  resolveSwing(unit, stats) {
+    const swing = unit.swing;
+    delete unit.swing;
+    if (swing.second) stats = { ...stats, ...stats.secondStrike };
+    const enemy = this.units.find(other => other.id === swing.target);
+    if (enemy && this.canThreaten(unit, enemy, unit.faction === "monsters") && this.sight(unit, enemy) &&
+        this.combatDistance(unit,enemy) <= stats.range / DATA.feetPerTile +
+          (this.downed(enemy) ? 1e-8 : 0.06 + DATA.meleeLunge)) {
+      const target = this.redirectAttack(unit, enemy);
+      this.impact(unit, target, this.rollAttack(unit, target, stats, []), swing.angle);
+    } else {
+      this.combatText({ x: unit.x + Math.cos(swing.angle) * 0.9, y: unit.y + Math.sin(swing.angle) * 0.9 }, "挥空");
+      this.onEvent("sound", "miss");
+    }
+    this.finishStrike(unit);
+  }
+
+  shotPoint(shot, time) {
+    const progress = Math.max(0, Math.min(1, (time - shot.start) / (shot.until - shot.start)));
+    return { x: shot.x + (shot.toX - shot.x) * progress, y: shot.y + (shot.toY - shot.y) * progress };
+  }
+
+  shotContact(from, to, enemy) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const x = from.x - enemy.x;
+    const y = from.y - enemy.y;
+    const radius = 0.29;
+    const c = x * x + y * y - radius * radius;
+    if (c <= 0) return from;
+    const a = dx * dx + dy * dy;
+    const b = x * dx + y * dy;
+    const discriminant = b * b - a * c;
+    if (!a || b >= 0 || discriminant < 0) return null;
+    const contact = (-b - Math.sqrt(discriminant)) / a;
+    return contact >= 0 && contact <= 1 ? { x: from.x + dx * contact, y: from.y + dy * contact } : null;
+  }
+
+  projectilePath(from, to) {
+    const clear = cell => WORLD.walkable(this.tiles[cell]) && !this.entryProtected(cell) &&
+      (this.tiles[cell] !== 2 || this.doorOpen(cell));
+    return clear(this.cellAt(from.x, from.y)) && this.trace(from, to, clear);
+  }
+
+  resolveShots() {
+    this.shots = this.shots.filter(shot => {
+      const source = this.units.find(unit => unit.id === shot.source);
+      const enemy = this.units.find(unit => unit.id === shot.target);
+      const from = this.shotPoint(shot, shot.lastAt ?? shot.start);
+      const to = this.shotPoint(shot, this.clock);
+      const contact = (shot.hit || shot.shield) && enemy &&
+        (enemy.hp > 0 || this.downed(enemy)) && this.canFight(enemy) ?
+        this.shotContact(from, to, enemy) : null;
+      const angle = Math.atan2(shot.toY - shot.y, shot.toX - shot.x);
+      if (this.canFight(shot) && this.projectilePath(from, contact || to)) {
+        if (contact) this.impact(source, enemy, shot, angle, shot);
+        else if (this.clock < shot.until) {
+          shot.lastAt = this.clock;
+          return true;
+        } else {
+          this.combatText(to, "未命中");
+          this.onEvent("sound", "miss");
+        }
+      } else {
+        this.sparks(from, angle, "#dbbe96", "wall");
+      }
+      this.finishStrike(source);
+      return false;
+    });
+  }
+
+  noticeTraps(unit, stats) {
+    const scout = this.livingRaiders().find(raider=>DATA.raiders[raider.type].mapLeader);
+    const bonus = !stats.special && this.hasNews("victorRich") ? 15 : 0;
+    const detect = Math.min(99,(stats.detect ?? 0)+bonus+(scout && this.distance(scout,unit)<=7 ? 30 : 0));
+    if (!detect || unit.blindUntil > this.clock || unit.trapNoticeAt > this.clock) return;
+    unit.trapNoticeAt = this.clock + 0.22;
+    for (const trap of this.trapStates) {
+      const point = this.point(trap.cell);
+      if (trap.disabled || unit.trapsChecked?.includes(trap.cell) ||
+          this.distance(unit, point) > 3.4 || !this.sight(unit, point)) continue;
+      (unit.trapsChecked ??= []).push(trap.cell);
+      if (unit.type === "kara" ? this.roll(20)+6 < (this.trapStats(trap.type).dc ?? 12) :
+          this.roll(100) > detect) continue;
+      this.speak(unit,"avoid",{key:"trapAvoid."+trap.cell,priority:4});
+      (unit.knownTraps ??= []).push(trap.cell);
+      if (stats.mapLeader) for (const ally of this.livingRaiders()) {
+        if (ally===unit || this.distance(ally,unit)>7) continue;
+        if (!(ally.knownTraps ??= []).includes(trap.cell)) ally.knownTraps.push(trap.cell);
+        ally.step = null;
+      }
+      unit.step = null;
+      this.stateFor(unit).retryAt = 0;
+      this.combatText(unit, "发现机关", "#b5dcff");
+    }
+  }
+
+  prioritizeLoot(unit, leader, threats, dt) {
+    if (this.raid.fightingDanger) return false;
+    if (this.raid.tactics !== "snatch" && this.raid.tactics !== "rush" && !DATA.raiders[unit.type].snatch) return false;
+    if (!leader || unit.combo?.waiting || threats.some(threat => threat.distance < 0.85)) return false;
+    const search = this.raid.search;
+    const target = search.goal;
+    if (target === null || !search.tiles[target]) return false;
+    const item = search.vaults.includes(target) || search.drops.some(drop => drop.cell === target);
+    if (!item && this.raid.tactics === "rush" && threats.length && unit.type !== "rogue" && unit.type !== "monk") return false;
+    if (item && this.distance(unit, this.point(target)) <= 0.47) return true;
+    return this.walk(unit, target, dt);
+  }
+
+  tryRelayShot(unit, stats, threats) {
+    if (!stats.sabotage || unit.blindUntil > this.clock || unit.combo ||
+        (unit.ready ?? 0) > this.clock || threats.some(threat => threat.distance < 2)) return false;
+    const relay = this.placements.find(entry => {
+      if (entry.type !== "relay" || this.raid.disabledRelays?.includes(entry.cell)) return false;
+      const point = this.point(entry.cell);
+      return this.distance(unit, point) <= stats.sight && this.projectilePath(unit, point) &&
+        (unit.type !== "vera" || this.sight(unit,point));
+    });
+    if (!relay) return false;
+    unit.ready = this.clock + DATA.round;
+    const point = this.point(relay.cell);
+    unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
+    const d20 = this.roll(20);
+    const attack = unit.type === "vera" ? stats.spellAttackBonus : stats.toHit;
+    const hit = d20 === 20 || (d20 !== 1 && d20 + attack >= 12);
+    this.effects.push({ ...point, kind: "ring", color: hit ? "#bdb0ff" : "#9b91ad", radius: 0.48, until: this.clock + 0.55 });
+    this.onEvent("sound", "magic");
+    if (hit && unit.type === "vera") {
+      const health = this.raid.relayHp ??= {};
+      health[relay.cell] = (health[relay.cell] ?? 8) - Math.round(this.dice([1,10,0],d20===20)*stats.damagePercent/100);
+      this.combatText(point,"火焰箭");
+      if (health[relay.cell] > 0) return true;
+    }
+    if (hit) {
+      (this.raid.disabledRelays ??= []).push(relay.cell);
+      const room = this.closedRoomAt(relay.cell);
+      if (room && this.raid.relayAlarms && !this.relaySites().some(site => site.room === room)) {
+        delete this.raid.relayAlarms[room.id];
+      }
+      this.writeLog("魔契师打坏了发报器，本轮停止收发。", "loss");
+      this.speak(unit, "warlockRelay", { key: "brokenRelay." + relay.cell, priority: 3 });
+    } else this.combatText(point, "未命中");
+    return true;
+  }
+
+  breachDoor(unit, cell) {
+    (this.raid.breachedDoors ??= []).push(cell);
+    this.writeLog(`${DATA.raiders[unit.type].name}破开了一道门，本轮通行无阻。`);
+    this.combatText(this.point(cell), "破门", "#ffca87");
+    this.onEvent("sound", "impact");
+  }
+
+  trySorcererDoor(unit, stats, threats) {
+    if ((unit.type !== "sorcerer" && unit.type !== "green") ||
+        unit.type !== "green" && unit.doorBlastUsed || unit.combo || unit.ready > this.clock ||
+        unit.blindUntil > this.clock || threats.some(threat => threat.distance < 2)) return false;
+    const search = this.raid.search;
+    const here = this.cellAt(unit.x, unit.y);
+    const path = this.route(here, search.goal, null, search.tiles);
+    const gate = path?.find(cell => this.tiles[cell] === 2 && !this.doorOpen(cell));
+    if (gate == null) return false;
+    const point = this.point(gate);
+    if (!this.canFight(point) || this.distance(unit, point) > 2.5 || !this.sight(unit, point, true)) return false;
+    if (unit.type === "green") {
+      if (!(unit.spellSlots[1]>0) || unit.slotUntil>this.clock || SPELL_RUNTIME.silence(this,unit)) return false;
+      const exposed = SPELL_RUNTIME.areaTargets(this,unit,point,SPELL_EFFECTS.shatter);
+      const damage = this.dice([3,8,0]);
+      const health = this.raid.doorHp ??= {};
+      health[gate] = (health[gate] ?? 15)-Math.round(damage*stats.damagePercent/100);
+      unit.spellSlots[1]--;
+      unit.ready = unit.slotUntil = this.clock+DATA.round;
+      this.combatText(point,"粉碎音波");
+      if (health[gate] <= 0) this.breachDoor(unit,gate);
+      const protectedAllies = unit.sorceryPoints > 0 ?
+        exposed.filter(target=>target.faction==="raiders").slice(0,stats.cha) : [];
+      if (protectedAllies.length) unit.sorceryPoints--;
+      for (const target of exposed) {
+        if (protectedAllies.includes(target)) continue;
+        const dc = stats.spellSaveDC + Number(unit.innateUntil > this.clock);
+        const saved = this.savingThrow(target,"con",dc);
+        this.hurt(target,saved ? Math.floor(damage/2) : damage,{damageType:"雷鸣",source:unit});
+      }
+      this.bossCue(unit.type,"special");
+      return true;
+    }
+    unit.doorBlastUsed = true;
+    unit.ready = this.clock + DATA.round;
+    unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
+    const rolled = this.roll(20);
+    if (rolled === 20 || (rolled > 1 && rolled + stats.toHit >= 12)) {
+      this.breachDoor(unit, gate);
+      this.speak(unit, "sorcererDoor", { priority: 3 });
+    } else this.combatText(point, "未命中");
+    this.onEvent("sound", "magic");
+    return true;
+  }
+
+  contactSpeech(unit, threats) {
+    if (this.raid.boss != null) {
+      if (unit.type === "gareth" && threats.some(({enemy})=>this.unitSpan(DATA.monsters[enemy.type])>=2)) this.bossCue(unit.type,"contact");
+      if (unit.type === "kara" && unit.knownTraps?.length && threats.some(({enemy})=>DATA.monsters[enemy.type].range>5 ||
+          DATA.monsters[enemy.type].altAttack)) this.bossCue(unit.type,"special");
+      return;
+    }
+    if (this.livingRaiders().length === 1) {
+      this.speak(unit, "contact");
+      return;
+    }
+    const hard = threats.some(({ enemy }) => {
+      const [top, bottom = 1] = (DATA.monsters[enemy.type].cr ?? "0").split("/");
+      return Number(top) / Number(bottom) > this.raid.level;
+    });
+    if (hard) {
+      const hasMage = this.livingRaiders().some(other => other !== unit && ["mage", "apprentice"].includes(other.type));
+      if (this.speak(unit, "tough", { priority: 2, allowed: hasMage ? undefined : [0] })) return;
+    }
+    if (unit.type === "druid" && threats.some(({ enemy }) => enemy.type === "giantLizard")) {
+      if (this.speak(unit, "druidBeast", { priority: 2 })) return;
+    }
+    this.speak(unit, "contact");
+  }
+
+  tryRaiderSpell(unit,stats,threats) {
+    if (!threats.length || unit.combo || (unit.ready ?? 0)>this.clock || unit.blindUntil>this.clock) return false;
+    const target = threats[0].enemy;
+    const scroll = unit.scrolls?.[0];
+    const names = scroll ? [scroll] : [...(stats.prepared ?? [])].reverse();
+    if (!names.length) return false;
+    for (const id of names) {
+      const profile = SPELL_EFFECTS[id];
+      if (!profile) continue;
+      const radius = profile.radius ?? profile.area?.size;
+      const factor = profile.area?.shape === "cube" || profile.shape === "cube" ? .5 : 1;
+      if (radius && this.livingRaiders().some(ally=>this.distance(ally,target)*DATA.feetPerTile <= radius*factor)) continue;
+      const result = this.castSpell(id,{caster:unit,target,point:target,innate:Boolean(scroll)});
+      if (!result.ok) continue;
+      if (scroll) {
+        unit.scrolls.shift();
+        this.speak(unit,"scroll",{key:"scroll."+unit.id+"."+unit.scrolls.length,priority:5});
+      }
+      return true;
+    }
+    return false;
+  }
+
+  trySupport(unit, stats, threats) {
+    if (unit.bonusUntil > this.clock) return;
+    if (stats.layOnHands && unit.layPool > 0) {
+      const ally = this.units.filter(other => other.faction === unit.faction &&
+        (this.downed(other) || (other.hp > 0 && other.maxHp - other.hp >= 5)) &&
+        this.distance(unit, other) <= 1.06 && this.sight(unit, other))
+        .sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
+      if (ally) {
+        const healed = this.restoreHealth(ally, unit.layPool);
+        unit.layPool -= healed;
+        unit.bonusUntil = this.clock + DATA.round;
+        this.combatText(ally, `圣疗 +${healed}`, "#f5dda1");
+        if (threats.length) this.speak(unit, "paladinRally", { priority: 3 });
+        this.onEvent("sound", "heal");
+        return;
+      }
+    }
+    if (stats.inspire && unit.inspirationUses > 0 && threats.length) {
+      const ally = this.units.find(other => other !== unit && other.faction === unit.faction && other.hp > 0 &&
+        !(other.inspiredUntil > this.clock) && this.distance(unit, other) <= 12 && this.sight(unit, other));
+      if (ally) {
+        unit.inspirationUses--;
+        unit.bonusUntil = this.clock + DATA.round;
+        ally.inspiredUntil = this.clock + 600;
+        this.combatText(ally, "受到激励", "#efb5e1");
+        this.speak(unit, "bardRally", { priority: 3 });
+      }
+    }
+  }
+
+  tryHeal(unit, stats) {
+    const slot = unit.healSlots.findIndex(count => count > 0);
+    if (!stats.heal || slot < 0 || this.clock < unit.healReady || unit.bonusUntil > this.clock ||
+        unit.blindUntil > this.clock) return;
+    const ally = this.units.filter(candidate => candidate.faction === "raiders" &&
+      (this.downed(candidate) || (candidate.hp > 0 && candidate.maxHp - candidate.hp >= 5)) &&
+      this.distance(unit, candidate) <= 60 / DATA.feetPerTile &&
+      this.sight(unit, candidate))
+      .sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
+    if (!ally) return;
+    this.castSpell("healing-word",{mode:"heal",caster:unit,target:ally,stats,slotIndex:slot});
+  }
+
+  applyHealingWord(unit,ally,stats,slot) {
+    const priest = unit.type === "cleric" || unit.type === "noviceCleric";
+    const count = stats.heal[0] + slot*2;
+    const rolled = SPELL_RUNTIME.has(this,ally,"beacon") ? count*stats.heal[1]+stats.heal[2] :
+      this.dice([count,stats.heal[1],stats.heal[2]]);
+    const amount = rolled +
+      (priest && this.hasNews("blessing") ? 2 : 0);
+    const healed = this.restoreHealth(ally, amount);
+    unit.healSlots[slot]--;
+    unit.healReady = this.clock + DATA.round;
+    unit.bonusUntil = this.clock + DATA.round;
+    if (priest) {
+      const limited = unit.healSlots.reduce((total, count) => total + count, 0) <= 2;
+      this.speak(unit, "healing", { priority: 3, allowed: limited ? undefined : [0, 1, 2] });
+    }
+    this.combatText(ally, `+${healed}`, "#9ce8a5");
+    this.effects.push({ kind: "ring", x: ally.x, y: ally.y, radius: 0.58, color: "#9ce8a5", until: this.clock + 0.48 });
+    this.onEvent("sound", "heal");
+  }
+
+  spellTargets(center, halfSize) {
+    return this.units.filter(unit => (unit.hp > 0 || this.downed(unit)) && this.canFight(unit) &&
+      Math.abs(unit.x - center.x) <= halfSize && Math.abs(unit.y - center.y) <= halfSize &&
+      this.projectilePath(center, unit));
+  }
+
+  tryHexSpell(caster, target, dc) {
+    if (caster.blindUntil > this.clock) return false;
+    const used = caster.hexUsed ??= [];
+    const { fire, grease } = SPELLS.hex;
+    const enemiesOnly = spell => {
+      const targets = this.spellTargets(target, spell.halfSize);
+      return targets.length && targets.every(unit => unit.faction !== caster.faction) ? targets : [];
+    };
+    const fireTargets = used.includes("fire") ? [] : enemiesOnly(fire);
+    const greaseTargets = used.includes("grease") ? [] : enemiesOnly(grease);
+    let kind;
+    if (fireTargets.length > 1 || (fireTargets.length && used.includes("blindness"))) kind = "fire";
+    else if (!used.includes("blindness")) kind = "blindness";
+    else if (greaseTargets.length) kind = "grease";
+    else return false;
+    return this.castSpell(SPELLS.hex[kind].id,{mode:"hex",caster,target,hex:kind,dc,
+      targets:kind === "fire" ? fireTargets : greaseTargets}).ok;
+  }
+
+  applyHexSpell(caster,target,kind,targets,dc) {
+    const spell = SPELLS.hex[kind];
+    if (kind === "fire") {
+      const id = this.clock;
+      caster.concentration = id;
+      for (const unit of targets) {
+        if (!this.savingThrow(unit,spell.save,dc)) unit.faerie = {id,source:caster.id,until:this.clock+60};
+      }
+    } else if (kind === "blindness") {
+      if (!this.savingThrow(target,spell.save,dc)) {
+        Object.assign(target,{blindUntil:this.clock+60,blindSaveAt:this.clock+DATA.round,blindDC:dc});
+      }
+    } else {
+      const id = `${caster.id}:${this.clock}`;
+      const area = {id,x:target.x,y:target.y,dc,until:this.clock+60};
+      (this.raid.hexGrease ??= []).push(area);
+      for (const unit of targets) this.checkGrease(unit,area);
+    }
+    (caster.hexUsed ??= []).push(kind);
+    delete caster.hidden;
+    this.combatText(caster,kind === "blindness" ? "目盲术" : spell.name,spell.color);
+    this.onEvent("sound","magic");
+  }
+
+  greaseAt(unit) {
+    return this.raid?.hexGrease?.find(area => this.clock < area.until &&
+      Math.abs(unit.x - area.x) <= 1 && Math.abs(unit.y - area.y) <= 1 &&
+      this.projectilePath(area, unit));
+  }
+
+  checkGrease(unit, area) {
+    if (!area) {
+      delete unit.greaseContact;
+      return;
+    }
+    if (unit.greaseContact?.id === area.id && this.clock < unit.greaseContact.until) return;
+    unit.greaseContact = { id: area.id, until: this.clock + DATA.round };
+    if (!this.savingThrow(unit, "dex", area.dc)) {
+      const speed = this.unitStats(unit.faction, unit.type, unit.level).speed;
+      unit.proneUntil = this.clock + DATA.round * 0.5 * Math.min(1, 30 / speed);
+      this.combatText(unit, "倒地");
+    }
+  }
+
+  tryMinorIllusion(caster, leader, dc) {
+    const search = this.raid.search;
+    if (!leader || this.raid.retreat || this.raid.engaged || search.illusion ||
+        caster.blindUntil > this.clock || this.clock < (caster.illusionAt ?? 0) ||
+        leader.seenIllusions?.includes(caster.id) || this.distance(caster, leader) > 8) return;
+    caster.illusionAt = this.clock + 0.6;
+    const { tiles } = search;
+    const from = this.cellAt(leader.x, leader.y);
+    const home = this.cellAt(caster.x, caster.y);
+    const spot = this.adjacent(home).filter(cell => {
+      const point = this.point(cell);
+      return tiles[cell] === 1 && this.canFight(point) && this.distance(point, leader) <= 6 &&
+        this.distance(point, leader) >= 1.25 && !this.sight(leader, point) &&
+        this.route(from, cell, null, tiles) !== null;
+    }).sort((a, b) => this.distance(this.point(a), leader) - this.distance(this.point(b), leader))[0];
+    if (spot == null) return;
+    this.castSpell("minor-illusion",{mode:"decoy",caster,cell:spot,dc});
+  }
+
+  applyMinorIllusion(caster,spot,dc) {
+    const search = this.raid.search;
+    caster.illusionAt = this.clock + DATA.round;
+    search.illusion = { cell: spot, source: caster.id, until: this.clock + 60, dc, studyAt: 0 };
+    search.planAt = 0;
+    this.combatText(caster, SPELLS.hex.illusion.name, SPELLS.hex.illusion.color);
+    this.onEvent("sound", "magic");
+  }
+
+  tryNimbleEscape(unit, stats, threats, dt) {
+    if (unit.hp > 2 || !stats.bonus || !stats.stealth || unit.blindUntil > this.clock) return false;
+    if (!threats.length) {
+      const enemy = this.units.find(other => other.id === unit.lastSeen?.id && this.canThreaten(unit, other));
+      if (enemy && !this.sight(enemy, unit) && this.clock >= (unit.nimbleReady || 0)) {
+        unit.nimbleReady = this.clock + DATA.round;
+        const check = this.roll(20) + stats.stealth;
+        if (check >= 15) {
+          unit.hidden = check;
+          this.combatText(unit, "躲藏");
+        }
+      }
+      return false;
+    }
+    if (unit.nimbleMove && this.clock < unit.nimbleMove.until &&
+        this.walk(unit, unit.nimbleMove.cell, dt)) return true;
+    const near = threats.find(entry => entry.distance <= 1.25);
+    if (!near || this.clock < (unit.nimbleReady || 0)) return false;
+    const destination = this.combatPosition(unit, stats, near.enemy, threats, "back");
+    if (!Number.isInteger(destination) || !this.walk(unit, destination, dt)) return false;
+    unit.nimbleReady = this.clock + DATA.round;
+    unit.nimbleMove = { cell: destination, until: this.clock + 0.8 };
+    this.combatText(unit, "撤离");
+    return true;
+  }
+
+  act(unit, dt, leader) {
+    if (this.downed(unit)) this.rollDeathSave(unit);
+    if (unit.hp <= 0 || unit.confusedUntil > this.clock || SPELL_RUNTIME.has(this,unit,"banished") ||
+        SPELL_RUNTIME.has(this,unit,"paralyzed") || SPELL_RUNTIME.has(this,unit,"stunned") ||
+        SPELL_RUNTIME.has(this,unit,"lethargic") || SPELL_RUNTIME.has(this,unit,"sleeping")) return;
+    if (unit.deflectAt > 0 && unit.deflectAt <= this.clock) {
+      unit.deflectAt = this.roll(6) >= 5 ? 0 : this.clock + DATA.round;
+    }
+    if (unit.paralyzedUntil > this.clock) {
+      if (!this.units.some(source => source.id === unit.paralyzeSource && source.hp > 0 &&
+          source.concentration === unit.paralyzeId)) delete unit.paralyzedUntil;
+      else if (this.clock >= unit.paralyzeSaveAt) {
+        unit.paralyzeSaveAt = this.clock + DATA.round;
+        if (this.savingThrow(unit, "wis", unit.paralyzeDC)) delete unit.paralyzedUntil;
+      }
+      if (unit.paralyzedUntil > this.clock) return;
+    }
+    if (unit.climbOutUntil > this.clock) return;
+    const vines = SPELL_RUNTIME.restraint(this,unit);
+    if (vines && !(unit.ready > this.clock)) {
+      const stats = this.unitStats(unit.faction,unit.type,unit.level);
+      if (this.roll(20) + stats.str >= vines.dc) {
+        SPELL_RUNTIME.consume(unit,vines);
+        this.combatText(unit,"脱困");
+      }
+      unit.ready = this.clock+DATA.round;
+      return;
+    }
+    if (unit.restrainedUntil > this.clock && unit.escapeAt <= this.clock) {
+      const holder = unit.restrainedBy && this.units.find(other => other.id === unit.restrainedBy);
+      if (holder?.hp <= 0 || this.roll(20) + (this.unitStats(unit.faction,unit.type,unit.level).str || 0) >= unit.escapeDC) {
+        delete unit.restrainedUntil;
+        this.combatText(unit, "脱困");
+      }
+      unit.escapeAt = unit.ready = this.clock + DATA.round;
+      return;
+    }
+    if (unit.blindUntil > this.clock && unit.blindSaveAt <= this.clock) {
+      if (this.savingThrow(unit, "con", unit.blindDC)) delete unit.blindUntil;
+      else unit.blindSaveAt = this.clock + DATA.round;
+    }
+    let stats = BOSS_COMBAT.form(this,unit,this.unitStats(unit.faction, unit.type, unit.level));
+    const raider = unit.faction === "raiders";
+    if (!raider && this.entryProtected(this.cellAt(unit.x, unit.y))) return;
+    if (unit.swing) {
+      if (this.clock >= unit.swing.impactAt) this.resolveSwing(unit, stats);
+      return;
+    }
+    const retreating = raider && (this.raid.retreat || unit.fleeing);
+    if (raider && !this.raid.fearRetreat && !unit.fleeing && this.firstAidAction(unit,dt)) return;
+    if (retreating && this.raid.boss != null && !unit.vaultProof &&
+        this.distance(unit,this.point(DATA.entrance)) < 1.5) {
+      const carrier = this.livingRaiders().find(ally=>ally.vaultProof);
+      const here = this.cellAt(unit.x,unit.y);
+      const sidestep = this.adjacent(here).find(cell=>WORLD.walkable(this.tiles[cell]) &&
+        this.distance(this.point(cell),this.point(DATA.entrance)) >= 1.5 &&
+        (!carrier || this.distance(this.point(cell),carrier) > .75));
+      if (sidestep != null) this.walk(unit,sidestep,dt);
+      return;
+    }
+    if (retreating && this.distance(unit, this.point(DATA.entrance)) < 0.45) {
+      this.escape(unit);
+      return;
+    }
+    if (unit.fleeing && !this.raid.retreat) {
+      unit.target = null;
+      this.walk(unit, DATA.entrance, dt);
+      return;
+    }
+    if (raider) {
+      if (!stats.mainline) this.tryHeal(unit, stats);
+      if (unit.potions > 0 && unit.hp*2 <= unit.maxHp && !(unit.bonusUntil > this.clock)) {
+        const healed = this.restoreHealth(unit,this.dice(stats.mainline && unit.level >= 5 ? [4,4,4] : [2,4,2]));
+        if (healed) {
+          unit.potions--;
+          unit.bonusUntil = this.clock+DATA.round;
+          this.combatText(unit,"治疗药水 +"+healed,"#9ce8a5");
+        }
+      }
+      this.noticeTraps(unit, stats);
+    }
+    let threats = this.visibleEnemies(unit, stats);
+    const fireBreath = !raider && stats.powers?.find(isFireBreath);
+    const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
+    const source = fear && this.units.find(other=>other.id===fear.source);
+    if (source && this.sight(unit,source) && this.distance(unit,source) !== Infinity) {
+      const back = this.combatPosition(unit,stats,source,threats,"back");
+      if (Number.isInteger(back) && this.walk(unit,back,dt)) return;
+    }
+    if (!raider && unit.orders) {
+      const orders = unit.orders;
+      if (orders.ambush != null && !unit.ambushTriggered) {
+        const assigned = this.finishTargets.get(unit);
+        unit.ambushTriggered = threats.some(({enemy}) => this.ambushZone(unit,enemy)) ||
+          Boolean(assigned && this.downed(assigned) && this.ambushZone(unit,assigned));
+        if (!unit.ambushTriggered) return;
+      }
+      if (orders.rally != null && unit.guardAlarm?.until > this.clock && unit.ralliedAt !== unit.guardAlarm.sentAt) {
+        if (this.distance(unit,this.point(orders.rally)) > .32 && !threats.some(entry => entry.distance <= 1.06)) {
+          this.walk(unit,orders.rally,dt);
+          return;
+        }
+        unit.ralliedAt = unit.guardAlarm.sentAt;
+      }
+      const canAttackFromHere = ({enemy,distance}) => distance <= stats.range / DATA.feetPerTile ||
+        (unit.ammo !== 0 && stats.altAttack && distance <= (stats.altAttack.longRange || stats.altAttack.range) / DATA.feetPerTile &&
+          this.projectilePath(unit,enemy));
+      if (orders.station != null && !fireBreath && !this.finishTargets.has(unit) && !threats.some(canAttackFromHere) &&
+          this.distance(unit,this.point(orders.station)) > .2) {
+        this.walk(unit,orders.station,dt);
+        return;
+      }
+    }
+    if (raider) this.trySupport(unit, stats, threats);
+    if (raider && !retreating) {
+      if (stats.rage && threats.some(threat => threat.distance <= 2.1)) this.startRage(unit);
+      if (threats.length) this.contactSpeech(unit, threats);
+      if (!threats.some(entry => entry.distance <= 1.1) && this.tryAttackTurret(unit,stats)) return;
+      if (stats.mainline) {
+        if (this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats) ||
+            BOSS_COMBAT.act(this,unit,stats,threats)) return;
+      } else if (this.tryRaiderSpell(unit,stats,threats) || this.tryRelayShot(unit, stats, threats) ||
+          this.trySorcererDoor(unit, stats, threats)) return;
+      if (this.prioritizeLoot(unit, leader, threats, dt)) return;
+    }
+    if (stats.stealth && this.tryNimbleEscape(unit, stats, threats, dt)) return;
+    const finishTarget = raider ? null : this.finishTargets.get(unit);
+    if (!raider && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
+    const atFinishingReach = finishTarget && this.combatDistance(unit,finishTarget) <= 1.06 && this.sight(unit, finishTarget);
+    const finishing = Boolean(finishTarget && this.downed(finishTarget) &&
+      (!threats.length || (atFinishingReach && !threats.some(threat => threat.distance <= 1.06))));
+    if (finishing && !(unit.blindUntil > this.clock) && this.sight(unit, finishTarget)) {
+      const distance = this.combatDistance(unit,finishTarget);
+      if (distance <= stats.sight) threats = [{ enemy: finishTarget, distance }];
+    }
+    if (finishing) stats = {...stats,range:5,longRange:undefined,ranged:false};
+    const rangedAttack = (unit.ammo === 0 ? null : stats.altAttack) ?? (stats.throwRange && (unit.daggers ??= stats.daggers) > 1 ?
+      { range: stats.throwRange, longRange: stats.throwLong } : null);
+    const pincerHeld = this.units.some(ally => ally.id === unit.pincerTarget && ally.restrainedUntil > this.clock);
+    if (!finishing && rangedAttack && (pincerHeld || !threats.some(entry => entry.distance <= stats.range / DATA.feetPerTile + .06)) &&
+        threats.some(entry => entry.distance <= (rangedAttack.longRange || rangedAttack.range) / DATA.feetPerTile &&
+          this.projectilePath(unit, entry.enemy))) {
+      stats = { ...stats, ...rangedAttack };
+    }
+    if (stats.altAttack) unit.altWeapon = stats.weapon === stats.altAttack.weapon;
+    if (stats.spellDC && !threats.length && !finishing) this.tryMinorIllusion(unit, leader, stats.spellDC);
+    const ranged = stats.ranged ?? stats.range > 5;
+    const span = this.unitSpan(stats);
+    const breathThreats = fireBreath && !finishing && span > 1 ?
+      this.visibleEnemies(unit,stats,this.breathOrigins(unit,span)) : threats;
+    if (!raider && !finishing && this.tryMonsterAbility(unit,stats,fireBreath ? breathThreats : threats)) return;
+    const range = (stats.longRange || stats.range) / DATA.feetPerTile;
+    const reach = range + (finishing && !ranged ? 1e-8 : 0.06);
+    const reachable = threats.filter(entry => entry.distance <= reach &&
+      (!ranged || this.projectilePath(unit, entry.enemy)));
+    const inReach = this.chooseTarget(unit, reachable, ranged);
+    const personal = inReach || this.chooseTarget(unit, threats, false);
+    const seen = personal || this.chooseTarget(unit,breathThreats,false);
+    const contact = retreating ? null : (finishing && !seen ? finishTarget : this.combatContact(unit, stats, seen));
+    unit.target = personal?.enemy.id ?? contact?.id ?? null;
+    if (fireBreath && !finishing && !inReach && !unit.combo) {
+      if (this.moveForFireBreath(unit,stats,fireBreath,breathThreats,contact,dt)) return;
+      if (!finishTarget && unit.orders?.station == null && this.takeCover(unit,stats,breathThreats,dt)) return;
+    }
+    if ((contact || personal) && unit.ready === null) {
+      unit.ready = this.clock + Math.max(0.05, (23 - unit.initiative) * 0.065);
+    }
+
+    const immediate = ranged && !retreating && !finishing && threats.find(entry =>
+      entry.distance < (DATA.groups[entry.enemy.faction][entry.enemy.type].range <= 5 ? 1.65 : 1.07));
+    const motion = this.stateFor(unit);
+    if (immediate) motion.closeSince ??= this.clock;
+    else delete motion.closeSince;
+    const canImproveShot = immediate && immediate.distance < 1.07 && this.clock - motion.closeSince < 1.2;
+    const nextAttack = unit.combo ? (unit.combo.waiting ? Infinity : unit.combo.nextAt) :
+      unit.ready ?? Infinity;
+    const backingUp = immediate && inReach &&
+      (this.clock < nextAttack || canImproveShot) &&
+      this.combatPosition(unit, stats, immediate.enemy, threats, "back");
+    if (Number.isInteger(backingUp) && this.walk(unit, backingUp, dt)) return;
+
+    if (this.clock >= nextAttack) {
+      if (!inReach) delete unit.combo;
+      else {
+        this.raid.engaged = true;
+        if (!unit.combo) {
+          const extraAttack = !stats.spell && SPELL_RUNTIME.has(this,unit,"haste") ? 1 : 0;
+          const surge = unit.surge && inReach.enemy.hp > stats.dice[2] + stats.dice[1];
+          if (surge) {
+            unit.surge = false;
+            this.combatText(unit,"动作如潮");
+          }
+          unit.combo = { remaining: (stats.attacks || 1) * (surge ? 2 : 1) + extraAttack, waiting: false, nextAt: this.clock };
+          unit.ready = this.clock + DATA.round;
+        }
+        unit.combo.remaining--;
+        if (!finishing && stats.spellDC && !unit.combo.spellUsed && this.tryHexSpell(unit, inReach.enemy, stats.spellDC)) {
+          unit.combo.spellUsed = true;
+          this.finishStrike(unit);
+          return;
+        }
+        this.attack(unit, inReach.enemy, stats, threats);
+        if (!ranged) return;
+      }
+    }
+    if (retreating) {
+      this.walk(unit, DATA.entrance, dt);
+      return;
+    }
+    if (inReach) {
+      unit.step = null;
+      unit.facing = Math.atan2(inReach.enemy.y - unit.y, inReach.enemy.x - unit.x);
+      return;
+    }
+
+    // A support unit stays with a frontliner unless a threat reaches its own position.
+    const support = stats.heal && leader && leader !== unit && DATA.raiders[leader.type].range <= 5;
+    if (contact && (finishing || unit.orders?.station == null) && (!support || (personal && personal.distance < 2.3))) {
+      if (!ranged && personal && this.approachMelee(unit, personal.enemy, reach, dt)) return;
+      const knownContact = this.cellAt(contact.x, contact.y);
+      if (this.approachingDoor(unit, knownContact)) {
+        // Hold the approach while the front unit fights or clears the doorway.
+        this.walk(unit, knownContact, dt);
+        return;
+      }
+      const position = this.combatPosition(unit, stats, contact, threats, "engage");
+      if (this.walk(unit, position ?? knownContact, dt)) return;
+      if (Number.isInteger(position) && this.distance(unit, this.point(position)) <= 0.08) return;
+    }
+
+    if (!raider) {
+      if (unit.orders?.station != null) {
+        if (this.distance(unit,this.point(unit.orders.station)) > .2) this.walk(unit,unit.orders.station,dt);
+        return;
+      }
+      if (unit.patrol?.length && (contact || this.followPatrol(unit, dt))) return;
+      if (this.distance(unit, this.point(unit.home)) > 0.15) this.walk(unit, unit.home, dt);
+    } else if (leader && unit !== leader) {
+      const spacing = support || ranged ? 2.1 : 1.12;
+      if (this.distance(unit, leader) > spacing || !this.sight(unit, leader)) {
+        this.walk(unit, this.cellAt(leader.x, leader.y), dt);
+      }
+    } else if (unit === leader && this.raid.search.goal !== null) {
+      this.walk(unit, this.raid.search.goal, dt);
+    }
+  }
+
+  leaveRaid(unit, reason) {
+    if (unit.fleeing) return;
+    unit.fleeing = true;
+    unit.step = null;
+    this.raid.search.planAt = 0;
+    this.speak(unit, reason);
+    const detail = reason === "panic" ? "看到同伴倒下，独自撤离。" : "拿到一笔宝物，独自撤离。";
+    this.writeLog(DATA.raiders[unit.type].name + detail, "loss");
+  }
+
+  checkPanic(survivors) {
+    if (this.raid.retreat || !this.raid.killed) return;
+    const active = survivors.filter(unit => !unit.fleeing);
+    const rattled = active.filter(unit => DATA.raiders[unit.type].panicOnLoss);
+    if (!rattled.length) return;
+    if (rattled.length === active.length && !this.pending.length) {
+      this.retreat("矿工看到同伴倒下，丢下活计撤走。", "retreat", rattled[0]);
+    } else {
+      for (const miner of rattled) this.leaveRaid(miner, "panic");
+    }
+  }
+
+  retreat(reason, moment = "retreat", speaker = this.units.find(unit => unit.faction === "raiders" && unit.hp > 0)) {
+    if (this.raid.retreat || this.raid.boss != null && !this.livingRaiders().some(unit=>unit.vaultProof)) return;
+    this.raid.retreat = true;
+    if (moment) this.speak(speaker, moment);
+    for (const unit of this.units) {
+      if (unit.faction === "raiders") unit.step = null;
+    }
+    this.writeLog(reason, "loss");
+  }
+
+  escape(unit) {
+    if (this.raid.boss != null) {
+      if (!unit.vaultProof || this.distance(unit,this.point(DATA.entrance)) >= .45) return;
+      this.raid.bossEscaped = true;
+    }
+    unit.hp = 0;
+    delete unit.deathSaves;
+    this.raid.escaped++;
+    this.invalidateSpeech();
+    const name = DATA.raiders[unit.type].name;
+    const amount = this.carried(unit);
+    this.specialOutcome(unit,true,amount);
+    if (amount) {
+      for (const item of unit.loot) this.vaultAt(item.source).value -= item.value;
+      unit.loot = [];
+      this.raid.stolen += amount;
+      this.writeLog(`${name}带走了价值 ${amount} 的宝藏。`, "loss");
+      this.onEvent("sound", "loot");
+    } else this.writeLog(`${name}从入口撤离。`);
+    if (this.hasNews("market") && this.roll(100) <= 45) {
+      const coins = this.roll(4);
+      this.gold += coins;
+      this.raid.earned += coins;
+      this.writeLog(`${name}仓促撤离时遗落了 ${coins} 金币。`, "gain");
+    }
+  }
+
+  tryNeedle(unit, cell) {
+    const trap = this.trapStates.find(entry => entry.cell === cell && entry.type === "needle" && !entry.disabled);
+    if (!trap || this.entryProtected(cell) || !(["rogue","burglar","victor"].includes(unit.type) ||
+        DATA.raiders[unit.type]?.fastHands) || this.clock < trap.ready ||
+        trap.disarmTried?.includes(unit.id)) return;
+    (trap.disarmTried ??= []).push(unit.id);
+    const raider = this.unitStats(unit.faction,unit.type,unit.level);
+    if (this.roll(20) + raider.dex + raider.proficiency >= 15) return;
+    const stats = this.trapStats("needle");
+    trap.ready = this.clock + stats.cooldown;
+    const saved = this.savingThrow(unit,"con",stats.dc);
+    const damage = this.dice(stats.dice);
+    this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:"毒素"});
+    if (!saved && unit.hp > 0 && !raider.poisonImmune) unit.poisonUntil = this.clock + 3600;
+    this.raid.engaged = true;
+    this.writeLog("撬锁失手，毒针机关触发。");
+    this.onEvent("sound","trap");
+  }
+
+  tryAttackTurret(unit, stats) {
+    if (unit.blindUntil > this.clock || unit.combo || (unit.ready ?? 0) > this.clock) return false;
+    const ranged = stats.ranged ?? stats.range > 5;
+    const attack = ranged ? stats : stats.altAttack && {...stats,...stats.altAttack};
+    const candidates = this.trapStates.filter(trap => DATA.traps[trap.type].turret && !trap.disabled && trap.hp > 0)
+      .map(trap => {
+        const point = this.point(trap.cell);
+        const distance = this.distance(unit,point);
+        const profile = !ranged && distance <= stats.range / DATA.feetPerTile + .06 ? stats :
+          attack && distance <= attack.range / DATA.feetPerTile && this.projectilePath(unit,point) ? attack : null;
+        return { trap, point, profile };
+      })
+      .filter(({point,profile}) => profile && this.canFight(point) && this.distance(unit,point) <= stats.sight &&
+        this.sight(unit,point));
+    candidates.sort((a,b)=>this.distance(unit,a.point)-this.distance(unit,b.point));
+    const entry = candidates[0];
+    if (!entry) return false;
+    unit.ready = this.clock + DATA.round;
+    const { profile } = entry;
+    const picked = this.roll(20);
+    const attackRoll = this.prone(unit) || unit.poisonUntil > this.clock ? Math.min(picked,this.roll(20)) : picked;
+    if (attackRoll === 20 || (attackRoll > 1 && attackRoll + profile.toHit >= DATA.traps[entry.trap.type].ac)) {
+      const damage = this.dice(profile.dice,attackRoll===20);
+      entry.trap.hp = Math.max(0,entry.trap.hp-damage);
+      this.combatText(entry.point,"炮台 −"+damage,"#ffb28b");
+      if (!entry.trap.hp) {
+        entry.trap.disabled = true;
+        this.writeLog(DATA.traps[entry.trap.type].name+"被冒险者摧毁。","loss");
+      }
+    } else this.combatText(entry.point,"未命中");
+    this.onEvent("sound",profile.range > 5 ? "bow" : "swing");
+    return true;
+  }
+
+  fireTurret(trap, stats, raiders) {
+    const from = this.point(trap.cell);
+    const candidates = raiders.filter(unit => unit.hp > 0 && this.canFight(unit) &&
+      this.distance(from,unit) <= stats.range / DATA.feetPerTile && this.projectilePath(from,unit))
+      .sort((a,b)=>Number(this.downed(a))-Number(this.downed(b)) || this.distance(from,a)-this.distance(from,b));
+    const target = candidates[0];
+    if (!target || !this.canFight(from)) return;
+    trap.ready = this.clock + stats.cooldown;
+    const color = stats.color;
+    this.onEvent("sound","trap");
+    this.raid.engaged = true;
+    if (stats.radius) {
+      const damage = this.dice(stats.dice);
+      for (const unit of raiders) {
+        if (this.distance(target,unit) > stats.radius || !this.projectilePath(target,unit)) continue;
+        const saved = this.savingThrow(unit,stats.save,stats.dc);
+        this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,physical:true,damageType:"钝击"});
+      }
+      this.effects.push({kind:"ring",x:target.x,y:target.y,radius:stats.radius,color,until:this.clock+.5});
+    } else {
+      const downed = this.downed(target);
+      const close = this.distance(from,target) <= fiveFootReach;
+      const prone = this.prone(target);
+      const advantage = downed || (prone && close);
+      const disadvantage = prone && !close;
+      let rolled = this.roll(20);
+      if (advantage !== disadvantage) {
+        const other = this.roll(20);
+        rolled = advantage ? Math.max(rolled,other) : Math.min(rolled,other);
+      }
+      const defense = this.unitStats(target.faction,target.type,target.level).ac;
+      const hit = rolled === 20 || (rolled > 1 && rolled + stats.toHit >= defense);
+      const critical = rolled === 20 || (hit && downed && close);
+      this.hurt(target,hit ? this.dice(stats.dice,critical) : 0,{critical,
+        physical:trap.type === "ballista",damageType:trap.type === "ballista" ? "穿刺" : "力场"});
+      this.effects.push({kind:"trail",x:from.x,y:from.y,toX:target.x,toY:target.y,color,until:this.clock+.18,start:this.clock});
+    }
+  }
+
+  triggerTraps() {
+    const raiders = this.units.filter(unit => unit.faction === "raiders" && (unit.hp > 0 || this.downed(unit)));
+    for (const trap of this.trapStates) {
+      if (trap.disabled || this.clock < trap.ready || trap.type === "needle") continue;
+      const stats = this.trapStats(trap.type);
+      if (this.entryProtected(trap.cell)) continue;
+      if (stats.turret) { this.fireTurret(trap,stats,raiders); continue; }
+      const from = this.point(trap.cell);
+      const stepping = raiders.filter(unit => unit.hp > 0 && this.canFight(unit) && this.distance(from, unit) <= 0.54)
+        .filter(unit=> {
+          const chance = ["arrows","rocks","net","pit"].includes(trap.type) ? DATA.raiders[unit.type].trapSkip : 0;
+          if (!chance) return true;
+          const checks = trap.skipped ??= {};
+          if (!checks[unit.id] || checks[unit.id].until < this.clock) {
+            checks[unit.id] = {until:this.clock+1.15,pass:this.roll(100)<=chance};
+            if (checks[unit.id].pass) this.speak(unit,"avoid",{key:"skip."+trap.cell,priority:4});
+          }
+          return !checks[unit.id].pass;
+        });
+      if (!stepping.length) continue;
+      const disarmer = stepping.find(unit => DATA.raiders[unit.type].disarm && !trap.disarmTried?.includes(unit.id));
+      if (disarmer) {
+        (trap.disarmTried ??= []).push(disarmer.id);
+        const profile = DATA.raiders[disarmer.type];
+        const tools = this.unitStats(disarmer.faction,disarmer.type,disarmer.level);
+        const roll = this.roll(profile.fastHands ? 20 : 100);
+        const toolsRoll = profile.fastHands && disarmer.knownTraps?.includes(trap.cell) ? Math.max(roll,this.roll(20)) : roll;
+        const disarmed = profile.fastHands ? toolsRoll+tools.dex+tools.proficiency >= (stats.dc ?? 12) :
+          roll <= profile.disarm;
+        if (disarmed) {
+          trap.disabled = true;
+          this.combatText(disarmer, "拆除机关", "#abe5aa");
+          this.writeLog(`${DATA.raiders[disarmer.type].name}拆除了${DATA.traps[trap.type].name}，本轮失效。`);
+          this.speak(disarmer, DATA.raiders[disarmer.type].lines?.disarm ? "disarm" : "rogueDisarm",
+            {key:"disarm."+trap.cell,priority:4});
+          continue;
+        }
+        this.speak(disarmer, "rogueFailed", { key: "failedDisarm." + trap.cell, priority: 3 });
+      }
+      if (trap.type === "pit") trap.disabled = true;
+      else trap.ready = this.clock + stats.cooldown;
+      this.effects.push({ ...from, kind: "ring", radius: stats.radius, color: stats.color, until: this.clock + 0.54 });
+      this.writeLog(`${stats.name}触发。`);
+      this.onEvent("sound", "trap");
+      const damage = this.dice(stats.dice) + (stats.extraDice ? this.dice(stats.extraDice) : 0);
+      for (const unit of raiders) {
+        if (["net","pit"].includes(trap.type) && unit !== stepping[0]) continue;
+        const downed = this.downed(unit);
+        if ((!downed && unit.hp <= 0) || !this.canFight(unit) ||
+            this.distance(from, unit) > stats.radius || !this.sight(from, unit)) continue;
+        const saved = stats.save ? this.savingThrow(unit, stats.save, stats.dc) : false;
+        const reduction = (trap.type === "arrows" && this.hasNews("shields")) ||
+          (trap.type === "rocks" && this.hasNews("helmets")) ? 2 : 0;
+        const afterSave = saved ? Math.floor(damage / 2) : damage;
+        const inflicted = Math.max(0, afterSave - reduction);
+        if (inflicted > 0) {
+          this.raid.engaged = true;
+          if (trap.type === "flame" && this.hasNews("burns")) this.raid.scorched = true;
+        }
+        if (!downed && saved && unit.type === "monk" && inflicted === 0) {
+          this.speak(unit, "monkDodge", { key: "monkDodge." + trap.cell, priority: 3 });
+        }
+        if (!downed && trap.type === "mist" && (unit.type === "ben" ||
+            saved && unit.type === "druid" && inflicted <= (unit.tempHp ?? 0))) {
+          this.speak(unit, "druidMist", { key: "druidMist." + trap.cell, priority: 3 });
+        }
+        if (!saved && unit.hp > 0) {
+          if (trap.type === "net") {
+            this.restrain(unit,stats.escapeDC);
+            this.combatText(unit,"束缚",stats.color);
+          }
+          if (trap.type === "frostRune") unit.slowUntil = this.clock + DATA.round;
+          if (trap.type === "pit") unit.climbOutUntil = this.clock + 3;
+        }
+        if (trap.type !== "net") this.hurt(unit, inflicted, {
+          save: saved, damageType: {flame:"火焰",frostRune:"寒冷",mist:"毒素",stormRune:"闪电",
+            arrows:"穿刺",rocks:"钝击",pit:"穿刺"}[trap.type],
+          physical: trap.type === "arrows" || trap.type === "rocks" || trap.type === "pit",
+          angle: Math.atan2(unit.y - from.y, unit.x - from.x)
+        });
+      }
+      const witness = stepping.find(unit => unit.hp > 0) ?? this.nearbyRaider(from);
+      const allyShield = raiders.some(unit => unit.hp > 0 && DATA.raiders[unit.type].shield);
+      if (witness && DATA.raiders[witness.type].lines?.pain) this.speak(witness,"trapPain",{priority:4});
+      if (DIALOGUE.pools[trap.type]) this.speak(witness, trap.type, { key: "trap." + trap.type, priority: 3,
+        allowed: trap.type === "arrows" && !allyShield ? [0, 1, 2] : undefined });
+    }
+  }
+
+  observe(raiders) {
+    const search = this.raid.search;
+    this.visibleCells.clear();
+    for (const [id, contact] of this.contacts) {
+      if (contact.until < this.clock || !this.units.some(unit => unit.id === id && unit.hp > 0)) {
+        this.contacts.delete(id);
+      }
+    }
+    for (const unit of raiders) {
+      const radius = DATA.raiders[unit.type].sight;
+      const left = Math.max(0, Math.floor(unit.x - radius));
+      const right = Math.min(DATA.width - 1, Math.floor(unit.x + radius));
+      const top = Math.max(0, Math.floor(unit.y - radius));
+      const bottom = Math.min(DATA.height - 1, Math.floor(unit.y + radius));
+      for (let y = top; y <= bottom; y++) {
+        for (let x = left; x <= right; x++) {
+          const cell = this.cell(x, y);
+          const point = this.point(cell);
+          if (this.distance(unit, point) > radius || !this.sight(unit, point, true)) continue;
+          this.visibleCells.add(cell);
+          search.checked[cell] = true;
+          search.tiles[cell] = this.tiles[cell];
+          const landing = this.stairAt(cell);
+          if (landing != null) {
+            search.tiles[landing] = this.tiles[landing];
+            search.checked[landing] = true;
+          }
+        }
+      }
+      for (const { enemy } of this.visibleEnemies(unit, DATA.raiders[unit.type])) {
+        this.contacts.set(enemy.id, { id: enemy.id, x: enemy.x, y: enemy.y, until: this.clock + 4.2 });
+      }
+    }
+    if (this.raid.retreat) return;
+    for (const vault of this.vaults) {
+      if (search.vaults.includes(vault.cell) || !this.visibleCells.has(vault.cell)) continue;
+      search.vaults.push(vault.cell);
+      search.planAt = 0;
+      this.writeLog(`冒险者发现一座宝库${vault.value ? "。" : "，里面没有宝物。"}`);
+      if (vault.value > 0 && vault.value <= this.raid.capacity / 2) {
+        this.speak(this.nearbyRaider(this.point(vault.cell), 8), "bait", { key: "bait." + vault.cell, priority: 2 });
+      }
+      this.onEvent("sound", "discover");
+    }
+  }
+
+  available(vault) {
+    let reserved = 0;
+    for (const unit of this.units) {
+      for (const item of unit.loot) if (item.source === vault.cell) reserved += item.value;
+    }
+    for (const drop of this.raid.search.drops) {
+      for (const item of drop.loot) if (item.source === vault.cell) reserved += item.value;
+    }
+    return vault.value - reserved;
+  }
+
+  plan(leader) {
+    const search = this.raid.search;
+    const here = this.cellAt(leader.x, leader.y);
+    if (this.raid.boss != null) {
+      const target = this.raid.proofDrop ?? this.raid.bossVault;
+      if (search.tiles[target] && this.route(here,target,null,search.tiles)) {
+        search.goal = target;
+        search.planAt = this.clock + .32;
+        return;
+      }
+    }
+    const lure = search.illusion;
+    if (lure) {
+      if (this.raid.engaged || this.clock >= lure.until || !this.route(here, lure.cell, null, search.tiles)) {
+        delete search.illusion;
+      } else if (this.distance(leader, this.point(lure.cell)) < 0.55 && this.clock >= lure.studyAt) {
+        const int = this.unitStats(leader.faction, leader.type, leader.level).int;
+        if (this.roll(20) + int >= lure.dc) {
+          (leader.seenIllusions ??= []).push(lure.source);
+          delete search.illusion;
+        } else lure.studyAt = this.clock + DATA.round;
+      }
+      if (search.illusion) {
+        search.goal = lure.cell;
+        search.planAt = this.clock + 0.32;
+        return;
+      }
+    }
+    const interesting = new Set(search.drops.map(drop => drop.cell));
+    for (const cell of search.vaults) {
+      const vault = this.vaultAt(cell);
+      if (vault && this.available(vault) > 0) interesting.add(cell);
+    }
+    const goal = search.goal;
+    if (interesting.has(goal) && this.route(here, goal, null, search.tiles)) return;
+
+    let frontier = null;
+    let frontierScore = Infinity;
+    let treasure = null;
+    for (const { cell, cost } of this.reachableCells(here,null,search.tiles,leader)) {
+      if (interesting.has(cell)) {
+        treasure = cell;
+        break;
+      }
+      const unknownSides = this.adjacent(cell).filter(next => !search.checked[next]).length;
+      if (unknownSides) {
+        const point = this.point(cell);
+        const direction = Math.atan2(point.y - leader.y, point.x - leader.x);
+        const score = cost / 4 - (unknownSides - 1) * 0.68 -
+          Math.cos(direction - leader.facing) * 0.32 - (goal === cell ? 0.9 : 0);
+        if (score < frontierScore) {
+          frontier = cell;
+          frontierScore = score;
+        }
+      }
+
+    }
+    const next = treasure ?? frontier;
+    if (next !== goal) {
+      search.goal = next;
+      search.progress = 0;
+    }
+    search.planAt = this.clock + 0.32;
+    if (next !== null || this.pending.length) return;
+    const activeContact = [...this.contacts.values()].some(contact => contact.until > this.clock);
+    if (!activeContact) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
+  }
+
+  noticeEmptyRoom(leader) {
+    if (!leader || this.raid.retreat || leader.blindUntil > this.clock || this.raid.spoken?.empty ||
+        this.visibleEnemies(leader, DATA.raiders[leader.type]).length) return;
+    const search = this.raid.search;
+    const cell = this.cellAt(leader.x, leader.y);
+    if (!this.canFight(leader) || this.distance(leader, this.point(cell)) > 0.48 || !search.checked[cell]) return;
+    const room = this.roomAt(cell);
+    const cells = room?.cells ?? [cell];
+    const searched = room ? cells.every(place => search.checked[place]) :
+      this.adjacent(cell).every(place => search.checked[place]) && this.neighbors(cell, search.tiles).length === 1;
+    if (!searched || this.vaults.some(vault => cells.includes(vault.cell)) ||
+        search.drops.some(drop => cells.includes(drop.cell)) ||
+        this.units.some(unit => unit.hp > 0 && unit.faction === "monsters" && cells.includes(this.cellAt(unit.x, unit.y)))) return;
+    this.speak(leader, "empty", { allowed: room?.enclosed ? undefined : [1, 2] });
+  }
+
+  loot(leader, raiders, dt) {
+    const search = this.raid.search;
+    const carried = raiders.reduce((value, unit) => value + this.carried(unit), this.raid.stolen);
+    if (this.raid.retreat || this.raid.fightingDanger || search.goal === null) return;
+    const goal = search.goal;
+    const candidates = [leader, ...raiders.filter(unit => unit !== leader)]
+      .filter(unit => unit && !unit.fleeing && this.distance(unit, this.point(goal)) <= 0.49);
+    const time = unit => DATA.raiders[unit.type].lootSeconds ?? 1.4;
+    const picker = candidates.reduce((fastest, unit) => !fastest || time(unit) < time(fastest) ? unit : fastest, null);
+    const chest = search.vaults.includes(goal) ? this.vaultAt(goal) : null;
+    const drop = search.drops.find(item => item.cell === goal);
+    if (!picker || !drop && !(chest && this.available(chest) > 0)) {
+      search.progress = 0;
+      return;
+    }
+    if (search.picker !== picker.id) {
+      search.picker = picker.id;
+      search.progress = 0;
+    }
+    search.progress += dt;
+    if (search.progress < time(picker)) return;
+    const snatch = this.raid.tactics === "snatch";
+    const personalSnatch = DATA.raiders[picker.type].snatch;
+    let remaining = Math.max(0, Math.min(this.raid.capacity - carried, snatch || personalSnatch ? 8 : Infinity));
+    let amount = 0;
+    if (drop) {
+      for (const item of drop.loot) {
+        const value = Math.min(item.value, remaining);
+        if (!value) break;
+        picker.loot.push({ source: item.source, value });
+        item.value -= value;
+        remaining -= value;
+        amount += value;
+      }
+      drop.loot = drop.loot.filter(item => item.value > 0);
+      if (!drop.loot.length) search.drops = search.drops.filter(item => item !== drop);
+    }
+    if (chest && remaining > 0) {
+      const value = Math.min(this.available(chest), remaining);
+      if (value > 0) {
+        picker.loot.push({ source: chest.cell, value });
+        amount += value;
+      }
+    }
+    search.progress = 0;
+    search.goal = null;
+    search.planAt = 0;
+    if (amount > 0) {
+      this.raid.touchedTreasure = true;
+      if (DATA.raiders[picker.type].special) this.speak(picker,"loot",{priority:4,key:"specialLoot."+picker.id});
+    }
+    this.writeLog(`${DATA.raiders[picker.type].name}装入了价值 ${amount} 的宝藏。`, "loss");
+    this.onEvent("sound", "loot");
+    const full = carried + amount >= this.raid.capacity;
+    if (full || (snatch && amount > 0)) {
+      this.raid.packed = true;
+      this.retreat(full ? "战利品已装满，冒险队提前撤离。" : "盗墓混混摸到第一笔宝物，开始撤离。",
+        full ? "packed" : "snatch", picker);
+    } else if (amount > 0) {
+      if (personalSnatch) this.leaveRaid(picker, "snatch");
+      else this.speak(picker, "loot");
+    }
+  }
+
+  localAidSafe(target,helper) {
+    const cell = this.cellAt(target.x,target.y);
+    const room = this.roomAt(cell);
+    return !this.raid.fearRetreat && !this.raid.fightingDanger &&
+      this.clock-(target.lastHurtAt ?? -Infinity) >= 1.2 &&
+      !this.units.some(unit=>unit.faction === "monsters" && unit.hp > 0 && (
+        room && this.roomAt(this.cellAt(unit.x,unit.y)) === room ||
+        this.distance(unit,target) <= 6 && this.sight(unit,target) ||
+        helper && this.distance(unit,helper)<=4 && this.sight(unit,helper))) &&
+      !this.shots.some(shot => shot.target===target.id || shot.target===helper?.id);
+  }
+
+  needsFirstAid(unit) {
+    return unit && this.downed(unit) && unit.deathSaves.nextAt != null && !unit.firstAidFailed;
+  }
+
+  planFirstAid(raiders) {
+    const current = this.raid.firstAid;
+    const patient = current && this.units.find(unit=>unit.id===current.target);
+    const helper = current && raiders.find(unit=>unit.id===current.helper);
+    if (helper && this.needsFirstAid(patient) && this.localAidSafe(patient,helper)) {
+      if (this.clock-current.started < 10) return;
+      patient.firstAidFailed = true;
+      this.writeLog(`${DATA.raiders[helper.type].name}未能及时完成急救，停止尝试。`);
+    }
+    if (current) delete this.raid.firstAid;
+    if (this.raid.fearRetreat || this.raid.fightingDanger || this.clock<(this.raid.nextAidAt ?? 0)) return;
+    this.raid.nextAidAt = this.clock + .3;
+    for (const target of this.units) {
+      if (!this.needsFirstAid(target) || !this.localAidSafe(target,null)) continue;
+      if (raiders.some(unit => (unit.healSlots.some(count=>count>0) || unit.layPool>0 ||
+          (DATA.raiders[unit.type]?.life || DATA.raiders[unit.type]?.land) && unit.spellSlots?.some(count=>count>0)) &&
+          this.distance(unit,target)<=12 && this.sight(unit,target))) continue;
+      const spot = this.cellAt(target.x,target.y);
+      const helper = raiders.filter(unit=>!unit.fleeing && !(unit.proneUntil>this.clock) &&
+        this.distance(unit,target)<=8 && this.localAidSafe(target,unit) &&
+        this.route(this.cellAt(unit.x,unit.y),spot,null,this.raid.search.tiles,unit) !== null)
+        .sort((a,b)=>this.distance(a,target)-this.distance(b,target))[0];
+      if (helper) {
+        this.raid.firstAid = {helper:helper.id,target:target.id,started:this.clock};
+        return;
+      }
+    }
+  }
+
+  firstAidAction(unit,dt) {
+    const action = this.raid.firstAid;
+    if (action?.helper !== unit.id) return false;
+    const target = this.units.find(candidate=>candidate.id===action.target);
+    if (!this.needsFirstAid(target)) return false;
+    if (this.distance(unit,target)>1.06 || !this.sight(unit,target)) {
+      this.walk(unit,this.cellAt(target.x,target.y),dt);
+      return true;
+    }
+    if (action.resolveAt == null) {
+      if ((unit.ready ?? 0)>this.clock) return true;
+      action.resolveAt = this.clock+1.2;
+      unit.ready = this.clock+DATA.round;
+      const allowed = this.livingRaiders().length === 1 ? [1,2,3] : undefined;
+      this.speak(unit,"aidStart",{key:"aidStart."+target.id+"."+this.clock,priority:6,allowed});
+    } else if (this.clock>=action.resolveAt) {
+      const stats = this.unitStats(unit.faction,unit.type,unit.level);
+      const medicine = stats.wis + (["cleric","noviceCleric","druid"].includes(unit.type) ? stats.proficiency : 0);
+      const roll = this.roll(20)+medicine;
+      if (roll>=10) target.deathSaves = {successes:0,failures:0,nextAt:null};
+      else target.firstAidFailed = true;
+      this.writeLog(`${stats.name}进行急救，医学 ${roll} / DC 10。`);
+      this.speak(unit,roll>=10 ? "aidSuccess" : "aidFail",
+        {key:"aidResult."+target.id+"."+this.clock,priority:7,allowed:roll>=10?[0,1,3]:undefined});
+      this.raid.nextAidAt = this.clock + (roll>=10 ? .3 : 3);
+      delete this.raid.firstAid;
+    }
+    return true;
+  }
+
+  step(dt) {
+    if (!this.raid || this.campaign?.mainline.scenes.length) return;
+    this.clock += dt;
+    SPELL_RUNTIME.tick(this);
+    this.effects = this.effects.filter(effect => effect.until > this.clock);
+    if (this.raid.finishedAt) {
+      this.resolveShots();
+      if (this.clock >= this.raid.finishedAt) this.endRaid();
+      return;
+    }
+    if (this.clock >= this.raid.spawnAt) this.spawnNext();
+    const raiders = this.livingRaiders();
+    const leader = raiders.find(unit => !unit.fleeing);
+    const rooms = this.raid.visitedRooms ??= [];
+    for (const unit of raiders) {
+      const room = this.roomAt(this.cellAt(unit.x,unit.y));
+      // The starter entrance hall opens directly onto the entry corridor.
+      if (room && (room.enclosed || room.id === 1) && !rooms.includes(room.id)) rooms.push(room.id);
+    }
+    if (this.raid.boss == null && this.clock >= (this.raid.checkDangerAt ?? 0)) {
+      this.checkDanger(raiders);
+      this.raid.checkDangerAt = this.clock + .18;
+    }
+    this.planFirstAid(raiders);
+    if (leader && this.clock >= (this.raid.search.observeAt || 0)) {
+      this.observe(raiders);
+      this.noticeEmptyRoom(leader);
+      if (!this.raid.retreat && this.clock >= this.raid.search.planAt) this.plan(leader);
+      this.raid.search.observeAt = this.clock + 0.18;
+    }
+    this.passGuardAlarms();
+    this.planFinishingBlows();
+    [...this.units].sort((a, b) => b.initiative - a.initiative).forEach(unit => this.act(unit, dt, leader));
+    if (this.raid.bossEscaped) {
+      this.endRaid();
+      return;
+    }
+    this.resolveShots();
+    this.triggerTraps();
+    if (this.raid.hexGrease?.length) {
+      this.raid.hexGrease = this.raid.hexGrease.filter(area => area.until > this.clock);
+      for (const unit of this.units) if (unit.hp > 0) this.checkGrease(unit, this.greaseAt(unit));
+    }
+    const survivors = this.livingRaiders();
+    if (survivors.length) {
+      if (!this.raid.fightingDanger) {
+        const supporter = survivors.find(unit=>DATA.raiders[unit.type].morale && !unit.fleeing);
+        if (supporter && !this.raid.retreat && this.raid.killed>0 && survivors.some(unit=>
+          DATA.raiders[unit.type].panicOnLoss || unit.fleeing && !this.carried(unit))) {
+          for (const unit of survivors) if (DATA.raiders[unit.type].panicOnLoss || !this.carried(unit)) unit.fleeing=false;
+          this.speak(supporter,"rally",{priority:5});
+        } else this.checkPanic(survivors);
+      }
+      const active = survivors.filter(unit => !unit.fleeing);
+      if (!active.length && !this.pending.length) this.retreat("冒险者已经各自开始撤离。", null);
+      if (this.raid.boss == null) this.loot(active[0], survivors, dt);
+      else this.occupyBossVault(survivors);
+      const ale = this.hasNews("ale");
+      const reluctance = ale ? 0.05 : this.hasNews("maps") ? 0.12 : 0.22;
+      const retreatHealth = reluctance + (this.raid.scorched ? (ale ? 0.07 : 0.16) : 0);
+      const morale = active.find(unit=>DATA.raiders[unit.type].morale);
+      const stocked = active.some(unit=>this.carried(unit)>0);
+      const shaken = morale && active.some(unit=>unit!==morale) &&
+        active.filter(unit=>unit!==morale).every(unit=>unit.hp/unit.maxHp<=retreatHealth);
+      if (shaken && this.raid.engaged && !this.raid.retreat && !this.raid.fearRetreat && !this.raid.rolandRallied) {
+        this.raid.rolandRallied = true;
+        for (const ally of survivors) ally.fleeing = false;
+        this.speak(morale,"rally",{priority:6});
+      }
+      if (!this.raid.fightingDanger && !this.raid.retreat && this.raid.packed &&
+          survivors.reduce((sum,unit)=>sum+this.carried(unit),this.raid.stolen) >= this.raid.capacity) {
+        this.retreat("战利品已装满，冒险队继续撤离。","packed",active[0]);
+      }
+      if (this.raid.engaged && !this.raid.retreat && !this.raid.fightingDanger && !this.pending.length &&
+          !this.raid.firstAid && active.length && active.every(unit => {
+            const greedy = DATA.raiders[unit.type].grit || unit.type === "thug" && stocked;
+            const threshold = morale || greedy ? Math.min(retreatHealth,.05) : retreatHealth;
+            return unit.hp + (unit.tempHp ?? 0) <= unit.maxHp*threshold;
+          })) this.retreat("剩余队员都已重伤，冒险队撤离。");
+    } else if (!this.pending.length && !this.shots.length && !this.units.some(unit => this.downed(unit))) {
+      if (this.raid.boss == null && this.raid.wave !== 2 && this.raid.level >= 4) {
+        this.endRaid();
+        return;
+      }
+      this.raid.finishedAt = this.clock + 1.15;
+    }
+    if (this.deferredRetreat && this.raid.speechAt <= this.clock) {
+      const { unit, moment, key } = this.deferredRetreat;
+      this.deferredRetreat = null;
+      if (unit.fleeing || this.raid.retreat) this.speak(unit, moment, { key });
+    }
+  }
+
+  endRaid() {
+    const previousWave = this.raid;
+    const { number, name, size, killed, escaped, earned, stolen, level, wave=1, day=this.raidDay } = previousWave;
+    if (previousWave.boss == null && !this.openingDay) {
+      ENCOUNTERS.recordSpecialWait(level,previousWave.party,this.specialRoster,this.specialWait);
+    }
+    this.lastRaid = { number, name, size, killed, escaped, earned, stolen, level, wave, day };
+    this.total.raids++;
+    this.total.killed += killed;
+    this.total.escaped += escaped;
+    this.total.earned += earned;
+    this.total.stolen += stolen;
+    const mainline = this.campaign?.mainline;
+    if (mainline && previousWave.boss == null) MAINLINE.record(mainline,previousWave);
+    if (previousWave.boss == null && wave === 1 && level >= 4) {
+      this.writeLog(`第一波结束。死亡 ${killed} 人，撤离 ${escaped} 人。`, "gain");
+      this.followupLevel = level - 1;
+      this.raid = null;
+      this.startRaid(previousWave);
+      return;
+    }
+    this.writeLog(`探险结束。死亡 ${killed} 人，撤离 ${escaped} 人。守军与机关已恢复。`, "gain");
+    this.raid = null;
+    this.units = [];
+    this.effects = [];
+    this.shots = [];
+    this.visibleCells.clear();
+    this.contacts.clear();
+    delete this.followupLevel;
+    if (previousWave.bossEscaped) {
+      mainline.defeated = true;
+      MAINLINE.enqueue(mainline,MAINLINE.defeat.lines);
+      this.onEvent("end");
+      return;
+    }
+    if (this.campaign) this.advanceCampaign();
+    else this.expeditionDay++;
+    if (mainline) this.advanceMainline(previousWave);
+    this.updateGazette();
+    this.onEvent("end");
+  }
+
+  bossCue(type, event) {
+    if (this.raid?.boss == null) return false;
+    const key = type + "." + event;
+    const cues = this.raid.cues ??= {};
+    const line = MAINLINE.chapters[this.raid.boss].cues[key]?.[0];
+    if (!line || cues[key] || !this.bossBubble(key,line[2])) return false;
+    cues[key] = true;
+    return true;
+  }
+
+  bossBubble(key, text) {
+    const [type, event] = key.split(".");
+    const unit = this.units.find(candidate => candidate.faction === "raiders" && candidate.type === type);
+    if (!unit || (unit.hp <= 0 && event !== "down")) return false;
+    const duration = Math.max(3, Math.min(7, text.length * 0.15));
+    unit.speech = {text, until:this.clock + duration, lastWords:event === "down"};
+    return true;
+  }
+
+  restoreBossBubbles() {
+    const chapter = MAINLINE.chapters[this.raid.boss];
+    const story = this.campaign?.mainline;
+    if (!chapter || !story?.scenes.length) return;
+    const cuesByText = new Map();
+    for (const [key, lines] of Object.entries(chapter.cues)) {
+      if (key !== "entry") for (const line of lines) cuesByText.set(line[2], key);
+    }
+    story.scenes = story.scenes.filter(scene => {
+      const text = scene.lines[scene.line]?.[2];
+      const key = cuesByText.get(text);
+      if (!key) return true;
+      this.bossBubble(key,text);
+      return false;
+    });
+  }
+
+  advanceMainline(raid) {
+    const state = this.campaign.mainline;
+    if (raid.boss != null) {
+      const index = raid.boss;
+      const chapter = MAINLINE.chapters[index];
+      delete state.scheduled;
+      state.next = index + 1;
+      const id = MAINLINE.articleId(index,1);
+      this.newsQueue.unshift({id,day:this.raidDay});
+      MAINLINE.enqueue(state,chapter.after,id);
+    }
+    const index = state.next;
+    const chapter = MAINLINE.chapters[index];
+    if (!chapter || state.scheduled || state.wins[index] < 4) return;
+    const id = MAINLINE.articleId(index,0);
+    state.scheduled = {index};
+    this.newsQueue.push({id,day:this.raidDay,printedDay:raid.boss == null ? raid.day : this.raidDay});
+    MAINLINE.enqueue(state,chapter.before,id);
+  }
+
+  occupyBossVault(survivors) {
+    const raid = this.raid;
+    if (survivors.some(unit => unit.vaultProof)) return;
+    if (raid.retreat) {
+      raid.retreat = false;
+      raid.holdSince = null;
+      raid.search.planAt = this.clock;
+      for (const unit of survivors) unit.step = null;
+    }
+    const cell = raid.proofDrop ?? raid.bossVault;
+    const point = this.point(cell);
+    const room = this.closedRoomAt(cell);
+    const picker = survivors.find(unit => this.distance(unit,point) <= .48);
+    const contested = picker && this.units.some(unit => unit.faction === "monsters" && unit.hp > 0 &&
+      (room ? this.roomAt(this.cellAt(unit.x,unit.y)) === room :
+        this.distance(unit,point) <= 2 && this.sight(unit,point)) &&
+      !SPELL_RUNTIME.has(this,unit,"banished") && !SPELL_RUNTIME.has(this,unit,"paralyzed") &&
+      !SPELL_RUNTIME.has(this,unit,"stunned") && !SPELL_RUNTIME.has(this,unit,"sleeping"));
+    if (!picker || contested || picker.lastHurtAt > (raid.holdSince ?? this.clock)) {
+      raid.holdSince = null;
+      return;
+    }
+    if (raid.holder !== picker.id || raid.holdSince == null) {
+      raid.holder = picker.id;
+      raid.holdSince = this.clock;
+      return;
+    }
+    if (this.clock < raid.holdSince + (raid.proofDrop == null ? DATA.round : 1)) return;
+    const vault = this.vaultAt(raid.bossVault);
+    if (vault?.value) {
+      raid.search.drops = raid.search.drops.flatMap(drop => {
+        drop.loot = drop.loot.filter(item => item.source !== raid.bossVault);
+        return drop.loot.length ? [drop] : [];
+      });
+      picker.loot.push({source:raid.bossVault,value:vault.value});
+    }
+    delete raid.proofDrop;
+    picker.vaultProof = true;
+    this.retreat("讨伐队夺取了主宝库，正在撤往入口。守住出口还有机会夺回战利品。",null);
+  }
+
+  snapshot() {
+    const { gold, vaults, tiles, placements, rooms, nextRoomId, progress, units, trapStates, pending, history,
+      raid, lastRaid, clock, nextId, total, log, shots, encounterSeed } = this;
+    const snapshot = { gold, vaults, tiles, placements, rooms, nextRoomId, progress, units, trapStates, pending, history,
+      raid, lastRaid, clock, nextId, total, log, shots, encounterSeed, contacts: [...this.contacts],
+      specialRoster:this.specialRoster,specialWait:this.specialWait,newsQueue:this.newsQueue,expeditionDay:this.expeditionDay,
+      followupLevel:this.followupLevel,victorMapsDay:this.victorMapsDay,difficulty:this.difficulty };
+    if (this.campaign) snapshot.campaign = this.campaign;
+    if (this.gazette) snapshot.gazette = this.gazette;
+    return snapshot;
+  }
+}
