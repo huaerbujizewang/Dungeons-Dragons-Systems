@@ -45,6 +45,16 @@ const BESTIARY = (() => {
       dice:[1,10,3],weapon:"claw",attacks:2,attack:"啃咬／大地重锤",damageType:"穿刺",onHit:"vitality",
       secondStrike:{dice:[2,6,3],damageType:"钝击",onHit:"prone"},charge:true,
       unlock:370,cost:205,description:"啃咬产生临时生命值，大地重锤击倒敌人。可冲向可见目标。" },
+    whiteWyrmling: { name:"白龙雏龙",role:"中型色彩龙",cr:"2",xp:450,ac:16,hp:32,hpDice:"5d8+10",initiative:2,
+      abilities:[14,10,14,5,10,11],saveBonuses:{dex:2,wis:2},speed:30,fly:60,burrow:15,swim:30,passive:14,toHit:4,
+      dice:[1,8,2],weapon:"claw",attacks:2,attack:"撕裂",damageType:"挥砍",extraDice:[1,4,0],extraType:"寒冷",coldImmune:true,iceWalk:true,
+      powers:[{name:"寒冷吐息",dice:[5,8,0],dc:12,save:"con",reach:15,shape:"cone",damageType:"寒冷",recharge:5}],
+      unlock:240,cost:140,description:"寒冷免疫、冰上行走。每次行动撕裂两次，15 尺锥状寒冷吐息，体质豁免成功半伤，充能 5–6。" },
+    youngWhite: { name:"青年白龙",role:"大型色彩龙",size:"large",cr:"6",xp:2300,proficiency:3,ac:17,hp:123,hpDice:"13d10+52",initiative:3,
+      abilities:[18,10,18,6,11,12],saveBonuses:{dex:3,wis:3},speed:40,fly:80,burrow:20,swim:40,passive:16,toHit:7,
+      dice:[2,4,4],weapon:"claw",range:10,attacks:3,attack:"撕裂",damageType:"挥砍",extraDice:[1,4,0],extraType:"寒冷",coldImmune:true,iceWalk:true,
+      powers:[{name:"寒冷吐息",dice:[9,8,0],dc:15,save:"con",reach:30,shape:"cone",damageType:"寒冷",recharge:5}],
+      unlock:720,cost:360,description:"寒冷免疫、冰上行走。每次行动撕裂三次，30 尺锥状寒冷吐息，体质豁免成功半伤，充能 5–6；占用大型容量及 2×2 格空间。" },
     redWyrmling: { name:"红龙雏龙",role:"中型色彩龙",cr:"4",xp:1100,ac:17,hp:75,hpDice:"10d8+30",initiative:2,
       abilities:[19,10,17,12,11,15],saveBonuses:{dex:2,wis:2},speed:30,fly:60,climb:30,passive:14,toHit:6,
       dice:[1,10,4],weapon:"claw",attacks:2,attack:"撕裂",damageType:"挥砍",extraDice:[1,6,0],extraType:"火焰",fireImmune:true,
@@ -78,13 +88,15 @@ const BESTIARY = (() => {
     lizardScout:["自然 +4、察觉 +5、隐匿 +6、求生 +5","被动察觉 15","通用语及另外两种语言"],
     lizardGeomancer:["自然 +2、察觉 +4、隐匿 +4","被动察觉 14","龙语、原初语（土族语）"],
     lizardSovereign:["察觉 +4、隐匿 +5","黑暗视觉 60 尺；被动察觉 14","龙语、原初语（土族语）"],
+    whiteWyrmling:["察觉 +4、隐匿 +2","盲视 10 尺；黑暗视觉 60 尺；被动察觉 14","龙语"],
+    youngWhite:["察觉 +6、隐匿 +3","盲视 30 尺；黑暗视觉 120 尺；被动察觉 16","通用语、龙语"],
     redWyrmling:["察觉 +4、隐匿 +2","盲视 10 尺；黑暗视觉 60 尺；被动察觉 14","龙语"],
     youngRed:["察觉 +8、隐匿 +4","盲视 30 尺；黑暗视觉 120 尺；被动察觉 18","通用语、龙语"],
     ogre:["","黑暗视觉 60 尺；被动察觉 8","通用语、巨人语"],
     hillGiant:["察觉 +2","被动察觉 12","巨人语"],
     stoneGiant:["运动 +12、察觉 +4、隐匿 +5","黑暗视觉 60 尺；被动察觉 14","巨人语"]
   };
-  const colors = {kuo:"#89bdc3",lizard:"#a2c485",giant:"#cfac91",dragon:"#e58c76"};
+  const colors = {kuo:"#89bdc3",lizard:"#a2c485",giant:"#cfac91",whiteDragon:"#d2eaf0",dragon:"#e58c76"};
   const monsters = Object.fromEntries(Object.entries(cards).map(([key, card]) => [key, {
     proficiency:2, size:"medium", range:5, ranged:false, sight:12,
     color:colors[WORLD.packFor(WORLD.monsterPacks,key)], ...card,

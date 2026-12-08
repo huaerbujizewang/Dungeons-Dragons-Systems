@@ -721,7 +721,8 @@
       const names = pack.members.map(type => DATA.monsters[type].name).join("、");
       const owned = dungeon.progress.owned.includes(id);
       row(monsters, owned ? pack.name + "（已购买）" : pack.name,
-        "解锁" + names + "的购买权限", "monsterPack", id, "购买");
+        dungeon.monsterPackLocked(id) ? "击败序章最终 Boss「铁印」讨伐队后开放购买与招募" :
+          "解锁" + names + "的购买权限", "monsterPack", id, "购买");
     }
     const traps = section("陷阱组合包");
     for (const [id, pack] of Object.entries(WORLD.trapPacks)) {
@@ -1076,6 +1077,8 @@
         .filter(([,value]) => value).map(([name,value]) => name + " " + value + " 尺");
       if (speeds.length) values.push(["其他速度", speeds.join(" · ")]);
       if (stats.fireImmune) values.push(["伤害免疫", "火焰"]);
+      if (stats.coldImmune) values.push(["伤害免疫", "寒冷"]);
+      if (stats.iceWalk) values.push(["冰上行走", "在冰雪上移动、攀爬无需检定，忽略冰雪困难地形"]);
       if (stats.powers) for (const power of stats.powers) values.push([power.name,
         [power.dice ? DATA.notation(power.dice) : "", power.dc ? "DC " + power.dc : "", power.recharge ? "充能 5–6" : power.once ? "1 次/日" : ""].filter(Boolean).join(" · ")]);
       if (stats.bonus) values.push(["附赠动作", stats.bonus]);
@@ -2202,6 +2205,7 @@
   }
 
   function drawFireBreath(effect) {
+    const cold = effect.damageType === "寒冷";
     const progress = Math.min(1,(dungeon.clock-effect.start)/(effect.until-effect.start));
     const reach = effect.reach;
     const front = reach * Math.min(1,.18+3.4*progress);
@@ -2221,16 +2225,16 @@
     ctx.clip();
     ctx.globalAlpha = 1-progress;
     const flame = ctx.createLinearGradient(0,0,front,0);
-    flame.addColorStop(0,"#fff2b3");
-    flame.addColorStop(.32,"#ffb338d9");
-    flame.addColorStop(.74,"#f76124a6");
-    flame.addColorStop(1,"#c934122f");
+    flame.addColorStop(0,cold ? "#efffff" : "#fff2b3");
+    flame.addColorStop(.32,cold ? "#b8ecffd9" : "#ffb338d9");
+    flame.addColorStop(.74,cold ? "#71b9e9a6" : "#f76124a6");
+    flame.addColorStop(1,cold ? "#528ac42f" : "#c934122f");
     ctx.fillStyle = flame;
     ctx.fillRect(0,-front,front,2*front);
     for (let i = 0; i < 30; i++) {
       const distance = reach * (((i*.618 + progress*.82) % 1) * .94);
       const spread = .50*Math.sin(i*2.4 + progress*2.5);
-      ctx.fillStyle = i % 3 ? "#ffd26d" : "#fff1bc";
+      ctx.fillStyle = cold ? (i % 3 ? "#c4efff" : "#f4ffff") : (i % 3 ? "#ffd26d" : "#fff1bc");
       ctx.globalAlpha = (1-progress)*(.28+.51*Math.abs(Math.cos(i)));
       const size = .035 + (i % 4)*.023 + .05*distance/reach;
       ctx.fillRect(Math.cos(spread)*distance,Math.sin(spread)*distance,size*2.7,size);

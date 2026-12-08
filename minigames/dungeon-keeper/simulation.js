@@ -3,7 +3,7 @@
 const fiveFootReach = 5 / DATA.feetPerTile + 1e-8;
 const deploymentTiles = 8;
 const threatBudget = [50,100,200,400,500,1100];
-const isFireBreath = power => power.shape === "cone" && power.damageType === "火焰";
+const isDragonBreath = power => power.shape === "cone" && ["火焰","寒冷"].includes(power.damageType);
 
 class Dungeon {
   constructor(onEvent, sandbox = false, snapshot = null, newCampaign = false, difficulty = "easy") {
@@ -238,10 +238,15 @@ class Dungeon {
     return column > 0 && column < width - 1 && row > 0 && row < height - 1;
   }
 
+  monsterPackLocked(id) {
+    return Boolean(WORLD.monsterPacks[id]?.prologueOnly && !this.sandbox &&
+      !(this.campaign?.mainline?.next >= MAINLINE.chapters.length));
+  }
+
   availableTool(key) {
     const monster = WORLD.packFor(WORLD.monsterPacks, key);
     const trap = WORLD.packFor(WORLD.trapPacks, key);
-    return (!monster || this.progress.owned.includes(monster)) &&
+    return (!monster || (!this.monsterPackLocked(monster) && this.progress.owned.includes(monster))) &&
       (!trap || trap === "basic" || this.progress.owned.includes(trap));
   }
 
@@ -259,7 +264,7 @@ class Dungeon {
     if (kind === "expand") return WORLD.expansion[this.progress.floors[id]];
     if (kind === "floor") return id === this.progress.floors.length && this.progress.floors[id - 1] === 3 ? WORLD.floors[id] : undefined;
     if (kind === "population") return WORLD.populationCost[this.progress.population];
-    if (kind === "monsterPack") return !this.progress.owned.includes(id) ? WORLD.monsterPacks[id]?.cost : undefined;
+    if (kind === "monsterPack") return !this.monsterPackLocked(id) && !this.progress.owned.includes(id) ? WORLD.monsterPacks[id]?.cost : undefined;
     if (kind === "trapPack") return id !== "basic" && !this.progress.owned.includes(id) ? WORLD.trapPacks[id]?.cost : undefined;
     if (kind === "trapRank" && (id === "basic" || this.progress.owned.includes(id))) {
       return WORLD.trapPacks[id]?.upgrade[(this.progress.trapRanks[id] ?? 1) - 1];
@@ -268,6 +273,7 @@ class Dungeon {
 
   buyUpgrade(kind, id) {
     if (this.raid || this.campaign?.collection) return "当前不能升级。";
+    if (kind === "monsterPack" && this.monsterPackLocked(id)) return "击败序章最终 Boss「铁印」讨伐队后开放红龙组合包。";
     const price = this.upgradePrice(kind, id);
     if (!Number.isSafeInteger(price)) return "此升级尚不可用或已达上限。";
     if (!this.sandbox && this.gold < price) return "金币不足。";
@@ -723,7 +729,8 @@ class Dungeon {
     const { monsters, traps, buildings } = DATA;
     const item = monsters[tool] || traps[tool] || buildings[tool];
     if (!item) return "请选择建造项目。";
-    if (!this.availableTool(tool)) return "请先购买对应组合包。";
+    if (!this.availableTool(tool) && !(source != null && monsters[tool] &&
+        this.placements.some(entry => entry.cell === source && entry.type === tool))) return "请先购买对应组合包。";
     const crossFloor = source != null && WORLD.floorOf(source) !== WORLD.floorOf(cell);
     if (crossFloor && ["room","plan"].includes(tool)) return "请选择同一楼层上的目标。";
     const gift = source === null && this.giftRemaining(tool) > 0;
@@ -1255,6 +1262,7 @@ class Dungeon {
     if (unit.hp <= 0 && !downed) return;
     const adjusted = (amount,type,isPhysical) => {
       if (type === "火焰" && DATA.monsters[unit.type]?.fireImmune) return 0;
+      if (type === "寒冷" && DATA.monsters[unit.type]?.coldImmune) return 0;
       if (type === "毒素" && DATA.raiders[unit.type]?.poisonImmune) return 0;
       amount = SPELL_RUNTIME.reduceDamage(this,unit,amount,type);
       return (isPhysical && unit.ragingUntil > this.clock) ||
@@ -2138,7 +2146,7 @@ class Dungeon {
   aimFireBreath(unit, stats, power, position, enemies) {
     const reach = power.reach / DATA.feetPerTile;
     const allies = this.units.filter(other => other !== unit && other.hp > 0 && other.faction === unit.faction &&
-      !DATA.monsters[other.type]?.fireImmune);
+      !(power.damageType === "火焰" ? DATA.monsters[other.type]?.fireImmune : DATA.monsters[other.type]?.coldImmune));
     let best;
     for (const origin of this.occupiedPoints(position,this.unitSpan(stats))) {
       if (!this.fitsAt(this.cellAt(origin.x,origin.y),1,this.guardTerrain())) continue;
@@ -2209,7 +2217,7 @@ class Dungeon {
     for (const power of stats.powers ?? []) {
       const states = unit.powerReady ??= {};
       if (states[power.name] === -1 || (states[power.name] ?? 0) > this.clock) continue;
-      const breath = isFireBreath(power);
+      const breath = isDragonBreath(power);
       if (!breath && closest.distance > power.reach / DATA.feetPerTile) continue;
       const aim = breath ? this.aimFireBreath(unit,stats,power,unit,ordered ? [ordered.enemy] : threats.map(({enemy})=>enemy)) : null;
       if (breath && !aim) continue;
@@ -2277,7 +2285,7 @@ class Dungeon {
     }
     this.combatText(unit,power.spellId ? SPELLS.get(power.spellId).name : power.name);
     const reach = (power.radius ?? power.reach) / DATA.feetPerTile;
-    if (power.shape === "cone" && power.damageType === "火焰" && Number.isFinite(angle)) {
+    if (isDragonBreath(power) && Number.isFinite(angle)) {
       unit.facing = angle;
       Object.assign(unit,{attackFacing:angle,attackFacingUntil:this.clock+.36});
       const tiles = [];
@@ -2287,7 +2295,7 @@ class Dungeon {
           if (cell >= 0 && this.projectilePath(origin,{x:x+.5,y:y+.5})) tiles.push(cell);
         }
       }
-      this.effects.push({kind:"fireBreath",x:origin.x,y:origin.y,angle,reach,tiles,start:this.clock,until:this.clock+.68});
+      this.effects.push({kind:"fireBreath",damageType:power.damageType,x:origin.x,y:origin.y,angle,reach,tiles,start:this.clock,until:this.clock+.68});
     } else if (!power.spellId) {
       this.effects.push({kind:"ring",x:origin.x,y:origin.y,radius:reach,
         color:power.damageType==="火焰" ? "#f5a267" : "#b9a8df",until:this.clock+.5});
@@ -3248,7 +3256,7 @@ class Dungeon {
       this.noticeTraps(unit, stats);
     }
     let threats = this.visibleEnemies(unit, stats);
-    const fireBreath = !raider && stats.powers?.find(isFireBreath);
+    const fireBreath = !raider && stats.powers?.find(isDragonBreath);
     const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
     const source = fear && this.units.find(other=>other.id===fear.source);
     if (!order && source && this.sight(unit,source) && this.distance(unit,source) !== Infinity) {

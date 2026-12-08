@@ -17,7 +17,8 @@ const WORLD = (() => {
     kuo: { name: "寇涛组合包", cost: 100, members: ["kuo","kuoWhip","kuoMonitor","kuoPriest"] },
     lizard: { name: "蜥蜴组合包", cost: 150, members: ["giantLizard","lizardScout","lizardGeomancer","lizardSovereign"] },
     giant: { name: "初级巨人组合包", cost: 250, members: ["ogre","hillGiant","stoneGiant"] },
-    dragon: { name: "初级红龙组合包", cost: 400, members: ["redWyrmling","youngRed"] }
+    whiteDragon: { name: "初级白龙组合包", cost: 400, members: ["whiteWyrmling","youngWhite"] },
+    dragon: { name: "红龙组合包", cost: 400, members: ["redWyrmling","youngRed"], prologueOnly: true }
   };
   const trapPacks = {
     basic: { name: "基础陷阱组合", cost: 0, upgrade: [65,140], members: ["arrows","flame","rocks","mist"] },
@@ -26,7 +27,7 @@ const WORLD = (() => {
     artillery: { name: "炮台组合包", cost: 260, upgrade: [145,250], members: ["ballista","arcaneTurret","heavyTurret"] }
   };
   const packFor = (packs, key) => Object.keys(packs).find(id => packs[id].members.includes(key));
-  const fresh = () => ({ floors: [0], stairs: [], population: 0, owned: [], trapRanks: {} });
+  const fresh = () => ({ floors: [0], stairs: [], population: 0, owned: [], trapRanks: {}, dragonPacksVersion: 1 });
   const floorOf = cell => Math.floor(cell / (width * stride));
   const rowFloor = y => Math.floor(y / stride);
   const walkable = tile => tile === 1 || tile === 2 || tile === 6;
@@ -75,6 +76,13 @@ const WORLD = (() => {
   // Version 2 saves from the original 27×17 board retain their positions in floor one.
   function migrate(snapshot) {
     if (!snapshot) return snapshot;
+    if (snapshot.progress && snapshot.progress.dragonPacksVersion !== 1) {
+      snapshot = structuredClone(snapshot);
+      snapshot.progress.dragonPacksVersion = 1;
+      if (snapshot.progress.owned?.includes('dragon') && !snapshot.progress.owned.includes('whiteDragon')) {
+        snapshot.progress.owned.push('whiteDragon');
+      }
+    }
     if (snapshot.tiles?.length !== 27 * 17) {
       const outdated = layout => layout.tiles?.some?.(tile => retiredTiles.has(tile)) ||
         layout.placements?.some?.(entry => retiredMonsters.has(entry.type));
