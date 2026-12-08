@@ -5,24 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>地牢营造</title>
-  <link rel="stylesheet" href="styles.css">
-  <script defer src="world.js"></script>
-  <script defer src="bestiary.js"></script>
-  <script defer src="adventurers.js"></script>
-  <script defer src="mainline.js"></script>
-  <script defer src="data.js"></script>
-  <script defer src="spell-catalog.js"></script>
-  <script defer src="spell-effects.js"></script>
-  <script defer src="spells.js"></script>
-  <script defer src="spell-runtime.js"></script>
-  <script defer src="campaign.js"></script>
-  <script defer src="gazette.js"></script>
-  <script defer src="encounters.js"></script>
-  <script defer src="dialogue.js"></script>
-  <script defer src="boss-combat.js"></script>
-  <script defer src="simulation.js"></script>
-  <script defer src="audio.js"></script>
-  <script defer src="game.js"></script>
+  <link rel="stylesheet" href="styles.css?v=0.14.6">
+  <script defer src="world.js?v=0.14.6"></script>
+  <script defer src="bestiary.js?v=0.14.6"></script>
+  <script defer src="adventurers.js?v=0.14.6"></script>
+  <script defer src="mainline.js?v=0.14.6"></script>
+  <script defer src="data.js?v=0.14.6"></script>
+  <script defer src="spell-catalog.js?v=0.14.6"></script>
+  <script defer src="spell-effects.js?v=0.14.6"></script>
+  <script defer src="combat-visuals.js?v=0.14.6"></script>
+  <script defer src="spells.js?v=0.14.6"></script>
+  <script defer src="spell-runtime.js?v=0.14.6"></script>
+  <script defer src="campaign.js?v=0.14.6"></script>
+  <script defer src="gazette.js?v=0.14.6"></script>
+  <script defer src="encounters.js?v=0.14.6"></script>
+  <script defer src="dialogue.js?v=0.14.6"></script>
+  <script defer src="boss-combat.js?v=0.14.6"></script>
+  <script defer src="simulation.js?v=0.14.6"></script>
+  <script defer src="audio.js?v=0.14.6"></script>
+  <script defer src="game.js?v=0.14.6"></script>
 </head>
 <body>
   <header class="topbar">
@@ -127,6 +128,15 @@
       </section>
       <section class="panel inspect" aria-label="查看面板">
         <div class="panel-heading"><h2>查看面板</h2><button id="inspect-clear" type="button" hidden>清除</button></div>
+        <div id="battle-orders" class="battle-orders" aria-label="战斗指令" hidden>
+          <p id="battle-order-status"></p>
+          <div class="inspect-actions">
+            <button type="button" data-battle-order="move">移动</button>
+            <button type="button" data-battle-order="focus">集火</button>
+            <button type="button" data-battle-order="hold">坚守</button>
+            <button type="button" data-battle-order="auto">恢复自动</button>
+          </div>
+        </div>
         <div id="inspector"></div>
       </section>
       <section class="panel stats">

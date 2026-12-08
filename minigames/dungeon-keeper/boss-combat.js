@@ -63,6 +63,7 @@ const BOSS_COMBAT = (() => {
         delete corpse.corpseAt;
         delete corpse.killBounty;
         d.combatText(corpse,SPELLS.get("revivify").name);
+        d.showSpellPulse(corpse,{motif:"heal",color:"#ffe4a4"},"impact",0,.78);
         d.bossCue(unit.type,"special");
         return true;
       }

@@ -11,6 +11,22 @@ const SPELL_RUNTIME = (() => {
   const statusEffects = (d,unit) => (unit.spellEffects ?? []).filter(entry => statusActive(d,entry));
   const effect = (d,unit,id) => unit?.spellEffects?.find(entry => entry.status === id && statusActive(d,entry));
   const has = (d,unit,id) => Boolean(effect(d,unit,id));
+  const paralyzed = (d,unit) => unit.paralyzedUntil > d.clock || has(d,unit,"paralyzed");
+  const unconscious = (d,unit) => d.downed(unit) || effect(d,unit,"sleeping")?.phase === 2;
+  const incapacitated = (d,unit) => unit.hp <= 0 || paralyzed(d,unit) ||
+    ["stunned","sleeping","incapacitated","banished","lethargic"].some(id => has(d,unit,id));
+  const canReact = (d,unit) => !incapacitated(d,unit) && !(unit.reactionAt > d.clock) && !has(d,unit,"noReaction");
+
+  function rollD20(d,advantage,disadvantage) {
+    const first = d.roll(20);
+    if (Boolean(advantage) === Boolean(disadvantage)) return first;
+    const second = d.roll(20);
+    return advantage ? Math.max(first,second) : Math.min(first,second);
+  }
+
+  function endConcentration(unit) {
+    for (const key of ["concentration","faithUntil","markTarget","markUntil"]) delete unit[key];
+  }
   const clearInvisibility = (d,unit) => {
     const active = effect(d,unit,"invisible");
     if (active?.breakOnAct) consume(unit,active);
@@ -116,15 +132,44 @@ const SPELL_RUNTIME = (() => {
     return false;
   }
 
+  function visualizeCast(d,card,profile,{caster,from,aim,targets,type,power,destination}) {
+    const visual = COMBAT_VISUALS.spell(card.id,profile,type);
+    d.showSpellPulse(from,visual,"cast",0,.36);
+    if (profile?.effect === "teleport" || destination) {
+      d.showSpellPulse(caster,{motif:"travel",color:"#b7d8ff"});
+      if (profile?.effect === "teleport") return;
+    }
+    if (profile?.projectile) return;
+    const area = power?.shape === "pulse" ? {shape:"radius",size:power.radius ?? power.reach} : profile?.area;
+    if (area && aim) {
+      const flying = ["fireball","vitriolic-sphere","acid-splash"].includes(card.id);
+      const delay = flying ? d.showProjectile(from,aim,"orb",{color:visual.color,damageType:profile.type,impact:false}) : 0;
+      d.showSpellArea(from,aim,area,visual,delay);
+    }
+    if (!area || ["heal","status"].includes(profile?.effect)) {
+      const points = targets.length ? targets : aim ? [aim] : [];
+      for (const point of points) {
+        if (point === caster && !area) continue;
+        d.showSpellPulse(point,visual);
+      }
+    }
+  }
+
   function cast(d,card,request,adapter) {
     if (request.mode) {
-      if (!request.caster || !d.units.includes(request.caster) || request.caster.hp <= 0) {
+      if (!request.caster || !d.units.includes(request.caster) || incapacitated(d,request.caster)) {
         return {ok:false,code:"invalid-encounter-cast"};
       }
       if (card.components.includes("V") && silence(d,request.caster)) return {ok:false,code:"component-unavailable"};
       if (request.mode === "monster" && BOSS_COMBAT.counter(d,request.caster,card.id)) return {ok:false,code:"countered"};
       if (request.caster) clearInvisibility(d,request.caster);
       const applied = resolveNative(d,card,request);
+      if (applied && request.mode !== "attack") {
+        const {caster,target,targets,origin,power,cell} = request;
+        const from = {x:caster.x,y:caster.y};
+        visualizeCast(d,card,SPELL_EFFECTS[card.id],{caster,from,
+          aim:origin ?? target ?? (cell != null ? d.point(cell) : caster),targets:targets ?? (target ? [target] : []),power});
+      }
       return applied ? {ok:true,...(applied === true ? {} : applied)} : {ok:false,code:"invalid-encounter-cast"};
     }
     const {caster, target, point, targets, type, condition, passenger, event, teleportTo} = request;
@@ -148,15 +193,15 @@ const SPELL_RUNTIME = (() => {
       if (result?.ok) spend(caster,card,slot,request);
       return result ?? {ok:false,code:"scene-cast-blocked"};
     }
-    if (!d.raid || !body(d,caster) || !d.canFight(caster) || has(d,caster,"paralyzed") || has(d,caster,"stunned") ||
-        caster.paralyzedUntil > d.clock) return {ok:false,code:"caster-unavailable"};
+    if (!d.raid || !body(d,caster) || !d.canFight(caster) ||
+        incapacitated(d,caster)) return {ok:false,code:"caster-unavailable"};
     if (profile.trigger && (event?.kind !== profile.trigger || event.used || !Number.isFinite(event.at) ||
         event.at < d.clock - DATA.round || (event.caster != null && event.caster !== caster))) {
       return {ok:false,code:"missing-trigger"};
     }
     const channel = card.castingTime === "附赠动作" ? "bonusUntil" : card.castingTime === "反应" ? "reactionAt" : "ready";
     if (caster[channel] > d.clock || (channel === "ready" && caster.combo) ||
-        (channel === "reactionAt" && (has(d,caster,"noReaction") || has(d,caster,"noOpportunity") && event.kind === "opportunity"))) {
+        (channel === "reactionAt" && (!canReact(d,caster) || has(d,caster,"noOpportunity") && event?.kind === "opportunity"))) {
       return {ok:false,code:"action-unavailable"};
     }
     if (card.castingTime.endsWith("分钟") || card.castingTime.endsWith("小时")) return {ok:false,code:"needs-scene-adapter",adapter:card.id};
@@ -226,7 +271,13 @@ const SPELL_RUNTIME = (() => {
       caster.concentration = token;
     }
     const ctx = {d,card,caster,profile,aim,targets:selected,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo,zone};
+    const from = {x:caster.x,y:caster.y};
+    const visualAim = {x:aim.x,y:aim.y};
+    const visualTargets = selected.map(unit => unit === caster ? unit : {x:unit.x,y:unit.y});
     apply(ctx);
+    const teleported = caster.x !== from.x || caster.y !== from.y;
+    visualizeCast(d,card,profile,{caster,from,aim:visualAim,targets:visualTargets,type,destination:teleported});
+    if (passenger && teleported) d.showSpellPulse(passenger,{motif:"travel",color:"#b7d8ff"});
     d.combatText(caster,card.name);
     d.onEvent("sound","magic");
     return {ok:true,targets:selected.map(unit=>unit.id)};
@@ -254,6 +305,7 @@ const SPELL_RUNTIME = (() => {
     const previous = statusEffects(d,unit).find(other => other.status === status && other.source === caster.id);
     if (previous) consume(unit,previous);
     unit.spellEffects.push(entry);
+    if (incapacitated(d,unit)) endConcentration(unit);
     if (status === "prone") unit.proneUntil = Math.max(unit.proneUntil ?? 0, entry.until);
     if (status === "revealed") delete unit.hidden;
     if (status === "poisonProtection") {
@@ -376,7 +428,8 @@ const SPELL_RUNTIME = (() => {
   }
 
   function inflict(ctx) {
-    const {d,caster,profile,targets,raise,type,dc,attack,event} = ctx;
+    const {d,caster,profile,aim,targets,raise,type,dc,attack,event} = ctx;
+    const origin = profile.area && ["radius","cube"].includes(profile.area.shape) ? aim : caster;
     const casterLevel = caster.level ?? 1;
     const cantripScale = casterLevel >= 17 ? 4 : casterLevel >= 11 ? 3 : casterLevel >= 5 ? 2 : 1;
     const beams = profile.cantripBeams ? cantripScale : (profile.beams ?? 1) + (profile.upcastBeams ? raise : 0);
@@ -384,17 +437,23 @@ const SPELL_RUNTIME = (() => {
     const areaDamage = profile.area && !profile.woundedSides ? damageDice(d,
       [profile.dice[0]*(!ctx.card.level ? cantripScale : 1),profile.dice[1],profile.dice[2]],profile.extra,raise,false) : null;
     const areaSecondary = profile.area && profile.secondary ? damageDice(d,profile.secondary,null,0,false) : null;
-    for (const target of assignments) {
+    if (profile.projectile === "missile") {
+      assignments.forEach((target,index)=>d.showProjectile(caster,target,"missile",
+        {index,count:assignments.length,color:"#b3ceff",blocked:has(d,target,"shield")}));
+    }
+    for (const [index,target] of assignments.entries()) {
       if (!body(d,target)) continue;
       let critical = profile.effect === "rider" && Boolean(event?.critical);
       let saved = false;
       const rollType = profile.roll;
       if (rollType === "attack") {
         const result = spellAttack(d,caster,target,attack,ctx.card.id);
+        if (profile.projectile) d.showProjectile(caster,target,profile.projectile === true ? "orb" : profile.projectile,
+          {hit:result.hit,blocked:result.blocked,index,count:assignments.length,damageType:type ?? profile.type});
         if (!result.hit) continue;
         critical = result.critical;
       } else if (rollType && rollType !== "direct") {
-        saved = d.savingThrow(target,rollType,dc);
+        saved = d.savingThrow(target,rollType,dc,origin);
         if (saved && !profile.half) continue;
       }
       const [count,sides,bonus] = profile.dice;
@@ -454,24 +513,27 @@ const SPELL_RUNTIME = (() => {
   }
 
   function spellAttack(d,caster,target,bonus,spellId) {
-    const close = within(d,caster,target,5);
+    const close = d.combatDistance(caster,target) <= 5 / DATA.feetPerTile + 1e-8;
+    const ranged = !["chill-touch","shocking-grasp","thorn-whip","steel-wind-strike"].includes(spellId);
     const guide = effect(d,target,"guided");
     const mocked = effect(d,caster,"mocked");
-    const advantage = guide || d.downed(target) || d.glowing(target) || has(d,target,"paralyzed") ||
-      has(d,target,"stunned") || d.prone(target) && close || has(d,caster,"invisible");
+    const advantage = guide || unconscious(d,target) || d.glowing(target) || paralyzed(d,target) ||
+      has(d,target,"stunned") || d.prone(target) && close || has(d,caster,"invisible") ||
+      target.blindUntil > d.clock || has(d,target,"blind") || restraint(d,target) ||
+      target.holdMode !== "grappled" && target.restrainedUntil > d.clock;
     const disadvantage = mocked || (d.prone(target) && !close) || d.prone(caster) || has(d,target,"blur") ||
-      has(d,caster,"blind") || has(d,caster,"poison") || (close && !["chill-touch","shocking-grasp","thorn-whip","steel-wind-strike"].includes(spellId));
-    let rolled = d.roll(20);
-    if (advantage !== disadvantage) rolled = advantage ? Math.max(rolled,d.roll(20)) : Math.min(rolled,d.roll(20));
-    const stats = d.unitStats(target.faction,target.type,target.level);
-    let defense = armor(d,target,stats.ac,stats.dex) +
-      (target.faithUntil > d.clock && !has(d,target,"faith") ? 2 : 0);
+      has(d,caster,"blind") || has(d,caster,"poison") || caster.blindUntil > d.clock || caster.poisonUntil > d.clock ||
+      caster.sapUntil > d.clock || restraint(d,caster) || (ranged && d.rangedThreatened(caster));
+    caster.sapUntil = 0;
+    const rolled = rollD20(d,advantage,disadvantage);
+    const baseDefense = d.defenseAgainst(target,caster);
     const total = rolled+bonus+attackModifier(d,caster,target);
-    if (rolled !== 1) defense = BOSS_COMBAT.shield(d,target,caster,total,defense,rolled===20);
-    const hit = rolled === 20 || rolled !== 1 && total >= defense;
+    const defense = rolled === 1 ? baseDefense : BOSS_COMBAT.shield(d,target,caster,total,baseDefense,rolled===20);
+    const hit = (rolled === 20 || rolled !== 1 && total >= defense) && !d.tryJinx(caster,target);
+    const blocked = rolled !== 1 && rolled !== 20 && total >= baseDefense && total < defense;
     consume(target,guide);
     consume(caster,mocked);
-    return {hit,critical:rolled === 20 || hit && close && (d.downed(target) || has(d,target,"paralyzed"))};
+    return {hit,blocked,critical:hit && (rolled === 20 || close && (unconscious(d,target) || paralyzed(d,target)))};
   }
 
   function restraint(d,unit) {
@@ -486,6 +548,7 @@ const SPELL_RUNTIME = (() => {
     if (zone.initialOnly && !initial) return;
     const caster = d.units.find(unit => unit.id === zone.source);
     if (zone.follows && caster) Object.assign(zone,{x:caster.x,y:caster.y});
+    let damage;
     for (const target of d.units) {
       if (!body(d,target) || !d.canFight(target)) continue;
       if (zone.enemiesOnly && caster?.faction === target.faction) continue;
@@ -495,10 +558,13 @@ const SPELL_RUNTIME = (() => {
       if (zone.next[target.id] > d.clock) continue;
       zone.next[target.id] = d.clock+DATA.round;
       if (zone.dice) {
-        const saved = Boolean(zone.roll && d.savingThrow(target,zone.roll,zone.dc));
-        deal(d,target,d.dice(zone.dice),zone.type,saved,false,caster);
+        const saved = Boolean(zone.roll && d.savingThrow(target,zone.roll,zone.dc,zone));
+        damage ??= d.dice(zone.dice);
+        deal(d,target,damage,zone.type,saved,false,caster);
+        const [motif,color] = COMBAT_VISUALS.element(zone.type);
+        d.showSpellPulse(target,{motif,color},"impact",0,.36);
       } else if (target.hp > 0 && !(zone.initialOnly && target === caster) &&
-          !restraint(d,target) && !d.savingThrow(target,zone.restrain,zone.dc)) {
+          !restraint(d,target) && !d.savingThrow(target,zone.restrain,zone.dc,zone)) {
         consume(target,effect(d,target,"zoneRestraint"));
         (target.spellEffects ??= []).push({spell:zone.kind,slot:zone.slot,status:"zoneRestraint",zone:zone.id,
           source:zone.source,concentration:zone.concentration,next:d.clock,until:zone.until,dc:zone.dc});
@@ -515,6 +581,7 @@ const SPELL_RUNTIME = (() => {
     Object.assign(zone,{x:point.x,y:point.y});
     caster.ready = d.clock+DATA.round;
     tickZone(d,zone);
+    d.showSpellPulse(zone,COMBAT_VISUALS.spell("",{effect:"zone",zone:zone.kind}));
     return {ok:true};
   }
 
@@ -524,18 +591,21 @@ const SPELL_RUNTIME = (() => {
       return {ok:false,code:"wake-blocked"};
     }
     helper.ready = d.clock+DATA.round;
-    consume(target,asleep);
+    endSleep(d,target,asleep);
     return {ok:true};
   }
 
   function tick(d) {
+    for (const unit of d.units) {
+      if ((unit.concentration != null || unit.markTarget != null) && incapacitated(d,unit)) endConcentration(unit);
+    }
     for (const zone of d.raid?.spellZones ?? []) {
       if (zone.kind !== "web" || !zone.concentration || !zoneActive(d,zone)) continue;
       const caster = d.units.find(unit => unit.id === zone.source);
       if (caster.faction !== "raiders") continue;
       const occupants = d.units.filter(unit => body(d,unit) && d.canFight(unit) && zoneContains(d,zone,unit));
       if (occupants.length && occupants.every(unit => unit.faction === caster.faction)) {
-        delete caster.concentration;
+        endConcentration(caster);
         d.combatText(caster,"解除蛛网术");
       }
     }
@@ -549,6 +619,7 @@ const SPELL_RUNTIME = (() => {
           }
           if (expired.status === "haste") active.push({spell:expired.spell,status:"lethargic",
             source:expired.source,until:d.clock+DATA.round});
+          if (expired.status === "sleeping" && expired.phase === 2) endSleep(d,target,expired);
         }
         target.spellEffects = active;
       }
@@ -579,6 +650,11 @@ const SPELL_RUNTIME = (() => {
       d.raid.spellZones = d.raid.spellZones.filter(zone=>zoneActive(d,zone));
       for (const zone of d.raid.spellZones) tickZone(d,zone);
     }
+  }
+
+  function endSleep(d,unit,entry=effect(d,unit,"sleeping")) {
+    if (entry?.phase === 2) unit.proneUntil = Math.max(unit.proneUntil ?? 0,d.clock+DATA.round/2);
+    consume(unit,entry);
   }
 
   function armor(d,unit,ac,dex) {
@@ -622,5 +698,6 @@ const SPELL_RUNTIME = (() => {
   }
 
   return {cast,has,effect,consume,tick,armor,attackModifier,saveModifier,resistance,reduceDamage,
+    unconscious,paralyzed,incapacitated,canReact,rollD20,endConcentration,endSleep,
     clearInvisibility,concealed,cannotSee,silence,zoneAt,moveZone,wake,restraint,areaTargets};
 })();

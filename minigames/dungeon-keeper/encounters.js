@@ -80,10 +80,11 @@ const ENCOUNTERS = (() => {
     return party.sort((a, b) => lead(b) - lead(a));
   }
 
-  function generate(tier, seed, day) {
+  function generate(tier, seed, raidNumber, maxSize = Infinity) {
     const config = pool(tier);
-    const pick = random(seed ^ Math.imul(day, 0x9e3779b1) ^ Math.imul(tier.level, 0x85ebca6b));
-    const size = config.sizes[Math.floor(pick() * config.sizes.length)];
+    const pick = random(seed ^ Math.imul(raidNumber, 0x9e3779b1) ^ Math.imul(tier.level, 0x85ebca6b));
+    const sizes = config.sizes.filter(size => size <= maxSize);
+    const size = sizes[Math.floor(pick() * sizes.length)];
     const rank = Math.floor(pick() * config.ways[0][size]);
     const members = rosterAt(config, size, rank);
     const script = scripted.get(keyOf(members));
@@ -108,7 +109,8 @@ const ENCOUNTERS = (() => {
   }
 
   function withSpecial(tier, seed, raidNumber, day, roster, wait) {
-    const out = generate(tier,seed,raidNumber);
+    const maxSize = tier.level === 1 && day <= 4 ? 2 : Infinity;
+    const out = generate(tier,seed,raidNumber,maxSize);
     const pick = random((seed ^ Math.imul(raidNumber,0x1b873593)) >>> 0);
     const due = Object.keys(ADVENTURERS.cards).filter(id => {
       const card = ADVENTURERS.cards[id];

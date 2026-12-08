@@ -341,7 +341,7 @@ class Dungeon {
         if (costs[cell] !== cost) continue;
         yield {cell,cost,previous};
         for (const next of this.neighbors(cell, tiles)) {
-          if (next !== destination && occupied?.has(next)) continue;
+          if (next !== destination && occupied && this.footprint(next,span).some(point=>occupied.has(point))) continue;
           if (span > 1 && !this.fitsAt(next,span,tiles)) continue;
           const water = stats && tiles[next] === 6;
           const terrainCost = water ? stats.swim ? Math.max(1, Math.round(4 * stats.speed / stats.swim)) : 8 : 4;
@@ -1190,7 +1190,7 @@ class Dungeon {
   }
 
   prone(unit) {
-    return this.downed(unit) || unit.proneUntil > this.clock;
+    return SPELL_RUNTIME.unconscious(this,unit) || unit.proneUntil > this.clock;
   }
 
   nextDeathSave(unit) {
@@ -1276,13 +1276,13 @@ class Dungeon {
       if (!damage) return;
     }
     if (DATA.raiders[unit.type]?.uncanny && source && this.sight(unit,source) && damage>0 &&
-        !(unit.reactionAt > this.clock) && (physical || critical)) {
+        SPELL_RUNTIME.canReact(this,unit) && (physical || critical)) {
       damage = Math.floor(damage/2);
       unit.reactionAt = this.clock+DATA.round;
       this.combatText(unit,"直觉闪避");
     }
     if (damage > 0) {
-      SPELL_RUNTIME.consume(unit,SPELL_RUNTIME.effect(this,unit,"sleeping"));
+      SPELL_RUNTIME.endSleep(this,unit);
       if (unit.faction === "raiders") unit.lastHurtAt = this.clock;
     }
     const absorbed = Math.min(unit.tempHp ?? 0, damage);
@@ -1297,10 +1297,7 @@ class Dungeon {
     unit.hp = Math.max(0, unit.hp - (damage - absorbed));
     if ((unit.markTarget != null || unit.concentration != null) && damage > 0 &&
         (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2)))))) {
-      delete unit.markTarget;
-      delete unit.markUntil;
-      delete unit.concentration;
-      delete unit.faithUntil;
+      SPELL_RUNTIME.endConcentration(unit);
     }
     if (!damage) {
       if (save) {
@@ -1420,7 +1417,7 @@ class Dungeon {
   }
 
   checkDanger(raiders) {
-    if (this.pending.length || !raiders.length) return;
+    if (this.pending.length || !raiders.length || this.raid.withdrawn) return;
     if (this.raid.fearRetreat) {
       this.raid.retreat = true;
       this.raid.fightingDanger = false;
@@ -1487,12 +1484,12 @@ class Dungeon {
     if (this.clock < this.checkFinishingAt) return;
     this.checkFinishingAt = this.clock + 0.2;
     for (const [guard, target] of this.finishTargets) {
-      if (guard.hp <= 0 || !this.downed(target) ||
+      if (guard.hp <= 0 || guard.battleOrder || !this.downed(target) ||
           (!guard.ambushTriggered && !this.ambushZone(guard,target))) this.finishTargets.delete(guard);
     }
     const downed = this.units.filter(unit => this.downed(unit));
     if (!downed.length) return;
-    const guards = this.units.filter(unit => unit.faction === "monsters" && unit.hp > 0 && this.canFight(unit));
+    const guards = this.units.filter(unit => unit.faction === "monsters" && unit.hp > 0 && !unit.battleOrder && this.canFight(unit));
     const assigned = new Set(this.finishTargets.values());
     const tiles = this.guardTerrain();
     for (const target of downed) {
@@ -1541,6 +1538,26 @@ class Dungeon {
     return this.movement.get(unit);
   }
 
+  commandGuard(id, kind, target = null) {
+    const unit = this.units.find(other=>other.id === id && other.faction === "monsters" && other.hp > 0);
+    if (!this.raid || this.raid.finishedAt || !unit) return "没有可指挥的守军。";
+    if (kind === "move") {
+      const span = this.unitSpan(DATA.monsters[unit.type]);
+      const tiles = this.guardTerrain();
+      if (!Number.isInteger(target) || !this.fitsAt(target,span,tiles) ||
+          !this.route(this.cellAt(unit.x,unit.y),target,null,tiles,unit)) return "守军无法到达这格。";
+    } else if (kind === "focus") {
+      const enemy = this.units.find(other=>other.id === target && other.faction === "raiders" && other.hp > 0);
+      if (!enemy || !this.canFight(enemy) || this.distance(unit,enemy) === Infinity) return "请选择同层的可攻击目标。";
+    } else if (kind !== "hold" && kind !== "auto") return "无效的战斗指令。";
+    if (kind === "auto") delete unit.battleOrder;
+    else unit.battleOrder = {kind,target};
+    unit.step = null;
+    this.movement.delete(unit);
+    this.finishTargets.delete(unit);
+    return null;
+  }
+
   terrainFor(unit) {
     return unit.faction === "raiders" ? this.raid.search.tiles : this.guardTerrain();
   }
@@ -1556,7 +1573,8 @@ class Dungeon {
   }
 
   walk(unit, target, dt) {
-    if (SPELL_RUNTIME.restraint(this,unit) || this.prone(unit) || unit.restrainedUntil > this.clock || unit.paralyzedUntil > this.clock) return false;
+    if (SPELL_RUNTIME.incapacitated(this,unit) || SPELL_RUNTIME.restraint(this,unit) ||
+        this.prone(unit) || unit.restrainedUntil > this.clock) return false;
     const here = this.cellAt(unit.x, unit.y);
     const tiles = this.terrainFor(unit);
     if (!WORLD.walkable(tiles[here]) || !WORLD.walkable(tiles[target])) return false;
@@ -1605,7 +1623,7 @@ class Dungeon {
       if (move.waitingForTraffic) {
         const allies = this.units.filter(other => other !== unit && other.hp > 0 &&
           other.faction === unit.faction && this.distance(unit, other) < 3.1)
-          .map(other => this.cellAt(other.x, other.y)).filter(cell => cell !== here);
+          .flatMap(other => this.footprint(this.cellAt(other.x,other.y),this.unitSpan(DATA.groups[other.faction][other.type])));
         const blocked = new Set([...occupied, ...tilesToAvoid, ...allies]);
         const detour = this.route(here, target, blocked, tiles, unit);
         if (detour && detour.length <= path.length + 3) {
@@ -1632,6 +1650,7 @@ class Dungeon {
           }
           return true;
         }
+        if (!this.opportunityAttacks(unit,landing)) return false;
         Object.assign(unit, landing, { step: null });
         return true;
       }
@@ -1669,7 +1688,7 @@ class Dungeon {
   moveToward(unit, goal, dt, tiles) {
     const motion = this.stateFor(unit);
     motion.collision = false;
-    if (this.prone(unit) || SPELL_RUNTIME.restraint(this,unit) || SPELL_RUNTIME.has(this,unit,"lethargic")) return false;
+    if (SPELL_RUNTIME.incapacitated(this,unit) || this.prone(unit) || SPELL_RUNTIME.restraint(this,unit)) return false;
     const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
     const source = fear && this.units.find(other=>other.id===fear.source);
     if (source && this.sight(unit,source) && this.distance(goal,source) < this.distance(unit,source)) return false;
@@ -1687,7 +1706,8 @@ class Dungeon {
     const long = SPELL_RUNTIME.has(this,unit,"longstrider") ? 10 : 0;
     const slowedBySpell = unit.slowUntil > this.clock || SPELL_RUNTIME.has(this,unit,"slow10");
     const spiritSlow = unit.faction === "monsters" && SPELL_RUNTIME.zoneAt(this,unit,"spiritGuardians");
-    const speed = Math.max(0, (terrain === 6 && stats.swim ? stats.swim : stats.speed) * fast *
+    const baseSpeed = terrain === 6 ? stats.swim || stats.speed : Math.max(stats.speed,stats.fly ?? 0);
+    const speed = Math.max(0, baseSpeed * fast * (unit.chargeUntil > this.clock ? 1.35 : 1) *
       (spiritSlow ? .5 : 1) + long - (slowedBySpell ? 10 : 0));
     const pace = speed / DATA.feetPerTile / DATA.round;
     const thorns = this.raid?.thorns?.find(area => area.until > this.clock && this.distance(area,unit) <= 4 &&
@@ -1699,6 +1719,7 @@ class Dungeon {
     const exploring = raider && !unit.target && !unit.fleeing && !this.raid?.retreat && this.hasNews("detox");
     const travel = Math.min(distance, pace * dt * (unit.target ? 1 : 1.65) * (slowed ? doorPace : 1) *
       (difficult ? 0.5 : 1) * (exploring ? 0.82 : 1));
+    if (!travel) return false;
     const angle = Math.atan2(goal.y - unit.y, goal.x - unit.x);
     motion.intentAngle = angle;
     const trial = travel >= distance ? goal :
@@ -1723,22 +1744,24 @@ class Dungeon {
         separation < this.distance(unit, other) - 0.001 && this.sight(trial, other);
     });
     const queue = blockers.some(other => {
-      if (other.faction !== unit.faction || other.swing) return true;
+      if (other.faction !== unit.faction) return true;
       const movement = this.stateFor(other);
       const sameDirection = movement.movedAt + 0.22 > this.clock && Math.cos(movement.angle - angle) > 0.5;
       const waitingAhead = movement.waitingForTraffic && movement.retryAt > this.clock &&
         Math.cos(movement.intentAngle - angle) > 0.65;
       const holdingFront = other.target != null && this.units.some(enemy => enemy.id === other.target && enemy.hp > 0 &&
         this.distance(other, enemy) <= 1.06 && this.sight(other, enemy));
-      return sameDirection || waitingAhead || holdingFront;
+      return (sameDirection || waitingAhead || holdingFront) && this.clock - (unit.blockedSince ?? this.clock) < 1.2;
     });
     if (queue || (blockers.length && this.clock - (unit.blockedSince ?? this.clock) < 0.34)) {
       motion.collision = true;
       unit.blockedSince ??= this.clock;
       return false;
     }
+    if (!this.opportunityAttacks(unit,trial)) return false;
     motion.movedAt = this.clock;
     motion.angle = angle;
+    motion.speed = travel / dt;
     Object.assign(unit, trial, { facing: angle });
     const crossed = this.cellAt(unit.x, unit.y);
     if (thorns && crossed !== fromCell) {
@@ -1788,10 +1811,11 @@ class Dungeon {
     return motion.coverCell != null && this.walk(unit,motion.coverCell,dt);
   }
 
-  approachMelee(unit, enemy, reach, dt) {
-    const distance = this.distance(unit, enemy);
-    if (distance <= reach || distance > reach + 1.6) return false;
-    const fraction = (distance - reach + 0.13) / distance;
+  approachMelee(unit, enemy, reach, dt, swinging = false) {
+    const distance = this.combatDistance(unit, enemy);
+    const gap = distance - reach;
+    if (gap <= (swinging ? -.18 : 0) || gap > 1.6) return false;
+    const fraction = (gap + .22) / this.distance(unit,enemy);
     const point = { x: unit.x + (enemy.x - unit.x) * fraction, y: unit.y + (enemy.y - unit.y) * fraction };
     const tiles = this.terrainFor(unit);
     if (!this.canFight(point) || !tiles[this.cellAt(point.x, point.y)] || !this.clearStep(unit, point, tiles, true) ||
@@ -1804,7 +1828,7 @@ class Dungeon {
     const tiles = this.terrainFor(unit);
     const here = this.cellAt(unit.x, unit.y);
     if (tiles[here] !== 2 && !this.adjacent(here).some(cell => tiles[cell] === 2)) return false;
-    const route = this.route(here, destination, null, tiles);
+    const route = this.route(here, destination, null, tiles, unit);
     return Boolean(route?.length && (tiles[here] === 2 || tiles[route[0]] === 2));
   }
 
@@ -1818,6 +1842,43 @@ class Dungeon {
       this.canFight(unit) && this.canFight(enemy) && SPELL_RUNTIME.effect(this,unit,"charmed")?.source !== enemy.id;
   }
 
+  rangedThreatened(unit) {
+    return this.units.some(enemy => enemy.faction !== unit.faction &&
+      this.combatDistance(unit,enemy) <= fiveFootReach && this.canThreaten(enemy,unit) &&
+      !SPELL_RUNTIME.incapacitated(this,enemy) && !(enemy.blindUntil > this.clock) &&
+      !SPELL_RUNTIME.has(this,enemy,"blind") && !SPELL_RUNTIME.concealed(this,enemy,unit) && this.sight(enemy,unit));
+  }
+
+  opportunityAttacks(unit, destination) {
+    if (unit.disengagedUntil > this.clock || !this.canFight(unit)) return true;
+    const landing = {x:destination.x,y:destination.y,faction:unit.faction,type:unit.type};
+    for (const enemy of this.units) {
+      if (enemy.faction === unit.faction || !this.canThreaten(enemy,unit) ||
+          !SPELL_RUNTIME.canReact(this,enemy) || SPELL_RUNTIME.has(this,enemy,"noOpportunity") ||
+          enemy.blindUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"blind") ||
+          SPELL_RUNTIME.concealed(this,enemy,unit)) continue;
+      const stats = BOSS_COMBAT.form(this,enemy,this.unitStats(enemy.faction,enemy.type,enemy.level));
+      const melee = !(stats.ranged ?? stats.range > 5) && !stats.spell;
+      const range = melee ? stats.range / DATA.feetPerTile + 1e-8 : fiveFootReach;
+      if (this.combatDistance(enemy,unit) > range || this.combatDistance(enemy,landing) <= range ||
+          !this.sight(enemy,unit)) continue;
+      const profile = melee ? stats : {
+        range:5,ranged:false,weapon:"fist",toHit:stats.str+stats.proficiency+(stats.difficultyBonus ?? 0),
+        dice:[0,1,1+stats.str],damageType:"钝击",champion:stats.champion
+      };
+      enemy.reactionAt = this.clock + DATA.round;
+      const angle = Math.atan2(unit.y-enemy.y,unit.x-enemy.x);
+      enemy.facing = angle;
+      this.combatText(enemy,"借机攻击");
+      const result = this.rollAttack(enemy,unit,profile,[],true);
+      this.impact(enemy,unit,result,angle);
+      SPELL_RUNTIME.clearInvisibility(this,enemy);
+      if (unit.hp <= 0 || this.prone(unit) || SPELL_RUNTIME.restraint(this,unit) ||
+          unit.restrainedUntil > this.clock || SPELL_RUNTIME.incapacitated(this,unit)) return false;
+    }
+    return true;
+  }
+
   visibleEnemies(unit, stats, origins = [unit]) {
     if (unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind")) return [];
     return this.units.filter(enemy => this.canThreaten(unit, enemy) &&
@@ -1828,6 +1889,8 @@ class Dungeon {
   }
 
   chooseTarget(unit, threats, ranged) {
+    const ordered = unit.battleOrder?.kind === "focus" && threats.find(entry=>entry.enemy.id === unit.battleOrder.target);
+    if (ordered) return ordered;
     let chosen;
     let bestScore = Infinity;
     for (const entry of threats) {
@@ -1979,7 +2042,10 @@ class Dungeon {
     const range = Math.min(stats.range / DATA.feetPerTile, stats.sight);
     const allies = this.units.filter(other => other !== unit && other.hp > 0 && other.faction === unit.faction);
     const enemies = threats.map(entry => entry.enemy);
-    const occupied = new Set(enemies.map(enemy => this.cellAt(enemy.x, enemy.y)));
+    const enemy = enemies.find(entry=>entry.id === contact.id) ?? contact;
+    const span = this.unitSpan(stats);
+    const occupied = new Set(enemies.flatMap(enemy => this.footprint(this.cellAt(enemy.x,enemy.y),
+      this.unitSpan(DATA.groups[enemy.faction][enemy.type]))));
     const safeDistance = point => Math.min(this.distance(point, contact),
       ...enemies.map(enemy => this.distance(point, enemy)));
     const currentSafety = safeDistance(unit);
@@ -1988,13 +2054,20 @@ class Dungeon {
     const visited = new Set([here]);
     let best = null;
     let bestScore = Infinity;
+    let nearest = null;
+    let nearestDistance = this.combatDistance(unit,enemy) - .15;
     for (let i = 0; i < queue.length; i++) {
       const { cell, steps } = queue[i];
       const point = this.point(cell);
-      const distance = this.distance(point, contact);
+      const distance = ranged ? this.distance(point,contact) :
+        this.combatDistance({ ...point,faction:unit.faction,type:unit.type },enemy);
       const safety = safeDistance(point);
       const firing = distance <= range + 0.06 && this.canFight(point) && this.sight(point, contact, false, tiles) &&
         (!ranged || this.projectilePath(point, contact));
+      if (mode === "engage" && cell !== here && distance < nearestDistance) {
+        nearest = cell;
+        nearestDistance = distance;
+      }
       const eligible = mode === "back" ?
         steps > 0 && safety > currentSafety + 0.48 && safety > 1.3 :
         cell !== target && firing;
@@ -2012,41 +2085,42 @@ class Dungeon {
       }
       if (steps >= maxSteps) continue;
       for (const next of this.neighbors(cell, tiles)) {
-        if (visited.has(next) || next === target || occupied.has(next)) continue;
+        if (visited.has(next) || next === target || !this.fitsAt(next,span,tiles) ||
+            this.footprint(next,span).some(point=>occupied.has(point))) continue;
         visited.add(next);
         queue.push({ cell: next, steps: steps + 1 });
       }
     }
-    motion.tactic = { mode, target, enemy: contact.id, cell: best, until: this.clock + 0.65 };
-    return best;
+    const cell = best ?? nearest;
+    motion.tactic = { mode, target, enemy: contact.id, cell, until: this.clock + 0.65 };
+    return cell;
   }
 
   restrain(unit, dc, source = null, mode = "restrained") {
     Object.assign(unit, { restrainedUntil:this.clock + 600, escapeDC:dc, escapeAt:this.clock, restrainedBy:source, holdMode:mode });
   }
 
-  savingThrow(unit, ability, dc) {
-    const held = unit.paralyzedUntil > this.clock || SPELL_RUNTIME.has(this,unit,"paralyzed") ||
+  savingThrow(unit, ability, dc, origin = null) {
+    const held = SPELL_RUNTIME.paralyzed(this,unit) || SPELL_RUNTIME.unconscious(this,unit) ||
       SPELL_RUNTIME.has(this,unit,"stunned");
-    if ((this.downed(unit) || held) && (ability === "str" || ability === "dex")) return false;
-    let roll = this.roll(20);
+    if (held && (ability === "str" || ability === "dex")) return false;
     const disadvantage = ability === "dex" && (this.squeezing(unit) || SPELL_RUNTIME.restraint(this,unit) || (unit.holdMode !== "grappled" &&
       unit.restrainedUntil > this.clock));
     const advantage = ability === "con" && (unit.type === "ben" || unit.type === "dominic" || unit.type === "vera") &&
       Boolean(unit.concentration) || ability === "dex" && SPELL_RUNTIME.has(this,unit,"haste") ||
       (ability === "wis" || ability === "cha") && SPELL_RUNTIME.has(this,unit,"beacon");
-    if (advantage !== disadvantage) roll = advantage ? Math.max(roll,this.roll(20)) : Math.min(roll,this.roll(20));
+    const roll = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
     const aura = unit.faction === "raiders" && this.units.some(other=>other.faction==="raiders" &&
       other.hp>0 && DATA.raiders[other.type].aura && this.distance(unit,other)<=2);
     const bonus = (aura ? 2 : 0) + this.unitStats(unit.faction,unit.type,unit.level).savingThrows[ability] +
-      SPELL_RUNTIME.saveModifier(this,unit);
+      SPELL_RUNTIME.saveModifier(this,unit) + (ability === "dex" && origin ? this.coverBonus(origin,unit) : 0);
     if (roll+bonus >= dc) return true;
     if (!unit.inspiration || unit.hp <= 0) return false;
     unit.inspiration = false;
     return this.roll(20)+bonus >= dc;
   }
 
-  breathOrigins(position, span) {
+  occupiedPoints(position, span) {
     const origins = [];
     for (let y = 0; y < span; y++) {
       for (let x = 0; x < span; x++) origins.push({x:position.x+x,y:position.y+y});
@@ -2066,7 +2140,7 @@ class Dungeon {
     const allies = this.units.filter(other => other !== unit && other.hp > 0 && other.faction === unit.faction &&
       !DATA.monsters[other.type]?.fireImmune);
     let best;
-    for (const origin of this.breathOrigins(position,this.unitSpan(stats))) {
+    for (const origin of this.occupiedPoints(position,this.unitSpan(stats))) {
       if (!this.fitsAt(this.cellAt(origin.x,origin.y),1,this.guardTerrain())) continue;
       const exposed = enemies.filter(enemy => this.distance(origin,enemy) <= reach+1e-8 && this.sight(origin,enemy) &&
         this.projectilePath(origin,enemy));
@@ -2113,17 +2187,17 @@ class Dungeon {
 
   tryMonsterAbility(unit, stats, threats) {
     if (!threats.length || unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind") ||
-        unit.combo || (unit.ready ?? 0) > this.clock) return false;
-    const closest = [...threats].sort((a,b)=>a.distance-b.distance)[0];
+        unit.swing || unit.combo || (unit.ready ?? 0) > this.clock) return false;
+    const ordered = unit.battleOrder?.kind === "focus" && threats.find(({enemy})=>enemy.id === unit.battleOrder.target);
+    const closest = ordered || [...threats].sort((a,b)=>a.distance-b.distance)[0];
     if (stats.faith && unit.faithUses > 0 && !(unit.faithUntil > this.clock)) {
       this.castSpell("shield-of-faith",{mode:"monster",caster:unit});
     }
-    if (stats.charge && closest.distance > 1.06 && closest.distance <= stats.speed / DATA.feetPerTile &&
+    if (!unit.battleOrder && stats.charge && closest.distance > 1.06 && closest.distance <= stats.speed / DATA.feetPerTile &&
         this.clearStep(unit,closest.enemy,this.guardTerrain(),true) && (unit.chargeAt ?? 0) <= this.clock) {
-      const factor = (closest.distance - 1) / closest.distance;
-      const goal = {x:unit.x + (closest.enemy.x-unit.x)*factor, y:unit.y + (closest.enemy.y-unit.y)*factor};
       unit.chargeAt = this.clock + DATA.round;
-      if (this.moveToward(unit,goal,DATA.round,this.guardTerrain())) this.combatText(unit,"冲锋");
+      unit.chargeUntil = this.clock + Math.min(DATA.round,(closest.distance-1)*DATA.feetPerTile*DATA.round/stats.speed);
+      this.combatText(unit,"冲锋");
     }
     if (stats.net && !unit.netUsed && closest.distance <= 3 && !(closest.enemy.restrainedUntil > this.clock)) {
       unit.netUsed = true;
@@ -2137,7 +2211,7 @@ class Dungeon {
       if (states[power.name] === -1 || (states[power.name] ?? 0) > this.clock) continue;
       const breath = isFireBreath(power);
       if (!breath && closest.distance > power.reach / DATA.feetPerTile) continue;
-      const aim = breath ? this.aimFireBreath(unit,stats,power,unit,threats.map(({enemy})=>enemy)) : null;
+      const aim = breath ? this.aimFireBreath(unit,stats,power,unit,ordered ? [ordered.enemy] : threats.map(({enemy})=>enemy)) : null;
       if (breath && !aim) continue;
       if (power.recharge && states[power.name] > 0) {
         if (this.roll(6) < power.recharge) {
@@ -2151,7 +2225,6 @@ class Dungeon {
         const reach = power.reach / DATA.feetPerTile;
         const targets = this.units.filter(target => target !== unit && (target.hp > 0 || this.downed(target)) &&
           this.inFireBreath(origin,target,angle,reach));
-        unit.step = null;
         this.applyMonsterPower(unit,power,origin,targets,angle);
         return true;
       }
@@ -2182,19 +2255,20 @@ class Dungeon {
   applyMonsterPower(unit,power,origin,targets,angle) {
     unit.powerReady[power.name] = power.once ? -1 : this.clock + DATA.round;
     unit.ready = this.clock + DATA.round;
+    const damage = power.dice ? this.dice(power.dice) + (power.extraDice ? this.dice(power.extraDice) : 0) : 0;
     if (power.shape === "thorns") {
       delete unit.faithUntil;
       unit.concentration = this.clock;
       (this.raid.thorns ??= []).push({ x:origin.x, y:origin.y, source:unit.id, id:unit.concentration, until:this.clock+600 });
     } else for (const target of targets) {
       if (power.shape === "pulse" && target.faction === unit.faction) continue;
-      const saved = this.savingThrow(target,power.save,power.dc);
+      const saved = this.savingThrow(target,power.save,power.dc,origin);
       if (power.dice) {
-        const damage = this.dice(power.dice) + (power.extraDice ? this.dice(power.extraDice) : 0);
         this.hurt(target,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:power.damageType});
       }
       if (!saved && power.prone) target.proneUntil = this.clock + DATA.round/2;
       if (!saved && power.paralyze) {
+        SPELL_RUNTIME.endConcentration(target);
         delete unit.faithUntil;
         unit.concentration = this.clock;
         Object.assign(target,{paralyzedUntil:this.clock+60,paralyzeDC:power.dc,paralyzeSaveAt:this.clock+DATA.round,
@@ -2205,6 +2279,7 @@ class Dungeon {
     const reach = (power.radius ?? power.reach) / DATA.feetPerTile;
     if (power.shape === "cone" && power.damageType === "火焰" && Number.isFinite(angle)) {
       unit.facing = angle;
+      Object.assign(unit,{attackFacing:angle,attackFacingUntil:this.clock+.36});
       const tiles = [];
       for (let y = Math.floor(origin.y-reach); y <= Math.floor(origin.y+reach); y++) {
         for (let x = Math.floor(origin.x-reach); x <= Math.floor(origin.x+reach); x++) {
@@ -2213,7 +2288,7 @@ class Dungeon {
         }
       }
       this.effects.push({kind:"fireBreath",x:origin.x,y:origin.y,angle,reach,tiles,start:this.clock,until:this.clock+.68});
-    } else {
+    } else if (!power.spellId) {
       this.effects.push({kind:"ring",x:origin.x,y:origin.y,radius:reach,
         color:power.damageType==="火焰" ? "#f5a267" : "#b9a8df",until:this.clock+.5});
     }
@@ -2222,7 +2297,7 @@ class Dungeon {
   }
 
   redirectAttack(attacker, defender) {
-    if (defender.hp <= 0 || !DATA.monsters[defender.type]?.redirect || defender.reactionAt > this.clock ||
+    if (!DATA.monsters[defender.type]?.redirect || !SPELL_RUNTIME.canReact(this,defender) ||
         defender.blindUntil > this.clock || !this.sight(defender, attacker)) return defender;
     const ally = this.units.filter(unit => unit !== defender && unit.faction === defender.faction &&
       unit.hp > 0 && this.canFight(unit) && this.distance(unit, defender) <= 1.06)
@@ -2283,7 +2358,7 @@ class Dungeon {
     this.combatText(enemy, SPELLS.get("hunters-mark").name, "#b8efff");
   }
 
-  classDamage(unit, enemy, stats, critical, advantage, disadvantage) {
+  classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction) {
     let extra = 0;
     if (stats.rage && unit.ragingUntil > this.clock) extra += 2;
     if ((stats.mark && unit.markTarget === enemy.id && unit.markUntil > this.clock) ||
@@ -2307,7 +2382,7 @@ class Dungeon {
         this.combatText(unit, "偷袭", "#ddc0fb");
       }
     }
-    if (stats.glory && !(unit.bonusUntil > this.clock) && (unit.smiteUses > 0 || unit.spellSlots[0] > 0 &&
+    if (!reaction && stats.glory && !(unit.bonusUntil > this.clock) && (unit.smiteUses > 0 || unit.spellSlots[0] > 0 &&
         !(unit.slotUntil > this.clock))) {
       if (unit.smiteUses > 0) unit.smiteUses--;
       else {
@@ -2328,7 +2403,7 @@ class Dungeon {
         }
         this.combatText(unit,"激励斩");
       }
-    } else if (!stats.glory && stats.smite && unit.smiteUses > 0 && !(unit.bonusUntil > this.clock)) {
+    } else if (!reaction && !stats.glory && stats.smite && unit.smiteUses > 0 && !(unit.bonusUntil > this.clock)) {
       extra += this.castSpell("divine-smite",{mode:"rider",caster:unit,target:enemy,critical}).damage;
     }
     return extra;
@@ -2356,15 +2431,14 @@ class Dungeon {
     return damage + stats.dice[2];
   }
 
-  rollAttack(unit, enemy, stats, threats) {
-    this.prepareStrike(unit, enemy, stats);
+  rollAttack(unit, enemy, stats, threats, reaction = false) {
+    if (!reaction) this.prepareStrike(unit, enemy, stats);
     const targetStats = this.unitStats(enemy.faction, enemy.type, enemy.level);
     const distance = this.combatDistance(unit,enemy);
-    let defense = SPELL_RUNTIME.armor(this,enemy,enemy.wolfUntil > this.clock ? 12+(targetStats.difficultyBonus ?? 0) : targetStats.ac,targetStats.dex) +
-      (enemy.faithUntil > this.clock && !SPELL_RUNTIME.has(this,enemy,"faith") ? 2 : 0);
+    let defense = this.defenseAgainst(enemy,unit,targetStats);
     const close = distance <= fiveFootReach;
     const ranged = stats.ranged ?? stats.range > 5;
-    const downed = this.downed(enemy);
+    const unconscious = SPELL_RUNTIME.unconscious(this,enemy);
     const prone = this.prone(enemy);
     const mocked = SPELL_RUNTIME.effect(this,unit,"mocked");
     const frightened = SPELL_RUNTIME.effect(this,unit,"frightened");
@@ -2373,25 +2447,21 @@ class Dungeon {
       SPELL_RUNTIME.has(this,enemy,"blur") || this.squeezing(unit) || unit.sapUntil > this.clock || unit.blindUntil > this.clock || unit.poisonUntil > this.clock ||
       (unit.restrainedUntil > this.clock && (unit.holdMode !== "grappled" || unit.restrainedBy !== enemy.id)) ||
       this.prone(unit) || (prone && !close) ||
-      (ranged && (threats.some(item => item.enemy.hp > 0 && item.distance <= fiveFootReach) ||
+      (ranged && (this.rangedThreatened(unit) ||
         distance > stats.range / DATA.feetPerTile)));
     unit.vex ??= {};
     for (const id of Object.keys(unit.vex)) if (unit.vex[id] <= this.clock) delete unit.vex[id];
     const guide = SPELL_RUNTIME.effect(this,enemy,"guided");
-    const paralyzed = enemy.paralyzedUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"paralyzed");
+    const paralyzed = SPELL_RUNTIME.paralyzed(this,enemy);
     const advantage = Boolean(guide || paralyzed || SPELL_RUNTIME.restraint(this,enemy) || SPELL_RUNTIME.has(this,enemy,"stunned") ||
-      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || downed || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") || enemy.paralyzedUntil > this.clock || (stats.spell && unit.innateUntil > this.clock) ||
-      unit.vex[enemy.id] || enemy.blindUntil > this.clock || this.glowing(enemy) ||
+      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || unconscious || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") || (stats.spell && unit.innateUntil > this.clock) ||
+      unit.vex[enemy.id] || enemy.blindUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"blind") || this.glowing(enemy) ||
       (prone && close) || (unit.hidden != null && unit.hidden > targetStats.passive) ||
       unit.wolfUntil > this.clock && this.units.some(ally=>ally!==unit && ally.faction===unit.faction &&
         ally.hp>0 && this.combatDistance(ally,enemy)<=fiveFootReach && !SPELL_RUNTIME.has(this,ally,"stunned") &&
         !SPELL_RUNTIME.has(this,ally,"paralyzed")));
     delete unit.hidden;
-    let rolled = this.roll(20);
-    if (advantage !== disadvantage) {
-      const other = this.roll(20);
-      rolled = advantage ? Math.max(rolled, other) : Math.min(rolled, other);
-    }
+    const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
     unit.sapUntil = 0;
     delete unit.vex[enemy.id];
     const naturalCritical = rolled === 20 || stats.champion && rolled === 19;
@@ -2411,19 +2481,12 @@ class Dungeon {
     }
     if (rolled !== 1) defense = BOSS_COMBAT.shield(this,enemy,unit,total,defense,naturalCritical);
     const hit = naturalCritical || (rolled !== 1 && total >= defense);
-    const critical = naturalCritical || (hit && (downed || paralyzed) && close);
-    if (hit && enemy.hp > 0 && targetStats.spellDC && !(enemy.reactionAt > this.clock) &&
-        !(enemy.blindUntil > this.clock) && this.sight(enemy, unit)) {
-      enemy.reactionAt = this.clock + DATA.round;
-      if (!this.savingThrow(unit, "wis", targetStats.spellDC)) {
-        this.combatText(enemy, "倒霉");
-        return { damage: 0, critical: false, shield: false, hit: false };
-      }
-    }
+    const critical = naturalCritical || (hit && (unconscious || paralyzed) && close);
+    if (hit && this.tryJinx(unit,enemy)) return {damage:0,critical:false,shield:false,hit:false};
     const bonusDice = hit && advantage && !disadvantage ? stats.advantageDice : null;
     const bonus = bonusDice ? this.dice(bonusDice, critical) : 0;
     const base = hit ? (stats.burst ? this.burstDamage(stats, critical) : this.dice(stats.dice, critical)) : 0;
-    const extra = hit ? this.classDamage(unit, enemy, stats, critical, advantage, disadvantage) : 0;
+    const extra = hit ? this.classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction) : 0;
     let tripDamage = 0;
     if (hit && stats.battleMaster && !maneuverSpent && unit.superiority>0 && DATA.monsters[enemy.type]?.size === "large" &&
         !this.prone(enemy)) {
@@ -2440,7 +2503,8 @@ class Dungeon {
     const shield = !hit && rolled > 1 && targetStats.shield && total >= defense - 2;
     const physical = stats.damageType ? ["穿刺", "挥砍", "钝击", "挥砍 / 穿刺"].includes(stats.damageType) :
       !stats.spell && stats.weapon !== "bolt" && stats.weapon !== "hexStick";
-    const result = { damage: base + bonus + extra + tripDamage + Number(hit && unit.type==="vera")*stats.cha,
+    const charisma = hit && unit.type === "vera" && stats.spell ? stats.cha : 0;
+    const result = { damage: base + bonus + extra + tripDamage + charisma,
       critical, shield, hit, mastery: stats.mastery, physical,
       damageType: stats.damageType, onHit: stats.onHit,
       secondary:secondary ? {amount:secondary,type:stats.extraType} : undefined,
@@ -2460,12 +2524,12 @@ class Dungeon {
     SPELL_RUNTIME.clearInvisibility(this,unit);
     const angle = Math.atan2(enemy.y - unit.y, enemy.x - unit.x);
     unit.facing = angle;
+    Object.assign(unit,{attackFacing:angle,attackFacingUntil:this.clock+.20});
     if (unit.combo) unit.combo.waiting = true;
     if (!(stats.ranged ?? stats.range > 5)) {
       const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
       const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
-      unit.swing = { target: enemy.id, angle, second, start: this.clock, impactAt: this.clock + windup };
-      unit.step = null;
+      unit.swing = { target: enemy.id, angle, second, range:stats.range, start: this.clock, impactAt: this.clock + windup };
       this.showSwing(unit);
       this.onEvent("sound", "swing");
       return;
@@ -2475,6 +2539,8 @@ class Dungeon {
     if (unit.ammo != null) unit.ammo--;
     enemy = this.redirectAttack(unit, enemy);
     const result = this.rollAttack(unit, enemy, stats, threats);
+    const weapon = !stats.spell && stats.attack?.includes("弩") ? "quarrel" : stats.weapon;
+    const visual = COMBAT_VISUALS.projectile(weapon,stats.damageType,stats.spell);
     const distance = this.distance(unit, enemy);
     const flight = Math.min(0.72, Math.max(0.20, distance / 12));
     const offset = result.hit || result.shield ? 0 : 0.43;
@@ -2482,9 +2548,10 @@ class Dungeon {
       ...result, x: unit.x, y: unit.y,
       toX: enemy.x - Math.sin(angle) * offset, toY: enemy.y + Math.cos(angle) * offset,
       source: unit.id, target: enemy.id, weapon: stats.weapon,
-      color: stats.spell ? "#ff9e5e" : stats.weapon === "bow" ? "#e6d4a5" : stats.color,
+      ...visual,
       start: this.clock, lastAt: this.clock, until: this.clock + flight
     });
+    this.showSpellPulse(unit,{motif:stats.spell ? visual.shape : "steel",color:visual.color},"cast",0,.27);
     this.onEvent("sound", stats.spell || stats.weapon === "bolt" ? "magic" : "bow");
   }
 
@@ -2519,7 +2586,7 @@ class Dungeon {
     if (result.hit && result.mastery === "sap") enemy.sapUntil = this.clock + DATA.round;
     if (result.damage > 0 || result.shield) this.warnGuards(enemy, unit, origin);
     if (result.hit && enemy.hp > 0 && projectile && result.physical && DATA.monsters[enemy.type]?.deflect &&
-        (enemy.deflectAt ?? 0) <= this.clock && (enemy.reactionAt ?? 0) <= this.clock) {
+        (enemy.deflectAt ?? 0) <= this.clock && SPELL_RUNTIME.canReact(this,enemy)) {
       const deflected = Math.max(0, result.damage - this.dice([1,10,6]));
       Object.assign(enemy, { deflectAt:this.clock + DATA.round, reactionAt:this.clock + DATA.round });
       if (!deflected && unit?.hp > 0 && this.distance(enemy,unit) <= 12 && this.sight(enemy,unit) &&
@@ -2536,7 +2603,7 @@ class Dungeon {
       }
     }
     if (!result.hit && unit?.hp > 0 && DATA.monsters[enemy.type]?.stickyShield &&
-        origin === unit && this.distance(unit, enemy) <= fiveFootReach && (enemy.reactionAt ?? 0) <= this.clock) {
+        origin === unit && this.distance(unit, enemy) <= fiveFootReach && SPELL_RUNTIME.canReact(this,enemy)) {
       enemy.reactionAt = this.clock + DATA.round;
       if (!this.savingThrow(unit, "str", 11)) this.restrain(unit, 11, enemy.id, "grappled");
     }
@@ -2559,13 +2626,16 @@ class Dungeon {
   resolveSwing(unit, stats) {
     const swing = unit.swing;
     delete unit.swing;
-    if (swing.second) stats = { ...stats, ...stats.secondStrike };
+    stats = { ...stats, ...(swing.second ? stats.secondStrike : null), range:swing.range ?? stats.range };
     const enemy = this.units.find(other => other.id === swing.target);
     if (enemy && this.canThreaten(unit, enemy, unit.faction === "monsters") && this.sight(unit, enemy) &&
         this.combatDistance(unit,enemy) <= stats.range / DATA.feetPerTile +
           (this.downed(enemy) ? 1e-8 : 0.06 + DATA.meleeLunge)) {
       const target = this.redirectAttack(unit, enemy);
-      this.impact(unit, target, this.rollAttack(unit, target, stats, []), swing.angle);
+      const angle = Math.atan2(target.y-unit.y,target.x-unit.x);
+      const effect = this.effects.findLast(entry=>entry.kind === "swing" && entry.source === unit.id && entry.start === swing.start);
+      if (effect) Object.assign(effect,{x:unit.x,y:unit.y,angle});
+      this.impact(unit, target, this.rollAttack(unit, target, stats, []), angle);
     } else {
       this.combatText({ x: unit.x + Math.cos(swing.angle) * 0.9, y: unit.y + Math.sin(swing.angle) * 0.9 }, "挥空");
       this.onEvent("sound", "miss");
@@ -2576,6 +2646,54 @@ class Dungeon {
   shotPoint(shot, time) {
     const progress = Math.max(0, Math.min(1, (time - shot.start) / (shot.until - shot.start)));
     return { x: shot.x + (shot.toX - shot.x) * progress, y: shot.y + (shot.toY - shot.y) * progress };
+  }
+
+  showProjectile(from, to, shape, {hit = true, blocked = false, index = 0, count = 1, color, damageType, impact = true} = {}) {
+    if (this.distance(from,to) === Infinity) return 0;
+    const visual = shape === "missile" ? {shape,color:"#b3ceff"} : COMBAT_VISUALS.projectile(shape,damageType);
+    const start = this.clock + index*.025;
+    const until = start + Math.min(.48,Math.max(.24,this.distance(from,to)/17));
+    const angle = Math.atan2(to.y-from.y,to.x-from.x);
+    const miss = hit ? 0 : ((index%2 ? -1 : 1)*.37);
+    const end = blocked ? {x:from.x+(to.x-from.x)*.88,y:from.y+(to.y-from.y)*.88} :
+      {x:to.x-Math.sin(angle)*miss,y:to.y+Math.cos(angle)*miss};
+    this.effects.push({kind:"projectile",shape:visual.shape,x:from.x,y:from.y,toX:end.x,
+      toY:end.y,color:color ?? visual.color,
+      spread:(index-(count-1)/2)*.25,start,until});
+    if (impact) this.showSpellPulse(end,{motif:blocked ? "guard" : visual.shape,
+      color:blocked ? "#bdefff" : color ?? visual.color},hit || blocked ? "impact" : "cast",until-this.clock,.27);
+    return until-this.clock;
+  }
+
+  showSpellPulse(point, visual, phase = "impact", delay = 0, duration = .53) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    const start = this.clock+delay;
+    this.effects.push({kind:"spellPulse",x:point.x,y:point.y,...visual,phase,start,until:start+duration});
+  }
+
+  showSpellArea(origin, aim, area, visual, delay = 0) {
+    const radial = ["radius","cube"].includes(area.shape);
+    const from = radial ? aim : origin;
+    const size = area.size / DATA.feetPerTile;
+    if (!(size > 0)) return;
+    const start = this.clock+delay;
+    this.effects.push({kind:"spellArea",x:from.x,y:from.y,size,shape:area.shape,...visual,
+      angle:radial ? 0 : Math.atan2(aim.y-origin.y,aim.x-origin.x),
+      tiles:this.visualFloorTiles(from,size+1,true),start,until:start+.66});
+  }
+
+  visualFloorTiles(from, radius, ray = false) {
+    const tiles = [];
+    const open = cell => WORLD.walkable(this.tiles[cell]) && (this.tiles[cell] !== 2 || this.doorOpen(cell));
+    for (let y=Math.floor(from.y-radius);y<=Math.floor(from.y+radius);y++) {
+      for (let x=Math.floor(from.x-radius);x<=Math.floor(from.x+radius);x++) {
+        const point = {x:x+.5,y:y+.5};
+        const cell = this.cellAt(point.x,point.y);
+        if (cell >= 0 && WORLD.rowFloor(point.y) === WORLD.rowFloor(from.y) && WORLD.walkable(this.tiles[cell]) &&
+            (!ray || this.trace(from,point,open))) tiles.push(cell);
+      }
+    }
+    return tiles;
   }
 
   shotContact(from, to, enemy) {
@@ -2600,6 +2718,50 @@ class Dungeon {
     return clear(this.cellAt(from.x, from.y)) && this.trace(from, to, clear);
   }
 
+  coverBonus(from, target) {
+    if (!Number.isFinite(this.distance(from,target))) return 0;
+    const span = this.unitSpan(DATA.groups[target.faction]?.[target.type]);
+    const center = {x:target.x+(span-1)/2,y:target.y+(span-1)/2};
+    const distance = this.distance(from,center);
+    if (distance < .01) return 0;
+    const dx = (center.x-from.x)/distance;
+    const dy = (center.y-from.y)/distance;
+    const clear = cell => WORLD.walkable(this.tiles[cell]) && (this.tiles[cell] !== 2 || this.doorOpen(cell));
+    const samples = [-.36,-.12,.12,.36].map(offset =>
+      ({x:center.x-dy*offset*span,y:center.y+dx*offset*span}));
+    const obstructed = samples.filter(point => !this.trace(from,point,clear)).length;
+    if (obstructed >= 3) return 5;
+    if (obstructed >= 2) return 2;
+    const blockers = this.units.filter(unit => unit !== from && unit.id !== from.id && unit !== target &&
+      (unit.hp > 0 || this.downed(unit)) && !SPELL_RUNTIME.has(this,unit,"banished") &&
+      Number.isFinite(this.distance(from,unit))).flatMap(unit =>
+      this.occupiedPoints(unit,this.unitSpan(DATA.groups[unit.faction][unit.type])));
+    const blocked = samples.filter(point => !this.trace(from,point,clear) || blockers.some(body => {
+      const forward = (body.x-from.x)*dx+(body.y-from.y)*dy;
+      if (forward <= .15 || forward >= distance-.15) return false;
+      const fraction = forward/distance;
+      return Math.hypot(body.x-from.x-(point.x-from.x)*fraction,body.y-from.y-(point.y-from.y)*fraction) <= .38;
+    })).length;
+    return blocked >= 2 ? 2 : 0;
+  }
+
+  defenseAgainst(target, origin, stats = this.unitStats(target.faction,target.type,target.level)) {
+    const base = target.wolfUntil > this.clock ? 12+(stats.difficultyBonus ?? 0) : stats.ac;
+    return SPELL_RUNTIME.armor(this,target,base,stats.dex) + this.coverBonus(origin,target) +
+      (target.faithUntil > this.clock && !SPELL_RUNTIME.has(this,target,"faith") ? 2 : 0);
+  }
+
+  tryJinx(attacker, target) {
+    const dc = DATA.monsters[target.type]?.spellDC;
+    if (!dc || !SPELL_RUNTIME.canReact(this,target) || target.blindUntil > this.clock ||
+        SPELL_RUNTIME.has(this,target,"blind") || SPELL_RUNTIME.concealed(this,target,attacker) ||
+        !this.sight(target,attacker)) return false;
+    target.reactionAt = this.clock + DATA.round;
+    if (this.savingThrow(attacker,"wis",dc)) return false;
+    this.combatText(target,"倒霉");
+    return true;
+  }
+
   resolveShots() {
     this.shots = this.shots.filter(shot => {
       const source = this.units.find(unit => unit.id === shot.source);
@@ -2611,7 +2773,11 @@ class Dungeon {
         this.shotContact(from, to, enemy) : null;
       const angle = Math.atan2(shot.toY - shot.y, shot.toX - shot.x);
       if (this.canFight(shot) && this.projectilePath(from, contact || to)) {
-        if (contact) this.impact(source, enemy, shot, angle, shot);
+        if (contact) {
+          this.impact(source, enemy, shot, angle, shot);
+          this.showSpellPulse(contact,{motif:shot.shield ? "guard" : shot.shape ?? "steel",
+            color:shot.shield ? "#c0e8ff" : shot.color},"impact",0,.25);
+        }
         else if (this.clock < shot.until) {
           shot.lastAt = this.clock;
           return true;
@@ -2682,7 +2848,7 @@ class Dungeon {
     const d20 = this.roll(20);
     const attack = unit.type === "vera" ? stats.spellAttackBonus : stats.toHit;
     const hit = d20 === 20 || (d20 !== 1 && d20 + attack >= 12);
-    this.effects.push({ ...point, kind: "ring", color: hit ? "#bdb0ff" : "#9b91ad", radius: 0.48, until: this.clock + 0.55 });
+    this.showProjectile(unit,point,"orb",{hit,damageType:unit.type === "vera" ? "火焰" : "力场"});
     this.onEvent("sound", "magic");
     if (hit && unit.type === "vera") {
       const health = this.raid.relayHp ??= {};
@@ -2730,6 +2896,7 @@ class Dungeon {
       unit.ready = unit.slotUntil = this.clock+DATA.round;
       this.combatText(point,"粉碎音波");
       if (health[gate] <= 0) this.breachDoor(unit,gate);
+      this.showSpellArea(unit,point,SPELL_EFFECTS.shatter.area,COMBAT_VISUALS.spell("shatter",SPELL_EFFECTS.shatter));
       const protectedAllies = unit.sorceryPoints > 0 ?
         exposed.filter(target=>target.faction==="raiders").slice(0,stats.cha) : [];
       if (protectedAllies.length) unit.sorceryPoints--;
@@ -2861,7 +3028,6 @@ class Dungeon {
       this.speak(unit, "healing", { priority: 3, allowed: limited ? undefined : [0, 1, 2] });
     }
     this.combatText(ally, `+${healed}`, "#9ce8a5");
-    this.effects.push({ kind: "ring", x: ally.x, y: ally.y, radius: 0.58, color: "#9ce8a5", until: this.clock + 0.48 });
     this.onEvent("sound", "heal");
   }
 
@@ -2981,7 +3147,13 @@ class Dungeon {
     const near = threats.find(entry => entry.distance <= 1.25);
     if (!near || this.clock < (unit.nimbleReady || 0)) return false;
     const destination = this.combatPosition(unit, stats, near.enemy, threats, "back");
-    if (!Number.isInteger(destination) || !this.walk(unit, destination, dt)) return false;
+    if (!Number.isInteger(destination)) return false;
+    const disengaged = unit.disengagedUntil;
+    unit.disengagedUntil = this.clock + DATA.round;
+    if (!this.walk(unit, destination, dt)) {
+      unit.disengagedUntil = disengaged;
+      return false;
+    }
     unit.nimbleReady = this.clock + DATA.round;
     unit.nimbleMove = { cell: destination, until: this.clock + 0.8 };
     this.combatText(unit, "撤离");
@@ -2992,7 +3164,8 @@ class Dungeon {
     if (this.downed(unit)) this.rollDeathSave(unit);
     if (unit.hp <= 0 || unit.confusedUntil > this.clock || SPELL_RUNTIME.has(this,unit,"banished") ||
         SPELL_RUNTIME.has(this,unit,"paralyzed") || SPELL_RUNTIME.has(this,unit,"stunned") ||
-        SPELL_RUNTIME.has(this,unit,"lethargic") || SPELL_RUNTIME.has(this,unit,"sleeping")) return;
+        SPELL_RUNTIME.has(this,unit,"lethargic") || SPELL_RUNTIME.has(this,unit,"sleeping") ||
+        SPELL_RUNTIME.has(this,unit,"incapacitated")) return;
     if (unit.deflectAt > 0 && unit.deflectAt <= this.clock) {
       unit.deflectAt = this.roll(6) >= 5 ? 0 : this.clock + DATA.round;
     }
@@ -3032,21 +3205,26 @@ class Dungeon {
     let stats = BOSS_COMBAT.form(this,unit,this.unitStats(unit.faction, unit.type, unit.level));
     const raider = unit.faction === "raiders";
     if (!raider && this.entryProtected(this.cellAt(unit.x, unit.y))) return;
-    if (unit.swing) {
-      if (this.clock >= unit.swing.impactAt) this.resolveSwing(unit, stats);
-      return;
+    if (unit.swing && this.clock >= unit.swing.impactAt) this.resolveSwing(unit, stats);
+    if (unit.hp <= 0) return;
+    let order = !raider && unit.battleOrder;
+    const focus = order?.kind === "focus" && this.units.find(other=>other.id === order.target && other.hp > 0);
+    if (order?.kind === "focus" && !focus) {
+      delete unit.battleOrder;
+      order = null;
     }
+    const orderedPosition = order?.kind === "move" ? order.target : null;
+    const orderedHold = order?.kind === "hold" || orderedPosition != null;
     const retreating = raider && (this.raid.retreat || unit.fleeing);
-    if (raider && !this.raid.fearRetreat && !unit.fleeing && this.firstAidAction(unit,dt)) return;
-    if (retreating && this.raid.boss != null && !unit.vaultProof &&
+    if (raider && !this.raid.withdrawn && !this.raid.fearRetreat && !unit.fleeing && this.firstAidAction(unit,dt)) return;
+    if (retreating && this.raid.boss != null && !this.raid.withdrawn && !unit.vaultProof &&
         this.distance(unit,this.point(DATA.entrance)) < 1.5) {
       const carrier = this.livingRaiders().find(ally=>ally.vaultProof);
       const here = this.cellAt(unit.x,unit.y);
       const sidestep = this.adjacent(here).find(cell=>WORLD.walkable(this.tiles[cell]) &&
         this.distance(this.point(cell),this.point(DATA.entrance)) >= 1.5 &&
         (!carrier || this.distance(this.point(cell),carrier) > .75));
-      if (sidestep != null) this.walk(unit,sidestep,dt);
-      return;
+      if (sidestep != null && this.walk(unit,sidestep,dt)) return;
     }
     if (retreating && this.distance(unit, this.point(DATA.entrance)) < 0.45) {
       this.escape(unit);
@@ -3073,11 +3251,11 @@ class Dungeon {
     const fireBreath = !raider && stats.powers?.find(isFireBreath);
     const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
     const source = fear && this.units.find(other=>other.id===fear.source);
-    if (source && this.sight(unit,source) && this.distance(unit,source) !== Infinity) {
+    if (!order && source && this.sight(unit,source) && this.distance(unit,source) !== Infinity) {
       const back = this.combatPosition(unit,stats,source,threats,"back");
       if (Number.isInteger(back) && this.walk(unit,back,dt)) return;
     }
-    if (!raider && unit.orders) {
+    if (!raider && !order && unit.orders) {
       const orders = unit.orders;
       if (orders.ambush != null && !unit.ambushTriggered) {
         const assigned = this.finishTargets.get(unit);
@@ -3101,21 +3279,20 @@ class Dungeon {
         return;
       }
     }
+    let usedRaiderAction = false;
     if (raider) this.trySupport(unit, stats, threats);
     if (raider && !retreating) {
       if (stats.rage && threats.some(threat => threat.distance <= 2.1)) this.startRage(unit);
       if (threats.length) this.contactSpeech(unit, threats);
-      if (!threats.some(entry => entry.distance <= 1.1) && this.tryAttackTurret(unit,stats)) return;
-      if (stats.mainline) {
-        if (this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats) ||
-            BOSS_COMBAT.act(this,unit,stats,threats)) return;
-      } else if (this.tryRaiderSpell(unit,stats,threats) || this.tryRelayShot(unit, stats, threats) ||
-          this.trySorcererDoor(unit, stats, threats)) return;
-      if (this.prioritizeLoot(unit, leader, threats, dt)) return;
+      usedRaiderAction = !threats.some(entry => entry.distance <= 1.1) && this.tryAttackTurret(unit,stats);
+      if (!usedRaiderAction) {
+        usedRaiderAction = stats.mainline ?
+          this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats) || BOSS_COMBAT.act(this,unit,stats,threats) :
+          this.tryRaiderSpell(unit,stats,threats) || this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats);
+      }
     }
-    if (stats.stealth && this.tryNimbleEscape(unit, stats, threats, dt)) return;
-    const finishTarget = raider ? null : this.finishTargets.get(unit);
-    if (!raider && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
+    if (!order && stats.stealth && this.tryNimbleEscape(unit, stats, threats, dt)) return;
+    const finishTarget = raider || order ? null : this.finishTargets.get(unit);
     const atFinishingReach = finishTarget && this.combatDistance(unit,finishTarget) <= 1.06 && this.sight(unit, finishTarget);
     const finishing = Boolean(finishTarget && this.downed(finishTarget) &&
       (!threats.length || (atFinishingReach && !threats.some(threat => threat.distance <= 1.06))));
@@ -3137,8 +3314,9 @@ class Dungeon {
     const ranged = stats.ranged ?? stats.range > 5;
     const span = this.unitSpan(stats);
     const breathThreats = fireBreath && !finishing && span > 1 ?
-      this.visibleEnemies(unit,stats,this.breathOrigins(unit,span)) : threats;
-    if (!raider && !finishing && this.tryMonsterAbility(unit,stats,fireBreath ? breathThreats : threats)) return;
+      this.visibleEnemies(unit,stats,this.occupiedPoints(unit,span)) : threats;
+    const usedAbility = usedRaiderAction ||
+      (!raider && !finishing && this.tryMonsterAbility(unit,stats,fireBreath ? breathThreats : threats));
     const range = (stats.longRange || stats.range) / DATA.feetPerTile;
     const reach = range + (finishing && !ranged ? 1e-8 : 0.06);
     const reachable = threats.filter(entry => entry.distance <= reach &&
@@ -3146,9 +3324,10 @@ class Dungeon {
     const inReach = this.chooseTarget(unit, reachable, ranged);
     const personal = inReach || this.chooseTarget(unit, threats, false);
     const seen = personal || this.chooseTarget(unit,breathThreats,false);
-    const contact = retreating ? null : (finishing && !seen ? finishTarget : this.combatContact(unit, stats, seen));
+    const remembered = finishing && !seen ? finishTarget : this.combatContact(unit, stats, seen);
+    const contact = retreating ? null : focus || remembered;
     unit.target = personal?.enemy.id ?? contact?.id ?? null;
-    if (fireBreath && !finishing && !inReach && !unit.combo) {
+    if (fireBreath && !orderedHold && !finishing && !inReach && !unit.combo && !usedAbility) {
       if (this.moveForFireBreath(unit,stats,fireBreath,breathThreats,contact,dt)) return;
       if (!finishTarget && unit.orders?.station == null && this.takeCover(unit,stats,breathThreats,dt)) return;
     }
@@ -3158,18 +3337,10 @@ class Dungeon {
 
     const immediate = ranged && !retreating && !finishing && threats.find(entry =>
       entry.distance < (DATA.groups[entry.enemy.faction][entry.enemy.type].range <= 5 ? 1.65 : 1.07));
-    const motion = this.stateFor(unit);
-    if (immediate) motion.closeSince ??= this.clock;
-    else delete motion.closeSince;
-    const canImproveShot = immediate && immediate.distance < 1.07 && this.clock - motion.closeSince < 1.2;
-    const nextAttack = unit.combo ? (unit.combo.waiting ? Infinity : unit.combo.nextAt) :
+    const nextAttack = unit.swing ? Infinity : unit.combo ? (unit.combo.waiting ? Infinity : unit.combo.nextAt) :
       unit.ready ?? Infinity;
-    const backingUp = immediate && inReach &&
-      (this.clock < nextAttack || canImproveShot) &&
-      this.combatPosition(unit, stats, immediate.enemy, threats, "back");
-    if (Number.isInteger(backingUp) && this.walk(unit, backingUp, dt)) return;
 
-    if (this.clock >= nextAttack) {
+    if (!usedAbility && this.clock >= nextAttack) {
       if (!inReach) delete unit.combo;
       else {
         this.raid.engaged = true;
@@ -3187,17 +3358,27 @@ class Dungeon {
         if (!finishing && stats.spellDC && !unit.combo.spellUsed && this.tryHexSpell(unit, inReach.enemy, stats.spellDC)) {
           unit.combo.spellUsed = true;
           this.finishStrike(unit);
-          return;
-        }
-        this.attack(unit, inReach.enemy, stats, threats);
-        if (!ranged) return;
+        } else this.attack(unit, inReach.enemy, stats, threats);
       }
+    }
+    if (unit.hp <= 0) return;
+    if (orderedHold) {
+      if (orderedPosition != null && this.distance(unit,this.point(orderedPosition)) > .08) {
+        this.walk(unit,orderedPosition,dt);
+      } else unit.step = null;
+      return;
     }
     if (retreating) {
       this.walk(unit, DATA.entrance, dt);
       return;
     }
-    if (inReach) {
+    if (raider && this.prioritizeLoot(unit,leader,threats,dt)) return;
+    if (!raider && !order && !inReach && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
+    if (inReach && (!focus || inReach.enemy === focus)) {
+      const backingUp = immediate && this.combatPosition(unit,stats,immediate.enemy,threats,"back");
+      if (Number.isInteger(backingUp) && this.walk(unit,backingUp,dt)) return;
+      if (!ranged && !finishing && unit.swing && this.sight(unit,inReach.enemy) &&
+          this.approachMelee(unit,inReach.enemy,reach,dt,true)) return;
       unit.step = null;
       unit.facing = Math.atan2(inReach.enemy.y - unit.y, inReach.enemy.x - unit.x);
       return;
@@ -3205,12 +3386,12 @@ class Dungeon {
 
     // A support unit stays with a frontliner unless a threat reaches its own position.
     const support = stats.heal && leader && leader !== unit && DATA.raiders[leader.type].range <= 5;
-    if (contact && (finishing || unit.orders?.station == null) && (!support || (personal && personal.distance < 2.3))) {
-      if (!ranged && personal && this.approachMelee(unit, personal.enemy, reach, dt)) return;
+    if (contact && (finishing || focus || unit.orders?.station == null) && (!support || (personal && personal.distance < 2.3))) {
+      const target = focus || personal?.enemy;
+      if (!ranged && target && this.approachMelee(unit,target,reach,dt)) return;
       const knownContact = this.cellAt(contact.x, contact.y);
-      if (this.approachingDoor(unit, knownContact)) {
+      if (this.approachingDoor(unit, knownContact) && this.walk(unit, knownContact, dt)) {
         // Hold the approach while the front unit fights or clears the doorway.
-        this.walk(unit, knownContact, dt);
         return;
       }
       const position = this.combatPosition(unit, stats, contact, threats, "engage");
@@ -3258,7 +3439,7 @@ class Dungeon {
   }
 
   retreat(reason, moment = "retreat", speaker = this.units.find(unit => unit.faction === "raiders" && unit.hp > 0)) {
-    if (this.raid.retreat || this.raid.boss != null && !this.livingRaiders().some(unit=>unit.vaultProof)) return;
+    if (this.raid.retreat || this.raid.boss != null && !this.raid.withdrawn && !this.livingRaiders().some(unit=>unit.vaultProof)) return;
     this.raid.retreat = true;
     if (moment) this.speak(speaker, moment);
     for (const unit of this.units) {
@@ -3269,8 +3450,8 @@ class Dungeon {
 
   escape(unit) {
     if (this.raid.boss != null) {
-      if (!unit.vaultProof || this.distance(unit,this.point(DATA.entrance)) >= .45) return;
-      this.raid.bossEscaped = true;
+      if (!this.raid.retreat || this.distance(unit,this.point(DATA.entrance)) >= .45) return;
+      if (unit.vaultProof) this.raid.bossEscaped = true;
     }
     unit.hp = 0;
     delete unit.deathSaves;
@@ -3334,7 +3515,13 @@ class Dungeon {
     const { profile } = entry;
     const picked = this.roll(20);
     const attackRoll = this.prone(unit) || unit.poisonUntil > this.clock ? Math.min(picked,this.roll(20)) : picked;
-    if (attackRoll === 20 || (attackRoll > 1 && attackRoll + profile.toHit >= DATA.traps[entry.trap.type].ac)) {
+    const hit = attackRoll === 20 || (attackRoll > 1 && attackRoll + profile.toHit >= DATA.traps[entry.trap.type].ac);
+    if (profile.ranged ?? profile.range > 5) {
+      const shape = profile.spell || profile.weapon === "bolt" ? "orb" : profile.weapon === "dagger" ? "dart" : "quarrel";
+      this.showProjectile(unit,entry.point,shape,{hit,damageType:profile.damageType});
+      Object.assign(unit,{attackFacing:Math.atan2(entry.point.y-unit.y,entry.point.x-unit.x),attackFacingUntil:this.clock+.24});
+    }
+    if (hit) {
       const damage = this.dice(profile.dice,attackRoll===20);
       entry.trap.hp = Math.max(0,entry.trap.hp-damage);
       this.combatText(entry.point,"炮台 −"+damage,"#ffb28b");
@@ -3359,30 +3546,33 @@ class Dungeon {
     this.onEvent("sound","trap");
     this.raid.engaged = true;
     if (stats.radius) {
+      this.showProjectile(from,target,"shell",{color:"#eabf89"});
       const damage = this.dice(stats.dice);
       for (const unit of raiders) {
         if (this.distance(target,unit) > stats.radius || !this.projectilePath(target,unit)) continue;
-        const saved = this.savingThrow(unit,stats.save,stats.dc);
+        const saved = this.savingThrow(unit,stats.save,stats.dc,target);
         this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,physical:true,damageType:"钝击"});
       }
       this.effects.push({kind:"ring",x:target.x,y:target.y,radius:stats.radius,color,until:this.clock+.5});
     } else {
-      const downed = this.downed(target);
+      const unconscious = SPELL_RUNTIME.unconscious(this,target);
+      const paralyzed = SPELL_RUNTIME.paralyzed(this,target);
       const close = this.distance(from,target) <= fiveFootReach;
       const prone = this.prone(target);
-      const advantage = downed || (prone && close);
+      const advantage = unconscious || paralyzed || SPELL_RUNTIME.has(this,target,"stunned") ||
+        Boolean(SPELL_RUNTIME.restraint(this,target)) ||
+        (target.holdMode !== "grappled" && target.restrainedUntil > this.clock) || (prone && close);
       const disadvantage = prone && !close;
-      let rolled = this.roll(20);
-      if (advantage !== disadvantage) {
-        const other = this.roll(20);
-        rolled = advantage ? Math.max(rolled,other) : Math.min(rolled,other);
-      }
-      const defense = this.unitStats(target.faction,target.type,target.level).ac;
-      const hit = rolled === 20 || (rolled > 1 && rolled + stats.toHit >= defense);
-      const critical = rolled === 20 || (hit && downed && close);
+      const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
+      const total = rolled + stats.toHit;
+      let defense = this.defenseAgainst(target,from);
+      if (rolled !== 1) defense = BOSS_COMBAT.shield(this,target,from,total,defense,rolled===20);
+      const hit = rolled === 20 || (rolled > 1 && total >= defense);
+      const critical = rolled === 20 || (hit && (unconscious || paralyzed) && close);
+      this.showProjectile(from,target,trap.type === "ballista" ? "quarrel" : "orb",
+        {hit,color:trap.type === "ballista" ? "#f2d59f" : "#d6c4ff"});
       this.hurt(target,hit ? this.dice(stats.dice,critical) : 0,{critical,
         physical:trap.type === "ballista",damageType:trap.type === "ballista" ? "穿刺" : "力场"});
-      this.effects.push({kind:"trail",x:from.x,y:from.y,toX:target.x,toY:target.y,color,until:this.clock+.18,start:this.clock});
     }
   }
 
@@ -3436,11 +3626,17 @@ class Dungeon {
         const downed = this.downed(unit);
         if ((!downed && unit.hp <= 0) || !this.canFight(unit) ||
             this.distance(from, unit) > stats.radius || !this.sight(from, unit)) continue;
-        const saved = stats.save ? this.savingThrow(unit, stats.save, stats.dc) : false;
+        const saved = stats.save ? this.savingThrow(unit, stats.save, stats.dc, from) : false;
         const reduction = (trap.type === "arrows" && this.hasNews("shields")) ||
           (trap.type === "rocks" && this.hasNews("helmets")) ? 2 : 0;
         const afterSave = saved ? Math.floor(damage / 2) : damage;
         const inflicted = Math.max(0, afterSave - reduction);
+        if (trap.type === "arrows") {
+          for (let index=0;index<3;index++) {
+            const launch = this.distance(from,unit) > .18 ? from : {x:from.x+.39,y:from.y-.29};
+            this.showProjectile(launch,unit,"arrow",{hit:inflicted>0,index,count:3,impact:index===2});
+          }
+        } else if (trap.type === "rocks") this.showSpellPulse(unit,{motif:"stone",color:"#dbc099"});
         if (inflicted > 0) {
           this.raid.engaged = true;
           if (trap.type === "flame" && this.hasNews("burns")) this.raid.scorched = true;
@@ -3767,7 +3963,9 @@ class Dungeon {
     }
     if (this.clock >= this.raid.spawnAt) this.spawnNext();
     const raiders = this.livingRaiders();
-    const leader = raiders.find(unit => !unit.fleeing);
+    const leader = raiders.find(unit => !unit.fleeing && !SPELL_RUNTIME.incapacitated(this,unit) &&
+      !(unit.restrainedUntil > this.clock) && !SPELL_RUNTIME.restraint(this,unit)) ??
+      raiders.find(unit => !unit.fleeing);
     const rooms = this.raid.visitedRooms ??= [];
     for (const unit of raiders) {
       const room = this.roomAt(this.cellAt(unit.x,unit.y));
@@ -3800,6 +3998,7 @@ class Dungeon {
     }
     const survivors = this.livingRaiders();
     if (survivors.length) {
+      this.recoverRaidSurvivors(survivors);
       if (!this.raid.fightingDanger) {
         const supporter = survivors.find(unit=>DATA.raiders[unit.type].morale && !unit.fleeing);
         if (supporter && !this.raid.retreat && this.raid.killed>0 && survivors.some(unit=>
@@ -3848,6 +4047,44 @@ class Dungeon {
     }
   }
 
+  recoverRaidSurvivors(survivors) {
+    const raid = this.raid;
+    if (this.pending.length || raid.withdrawn) return;
+    const recovery = this.raidRecovery?.raid === raid ? this.raidRecovery :
+      (this.raidRecovery = {raid,checkAt:this.clock,since:this.clock,places:new Set()});
+    if (this.clock < recovery.checkAt) return;
+    recovery.checkAt = this.clock+1;
+    const signature = [raid.retreat,raid.killed,raid.escaped,raid.stolen,raid.holder,
+      ...this.units.map(unit=>[unit.id,unit.hp,unit.tempHp,unit.arcaneWard,this.downed(unit),this.carried(unit)].join("/"))].join(":");
+    let progressed = signature !== recovery.signature;
+    if (recovery.retreat !== raid.retreat) recovery.places.clear();
+    for (const unit of survivors) {
+      const key = unit.id+":"+this.cellAt(unit.x,unit.y);
+      if (!recovery.places.has(key)) progressed = true;
+      recovery.places.add(key);
+    }
+    recovery.signature = signature;
+    recovery.retreat = raid.retreat;
+    if (progressed) {
+      recovery.since = this.clock;
+      delete recovery.replanned;
+      return;
+    }
+    const stalledFor = this.clock-recovery.since;
+    if (stalledFor >= 9 && !recovery.replanned) {
+      recovery.replanned = true;
+      raid.search.planAt = 0;
+      if (!raid.retreat) raid.search.goal = null;
+      for (const unit of this.units) {
+        unit.step = null;
+        this.movement.delete(unit);
+      }
+    }
+    if (stalledFor < 36 || raid.retreat || raid.fearRetreat || raid.boss != null && survivors.some(unit=>unit.vaultProof)) return;
+    raid.withdrawn = true;
+    this.retreat("冒险队迟迟无法推进，决定撤回入口。","retreat",survivors[0]);
+  }
+
   endRaid() {
     const previousWave = this.raid;
     const { number, name, size, killed, escaped, earned, stolen, level, wave=1, day=this.raidDay } = previousWave;
@@ -3885,7 +4122,7 @@ class Dungeon {
     }
     if (this.campaign) this.advanceCampaign();
     else this.expeditionDay++;
-    if (mainline) this.advanceMainline(previousWave);
+    if (mainline && (previousWave.boss == null || !previousWave.withdrawn || !escaped)) this.advanceMainline(previousWave);
     this.updateGazette();
     this.onEvent("end");
   }
@@ -3948,7 +4185,7 @@ class Dungeon {
 
   occupyBossVault(survivors) {
     const raid = this.raid;
-    if (survivors.some(unit => unit.vaultProof)) return;
+    if (raid.withdrawn || survivors.some(unit => unit.vaultProof)) return;
     if (raid.retreat) {
       raid.retreat = false;
       raid.holdSince = null;

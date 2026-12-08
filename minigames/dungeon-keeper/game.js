@@ -10,6 +10,7 @@
   const unknown = "尚未遭遇";
   const portraits = new Map();
   const doorDirections = new Map();
+  const zoneTiles = new WeakMap();
   let activeSlot = null;
   let sandbox = false;
   let known = new Set();
@@ -19,6 +20,7 @@
   let buildTab = "monsters";
   let floorView = 0;
   let orderPick = null;
+  let battleOrderPick = null;
   let patrolPick = false;
   let patrolEdit = null;
   let patrolPreview = null;
@@ -529,6 +531,7 @@
       if (type === "start" || type === "end") {
         tool = null;
         selection = null;
+        battleOrderPick = null;
         patrolPick = false;
         patrolEdit = null;
         paused = false;
@@ -638,7 +641,8 @@
     if (!dungeon.dimensions(floor)) return;
     floorView = floor;
     if (!tool?.moving) tool = null;
-    selection = hover = orderPick = patrolEdit = null;
+    if (battleOrderPick !== "move") selection = null;
+    hover = orderPick = patrolEdit = null;
     patrolPick = false;
     keyCell = floor ? dungeon.progress.stairs[floor - 1][1] : DATA.entrance;
     resize();
@@ -1267,6 +1271,7 @@
 
   function refreshInspector() {
     refreshPatrolControls();
+    refreshBattleOrders();
     const root = el("inspector");
     if (selection?.roomId) {
       const room = dungeon.rooms.find(room => room.id === selection.roomId);
@@ -1448,6 +1453,7 @@
     doorDirections.clear();
     floorView = 0;
     orderPick = null;
+    battleOrderPick = null;
     keyCell = DATA.entrance;
     buildTab = dungeon.openingDay ? "intro" : "monsters";
     patrolPick = false;
@@ -1478,8 +1484,51 @@
     return { group: placementGroup(spot), key: spot.type, cell:spot.cell };
   }
 
+  function selectedGuard() {
+    return dungeon.raid && selection?.group === "monsters" &&
+      dungeon.units.find(unit=>unit.id === selection.id && unit.hp > 0);
+  }
+
+  function refreshBattleOrders() {
+    const guard = selectedGuard();
+    el("battle-orders").hidden = !guard;
+    if (!guard) {
+      battleOrderPick = null;
+      return;
+    }
+    const labels = {move:"移动，到达后守住目标格",focus:"集火",hold:"原地坚守",auto:"自动战斗"};
+    setText("battle-order-status",battleOrderPick === "move" ? "点击目标格，Esc 取消。" :
+      battleOrderPick === "focus" ? "点击要集火的冒险者，Esc 取消。" :
+        labels[guard.battleOrder?.kind ?? "auto"]);
+    for (const button of el("battle-orders").querySelectorAll("[data-battle-order]")) {
+      button.setAttribute("aria-pressed",button.dataset.battleOrder === (battleOrderPick ?? guard.battleOrder?.kind ?? "auto"));
+    }
+  }
+
+  function issueBattleOrder(kind, target = null) {
+    const guard = selectedGuard();
+    if (!guard) return;
+    const error = dungeon.commandGuard(guard.id,kind,target);
+    if (error) { message(error); return; }
+    battleOrderPick = null;
+    refreshBattleOrders();
+    autoSave();
+    audio.play("confirm");
+  }
+
+  function unitAtPointer(cell, point) {
+    return dungeon.units.filter(unit => (unit.hp > 0 || dungeon.downed(unit)) && (
+      dungeon.distance(unit, point)<.46 ||
+      dungeon.footprint(dungeon.cellAt(unit.x,unit.y),dungeon.unitSpan(DATA.groups[unit.faction][unit.type])).includes(cell)))
+      .sort((a,b)=>dungeon.distance(a,point)-dungeon.distance(b,point))[0];
+  }
+
   function selectCell(cell, worldPoint = dungeon.point(cell)) {
     if (cell < 0 || cell >= dungeon.tiles.length || WORLD.floorOf(cell) !== floorView) return;
+    if (battleOrderPick) {
+      issueBattleOrder(battleOrderPick,battleOrderPick === "move" ? cell : unitAtPointer(cell,worldPoint)?.id);
+      return;
+    }
     if (orderPick) {
       const error = dungeon.setGuardOrder(orderPick.cell, orderPick.kind, cell);
       if (error) { message(error); return; }
@@ -1534,10 +1583,7 @@
       }
       return;
     }
-    const clicked = dungeon.units.filter(unit => (unit.hp > 0 || dungeon.downed(unit)) && (
-      dungeon.distance(unit, worldPoint)<.46 ||
-      dungeon.footprint(dungeon.cellAt(unit.x,unit.y),dungeon.unitSpan(DATA.groups[unit.faction][unit.type])).includes(cell)))
-      .sort((a, b) => dungeon.distance(a, worldPoint) - dungeon.distance(b, worldPoint))[0];
+    const clicked = unitAtPointer(cell,worldPoint);
     if (clicked) selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
     else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay")) {
       selection = { group: placementGroup(entry), key: entry.type, cell:entry.cell };
@@ -1943,20 +1989,28 @@
       }
       if (unit.hp <= 0) continue;
       const base = DATA.groups[unit.faction][unit.type];
-      const far = unit.altWeapon && !unit.swing;
+      const far = base.altAttack && unit.altWeapon && !unit.swing;
       const stats = far ? { ...base, weapon: base.altAttack.weapon } : base;
       if (dungeon.glowing(unit)) circle(unit.x, unit.y, 0.38, "#cd6afa3d", "#dd9cff", 0.045);
       const radius = base.size === "huge" ? .41 : base.size === "large" ? .32 : .24;
       const swing = swings.get(unit.id);
       const pose = swing && swingPose(swing);
-      const facing = swing && (unit.swing || dungeon.clock - swing.impactAt < 0.12) ? swing.angle : unit.facing;
+      const facing = swing && (unit.swing || dungeon.clock - swing.impactAt < 0.12) ? swing.angle :
+        unit.attackFacingUntil > dungeon.clock ? unit.attackFacing : unit.facing;
       const x = unit.x + Math.cos(facing) * (pose?.lunge || 0);
       const y = unit.y + Math.sin(facing) * (pose?.lunge || 0);
       const span = dungeon.unitSpan(base);
       drawMonsterFootprint(x,y,span,stats.color);
       const offset = (span-1)/2;
-      drawPiece(x+offset,y+offset,stats.color,span>1 ? .31*span : radius,unit.faction,unit.hp/unit.maxHp,facing,unit.level>=3);
+      drawMovementTrail(unit,x+offset,y+offset,radius);
+      const tokenRadius = span > 1 ? .31*span : radius;
+      const marks = COMBAT_VISUALS.activeMarks(unit,dungeon);
+      ctx.save();
+      if (marks.invisible) ctx.globalAlpha = .48;
+      drawPiece(x+offset,y+offset,stats.color,tokenRadius,unit.faction,unit.hp/unit.maxHp,facing,unit.level>=3);
       drawWeapon(x+offset, y+offset, facing, stats, pose?.angle);
+      ctx.restore();
+      drawSpellMarks(x+offset,y+offset,tokenRadius,marks);
       if (unit.flashUntil > dungeon.clock) {
         ctx.save();
         ctx.globalAlpha = (unit.flashUntil - dungeon.clock) / 0.16;
@@ -1964,41 +2018,79 @@
         ctx.restore();
       }
       if (dungeon.carried(unit)) tileLabel(x, y - 0.68, "◆", "#ffca82");
-      if (selection?.id === unit.id) circle(x, y, radius + 0.14, null, "#fff0bf", 0.055);
+      if (selection?.id === unit.id) circle(x+offset, y+offset, (span>1 ? .31*span : radius) + 0.14, null, "#fff0bf", 0.055);
     }
+  }
+
+  function drawSpellMarks(x,y,radius,marks) {
+    if (!marks.barrier && !marks.affected && !marks.invisible) return;
+    ctx.save();
+    if (marks.barrier) {
+      ctx.strokeStyle = "#abe8ffbd";
+      ctx.lineWidth = .044;
+      const phase = dungeon.clock*.7;
+      ctx.beginPath();
+      ctx.arc(x,y,radius+.085,phase,phase+1.45);
+      ctx.moveTo(x+Math.cos(phase+Math.PI)*(radius+.085),y+Math.sin(phase+Math.PI)*(radius+.085));
+      ctx.arc(x,y,radius+.085,phase+Math.PI,phase+Math.PI+1.45);
+      ctx.stroke();
+    }
+    if (marks.affected) {
+      ctx.translate(x,y-radius-.16);
+      ctx.rotate(Math.PI/4);
+      ctx.fillStyle="#dda9eedc";
+      ctx.fillRect(-.050,-.050,.10,.10);
+    }
+    ctx.restore();
+  }
+
+  function drawMovementTrail(unit, x, y, radius) {
+    const motion = dungeon.movement.get(unit);
+    if (!motion || dungeon.clock - motion.movedAt > .09 || motion.speed < 1.80) return;
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.rotate(motion.angle);
+    const tail = Math.min(1.2,.22*motion.speed);
+    const gradient = ctx.createLinearGradient(-tail,0,-radius*.3,0);
+    gradient.addColorStop(0,"#e7e1ca00");
+    gradient.addColorStop(1,"#e7e1ca88");
+    ctx.strokeStyle = gradient;
+    ctx.lineWidth = .04;
+    ctx.beginPath();
+    for (const offset of [-radius*.45,radius*.38]) {
+      ctx.moveTo(-tail,offset);
+      ctx.lineTo(-radius*.3,offset);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawBattleOrder() {
+    const guard = selectedGuard();
+    const order = guard?.battleOrder;
+    if (!order) return;
+    const enemy = order.kind === "focus" && dungeon.units.find(unit=>unit.id === order.target && unit.hp > 0);
+    const point = order.kind === "move" ? dungeon.point(order.target) : enemy;
+    if (!point || WORLD.rowFloor(point.y) !== floorView) return;
+    const size = order.kind === "move" ? dungeon.unitSpan(DATA.monsters[guard.type]) : 1;
+    ctx.save();
+    ctx.strokeStyle = enemy ? "#ef9e86" : "#93e9ce";
+    ctx.lineWidth = .055;
+    ctx.setLineDash([.13,.11]);
+    ctx.strokeRect(point.x-.46,point.y-.46,size-.08,size-.08);
+    ctx.restore();
   }
 
   function drawProjectiles() {
     for (const shot of dungeon.shots) {
       const { x, y } = dungeon.shotPoint(shot, dungeon.clock);
+      if (WORLD.rowFloor(y) !== floorView) continue;
       ctx.save();
       ctx.translate(x, y);
       const angle = Math.atan2(shot.toY - shot.y, shot.toX - shot.x);
       ctx.rotate(angle);
-      if (shot.weapon === "dagger") {
-        ctx.fillStyle = "#f2dfb9";
-        ctx.beginPath();
-        ctx.moveTo(0.20, 0);
-        ctx.lineTo(-0.04, 0.075);
-        ctx.lineTo(-0.04, -0.075);
-        ctx.fill();
-        ctx.fillStyle = "#a87554";
-        ctx.fillRect(-0.19, -0.03, 0.15, 0.06);
-      } else if (shot.weapon === "bow") {
-        ctx.strokeStyle = shot.color;
-        ctx.lineWidth = 0.064;
-        ctx.beginPath();
-        ctx.moveTo(-0.34, 0);
-        ctx.lineTo(0.19, 0);
-        ctx.moveTo(0.03, -0.09);
-        ctx.lineTo(0.19, 0);
-        ctx.lineTo(0.03, 0.09);
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = shot.color + "58";
-        ctx.fillRect(-0.57, -0.052, 0.58, 0.104);
-        circle(0.02, 0, 0.13, shot.color, "#fff3cb", 0.044);
-      }
+      const visual = shot.shape ? shot : COMBAT_VISUALS.projectile(shot.weapon,shot.damageType);
+      COMBAT_VISUALS.paintProjectile(ctx,visual.shape,visual.color,dungeon.clock-shot.start,Math.hypot(x-shot.x,y-shot.y));
       ctx.restore();
     }
   }
@@ -2031,7 +2123,8 @@
     const angle = effect.angle + progress * 0.82;
     ctx.globalAlpha = (1 - progress) * (effect.weapon === "mace" ? 0.94 : 0.88);
     const inner = reach - (effect.weapon === "mace" ? 0.25 : 0.18);
-    const gradient = ctx.createRadialGradient(effect.x, effect.y, inner - 0.05, effect.x, effect.y, reach);
+    const origin = elapsed < 0 ? dungeon.units.find(unit=>unit.id === effect.source) ?? effect : effect;
+    const gradient = ctx.createRadialGradient(origin.x, origin.y, inner - 0.05, origin.x, origin.y, reach);
     gradient.addColorStop(0, effect.color + "08");
     gradient.addColorStop(0.54, effect.color + "b0");
     gradient.addColorStop(1, "#fff7db");
@@ -2042,8 +2135,8 @@
       const end = angle + (effect.weapon === "claw" ? 0.43 : 0.72) + offset;
       const radius = offset > 0 ? reach - 0.16 : reach;
       ctx.beginPath();
-      ctx.arc(effect.x, effect.y, radius, start, end);
-      ctx.arc(effect.x, effect.y, inner - (offset > 0 ? 0.14 : 0), end, start + 0.17, true);
+      ctx.arc(origin.x, origin.y, radius, start, end);
+      ctx.arc(origin.x, origin.y, inner - (offset > 0 ? 0.14 : 0), end, start + 0.17, true);
       ctx.closePath();
       ctx.fill();
     }
@@ -2069,14 +2162,41 @@
 
   function drawHexTerrain() {
     for (const area of dungeon.raid?.hexGrease ?? []) {
-      ctx.fillStyle = "#be9d5738";
-      ctx.fillRect(area.x - 1, area.y - 1, 2, 2);
+      if (area.until > dungeon.clock) drawSpellZone(area,"grease",1,"cube");
+    }
+    for (const area of dungeon.raid?.thorns ?? []) {
+      if (area.until > dungeon.clock && dungeon.units.some(unit =>
+          unit.id === area.source && unit.hp > 0 && unit.concentration === area.id)) drawSpellZone(area,"thorns",4);
+    }
+    for (const zone of dungeon.raid?.spellZones ?? []) {
+      if (zone.until > dungeon.clock) drawSpellZone(zone,zone.kind,zone.radius/DATA.feetPerTile,zone.shape);
     }
     const illusion = dungeon.raid?.search?.illusion;
     if (illusion) {
       const { x, y } = dungeon.point(illusion.cell);
       circle(x, y, 0.24, "#91baf040", "#bce0f8", 0.04);
     }
+  }
+
+  function clipEffectTiles(tiles) {
+    ctx.beginPath();
+    for (const cell of tiles) {
+      const {x,y}=dungeon.point(cell);
+      ctx.rect(x-.5,y-.5,1,1);
+    }
+    ctx.clip();
+  }
+
+  function drawSpellZone(zone,kind,radius,shape) {
+    if (WORLD.rowFloor(zone.y) !== floorView || !Number.isFinite(radius)) return;
+    const bounds = [zone.x-radius,zone.y-radius,zone.x+radius,zone.y+radius].map(Math.floor).join("/");
+    if (zoneTiles.get(zone)?.bounds !== bounds) {
+      zoneTiles.set(zone,{bounds,tiles:dungeon.visualFloorTiles(zone,radius)});
+    }
+    ctx.save();
+    clipEffectTiles(zoneTiles.get(zone).tiles);
+    COMBAT_VISUALS.paintZone(ctx,{x:zone.x,y:zone.y,kind,shape},radius,dungeon.clock);
+    ctx.restore();
   }
 
   function drawFireBreath(effect) {
@@ -2115,22 +2235,35 @@
     }
   }
 
+  function drawProjectileEffect(effect) {
+    const progress = (dungeon.clock-effect.start)/(effect.until-effect.start);
+    if (progress < 0 || progress >= 1) return;
+    const dx = effect.toX-effect.x;
+    const dy = effect.toY-effect.y;
+    const heading = Math.atan2(dy,dx);
+    const fraction = progress;
+    const bow = Math.sin(Math.PI*fraction)*effect.spread;
+    const slope = Math.PI*Math.cos(Math.PI*fraction)*effect.spread;
+    ctx.translate(effect.x+dx*fraction-Math.sin(heading)*bow,effect.y+dy*fraction+Math.cos(heading)*bow);
+    ctx.rotate(heading+Math.atan2(slope,Math.hypot(dx,dy)));
+    COMBAT_VISUALS.paintProjectile(ctx,effect.shape,effect.color,dungeon.clock-effect.start,Math.hypot(dx,dy)*progress);
+  }
+
   function drawEffects() {
-    const colors = {fog:"#b3c3bd",darkness:"#2c2041",silence:"#9c8ce1",daggers:"#cfb2af",
-      moonbeam:"#bee4fa",swarm:"#be963c",ice:"#97dcf2",web:"#e2dfd0",entangle:"#87bc71"};
-    for (const zone of dungeon.raid?.spellZones ?? []) {
-      if (WORLD.rowFloor(zone.y) !== floorView || !colors[zone.kind]) continue;
-      const radius = zone.radius / DATA.feetPerTile;
-      ctx.fillStyle = colors[zone.kind] + "36";
-      if (zone.shape === "cube") ctx.fillRect(zone.x-radius,zone.y-radius,radius*2,radius*2);
-      else circle(zone.x,zone.y,radius,ctx.fillStyle);
-    }
     for (const effect of dungeon.effects) {
+      if (WORLD.rowFloor(effect.y) !== floorView || effect.start > dungeon.clock) continue;
       ctx.save();
       if (effect.kind === "swing") drawSwingTrail(effect);
       else if (effect.kind === "text") drawCombatText(effect);
       else if (effect.kind === "impact") drawImpact(effect);
       else if (effect.kind === "fireBreath") drawFireBreath(effect);
+      else if (effect.kind === "projectile") drawProjectileEffect(effect);
+      else if (effect.kind === "spellPulse") COMBAT_VISUALS.paintPulse(ctx,effect,
+        (dungeon.clock-effect.start)/(effect.until-effect.start));
+      else if (effect.kind === "spellArea") {
+        clipEffectTiles(effect.tiles);
+        COMBAT_VISUALS.paintArea(ctx,effect,(dungeon.clock-effect.start)/(effect.until-effect.start));
+      }
       else if (effect.kind === "trail") {
         ctx.globalAlpha = Math.min(1, (effect.until - dungeon.clock) / .18);
         ctx.strokeStyle = effect.color;
@@ -2249,6 +2382,7 @@
     drawPlacements();
     drawPatrolPreview();
     drawGuardOrders();
+    drawBattleOrder();
     drawUnits();
     drawProjectiles();
     drawEffects();
@@ -2448,7 +2582,18 @@
   canvas.addEventListener("contextmenu", event => {
     event.preventDefault();
     if (press) return;
+    if (view && selectedGuard()) {
+      const point = pointerWorld(event);
+      const cell = dungeon.cellAt(point.x,point.y);
+      if (cell >= 0 && WORLD.floorOf(cell) === floorView) {
+        const unit = unitAtPointer(cell,point);
+        issueBattleOrder(unit?.faction === "raiders" && unit.hp > 0 ? "focus" : "move",
+          unit?.faction === "raiders" && unit.hp > 0 ? unit.id : cell);
+        return;
+      }
+    }
     orderPick = null;
+    battleOrderPick = null;
     patrolPick = false;
     patrolEdit = null;
     tool = null;
@@ -2473,6 +2618,11 @@
   document.addEventListener("keydown", event => {
     if (anyDialogOpen()) return;
     if (event.key === "Escape") {
+      if (battleOrderPick) {
+        battleOrderPick = null;
+        refreshBattleOrders();
+        return;
+      }
       orderPick = null;
       clearPress();
       if (patrolEdit || patrolPick) {
@@ -2521,6 +2671,18 @@
     } else if (!dungeon.openingDay) dungeon.startRaid();
   };
   el("pause").onclick = togglePause;
+  for (const button of el("battle-orders").querySelectorAll("[data-battle-order]")) {
+    button.onclick = () => {
+      const kind = button.dataset.battleOrder;
+      if (kind === "hold" || kind === "auto") {
+        issueBattleOrder(kind);
+      } else if (selectedGuard()) {
+        battleOrderPick = kind;
+        refreshBattleOrders();
+        canvas.focus({preventScroll:true});
+      }
+    };
+  }
   el("guard-patrol").onclick = () => {
     if (patrolPick || patrolEdit) cancelPatrol();
     else beginPatrol(patrolGuard(selection?.cell));
