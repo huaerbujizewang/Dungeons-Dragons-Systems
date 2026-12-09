@@ -458,11 +458,12 @@ class Dungeon {
   }
 
   sight(from, to, revealObstacle = false, known = null) {
-    if (SPELL_RUNTIME.cannotSee(this,from) || (!revealObstacle && SPELL_RUNTIME.cannotSee(this,to,from))) return false;
+    const obscured = this.raid?.spellZones?.some(zone=>zone.kind==="fog" || zone.kind==="darkness");
+    if (obscured && (SPELL_RUNTIME.cannotSee(this,from) || (!revealObstacle && SPELL_RUNTIME.cannotSee(this,to,from)))) return false;
     return this.trace(from, to, cell => {
       const tile = known ? known[cell] : this.tiles[cell];
-      return !SPELL_RUNTIME.cannotSee(this,this.point(cell),from) && WORLD.walkable(tile) &&
-        (tile !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell));
+      return WORLD.walkable(tile) && (tile !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell)) &&
+        (!obscured || !SPELL_RUNTIME.cannotSee(this,this.point(cell),from));
     }, revealObstacle);
   }
 
@@ -2062,12 +2063,18 @@ class Dungeon {
   }
 
   visibleEnemies(unit, stats, origins = [unit]) {
-    if (unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind")) return [];
-    return this.units.filter(enemy => this.canThreaten(unit, enemy) &&
-      !SPELL_RUNTIME.concealed(this,unit,enemy))
-      .map(enemy => ({ enemy, distance: this.combatDistance(unit,enemy) }))
-      .filter(({ enemy, distance }) => distance <= stats.sight + 1e-8 && origins.some(origin => this.sight(origin,enemy)) &&
-        (enemy.hidden == null || distance <= 1.06 || stats.passive >= enemy.hidden || this.glowing(enemy)));
+    if (unit.hp <= 0 || unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind") || !this.canFight(unit)) return [];
+    const charmer = SPELL_RUNTIME.effect(this,unit,"charmed")?.source;
+    const threats = [];
+    for (const enemy of this.units) {
+      if (enemy.hp <= 0 || enemy.faction===unit.faction || enemy.id===charmer) continue;
+      const distance = this.combatDistance(unit,enemy);
+      if (distance > stats.sight+1e-8 || !this.canFight(enemy) || SPELL_RUNTIME.concealed(this,unit,enemy) ||
+          enemy.hidden!=null && distance>1.06 && !(stats.passive>=enemy.hidden) && !this.glowing(enemy) ||
+          !origins.some(origin=>this.sight(origin,enemy))) continue;
+      threats.push({enemy,distance});
+    }
+    return threats;
   }
 
   chooseTarget(unit, threats, ranged) {
@@ -3090,15 +3097,12 @@ class Dungeon {
       const sides = this.adjacent(cell).filter(next=>WORLD.walkable(tiles[next]));
       return sides.length === 2 && sides[0] + sides[1] !== 2 * cell;
     })();
-    const canSearch = ai.scout === unit.id && !this.raid.retreat && !unit.combo &&
-      (unit.ready ?? 0) <= this.clock && !this.visibleEnemies(unit,stats).some(entry=>entry.distance <= 1.65);
+    const canSearch = ai.scout === unit.id && !this.raid.retreat && !unit.combo && unit.target == null;
     const approach = upcoming != null && feature(upcoming);
     const keyFor = cell => cell + ":" + unit.id;
     // On a new threshold, search even when there is no trap. Reuse that result for nearby clues.
     if (approach && canSearch && !Object.hasOwn(ai.searched,keyFor(upcoming))) {
       ai.searched[keyFor(upcoming)] = this.advancedCheck(unit,"perception");
-      unit.ready = this.clock + DATA.round;
-      unit.searchingUntil = this.clock + .5;
     }
     for (const trap of this.trapStates) {
       const point = this.point(trap.cell);
@@ -3115,10 +3119,8 @@ class Dungeon {
       const key = keyFor(trap.cell);
       if (ai.scout !== unit.id || Object.hasOwn(ai.searched,key) && key !== keyFor(upcoming)) continue;
       if (approachRoll !== undefined) ai.searched[key] = approachRoll;
-      else if ((profile.visibleTrigger ?? trapClues.has(trap.type)) && canSearch && (unit.ready ?? 0) <= this.clock) {
+      else if ((profile.visibleTrigger ?? trapClues.has(trap.type)) && canSearch) {
         ai.searched[key] = this.advancedCheck(unit,"perception");
-        unit.ready = this.clock + DATA.round;
-        unit.searchingUntil = this.clock + .5;
       } else continue;
       if (ai.searched[key] >= (profile.noticeDC ?? 15)) this.advancedReveal(unit,trap);
     }
@@ -3133,15 +3135,12 @@ class Dungeon {
   advancedCrossing(unit,point,goal) {
     const here = this.cellAt(unit.x,unit.y);
     const next = this.cellAt(point.x,point.y);
-    if (here !== next) this.advancedNotice(unit,this.advancedProfile(unit),next);
-    if (!this.raid.retreat && !unit.fleeing && unit.searchingUntil > this.clock) return false;
-    if (!this.raid.retreat && !unit.fleeing && here !== next && this.raid.search.tiles[next] === 2) {
-      const scout = this.advancedState().formation?.[0];
-      const front = this.units.find(ally=>ally.id===scout && ally.hp>0);
-      if (front && front !== unit && (this.cellAt(front.x,front.y) === next ||
-          this.distance(front,point) < .9 && this.stateFor(front).goal === next) &&
-          this.clock - (unit.doorWaitAt ??= this.clock) < 1.4) return false;
-    } else delete unit.doorWaitAt;
+    const motion = this.stateFor(unit);
+    if (here !== next && (motion.noticeCell !== next || motion.noticeFrom !== here)) {
+      motion.noticeCell = next;
+      motion.noticeFrom = here;
+      this.advancedNotice(unit,this.advancedProfile(unit),next);
+    }
     const trap = this.trapStates.find(entry => entry.cell === next && !entry.disabled &&
       unit.knownTraps?.includes(next) && this.distance(unit,this.point(next)) > .54 &&
       this.distance(point,this.point(next)) <= .54);
@@ -3161,7 +3160,7 @@ class Dungeon {
         const index = route?.indexOf(next) ?? -1;
         if (lead && party.length>1) {
           ai.rush = {cell:next,lead:lead.id,team:party.map(ally=>ally.id),until:this.clock+4,
-            coverUntil:this.clock+1.5,exit:index>=0 ? route[index+1] ?? next : next,done:[]};
+            coverUntil:this.clock+.6,exit:index>=0 ? route[index+1] ?? next : next,done:[]};
         }
         decision.rallied = true;
       }
@@ -4395,8 +4394,10 @@ class Dungeon {
       for (let y = top; y <= bottom; y++) {
         for (let x = left; x <= right; x++) {
           const cell = this.cell(x, y);
+          if (this.visibleCells.has(cell)) continue;
           const point = this.point(cell);
-          if (this.distance(unit, point) > radius || !this.sight(unit, point, true)) continue;
+          const dx = point.x-unit.x, dy = point.y-unit.y;
+          if (dx*dx+dy*dy > radius*radius || !this.sight(unit, point, true)) continue;
           this.visibleCells.add(cell);
           search.checked[cell] = true;
           search.tiles[cell] = MECHANISMS.isHidden(this,cell) ? 0 : this.tiles[cell];
@@ -4493,6 +4494,8 @@ class Dungeon {
         treasure = cell;
         break;
       }
+      if (this.raidRecovery?.raid===this.raid && this.raidRecovery.avoidGoal===cell ||
+          cell===here && this.distance(leader,this.point(cell))<=.12) continue;
       const unknownSides = this.adjacent(cell).filter(next => !search.checked[next]).length;
       if (unknownSides) {
         const point = this.point(cell);
@@ -4735,7 +4738,8 @@ class Dungeon {
     }
     this.passGuardAlarms();
     this.planFinishingBlows();
-    [...this.units].sort((a, b) => b.initiative - a.initiative).forEach(unit => this.act(unit, dt, leader));
+    this.units.filter(unit=>unit.hp>0 || this.downed(unit))
+      .sort((a,b)=>b.initiative-a.initiative).forEach(unit=>this.act(unit,dt,leader));
     BATTLE_ANALYSIS.sample(this);
     if (this.raid.bossEscaped) {
       this.endRaid();
@@ -4874,7 +4878,7 @@ class Dungeon {
     if (this.clock < recovery.checkAt) return;
     recovery.checkAt = this.clock+1;
     const signature = [raid.retreat,raid.killed,raid.escaped,raid.stolen,raid.holder,
-      ...Object.values(raid.mechanisms?.doors ?? {}).map(door=>door.hp),
+      ...Object.values(raid.mechanisms?.doors ?? {}).map(door=>door.hp+":"+door.open),
       ...this.units.map(unit=>[unit.id,unit.hp,unit.tempHp,unit.arcaneWard,this.downed(unit),this.carried(unit)].join("/"))].join(":");
     let progressed = signature !== recovery.signature;
     if (recovery.retreat !== raid.retreat) recovery.places.clear();
@@ -4888,6 +4892,7 @@ class Dungeon {
     if (progressed) {
       recovery.since = this.clock;
       delete recovery.replanned;
+      delete recovery.avoidGoal;
     }
     const stalledFor = this.clock-recovery.since;
     if (raid.mechanisms && raid.retreat) {
@@ -4899,16 +4904,21 @@ class Dungeon {
       }
     }
     if (progressed) return;
-    if (stalledFor >= 9 && !recovery.replanned) {
+    if (stalledFor >= 3 && !recovery.replanned) {
       recovery.replanned = true;
       raid.search.planAt = 0;
-      if (!raid.retreat) raid.search.goal = null;
+      if (!raid.retreat) {
+        recovery.avoidGoal = raid.search.goal;
+        raid.search.goal = null;
+      }
       for (const unit of this.units) {
         unit.step = null;
         this.movement.delete(unit);
       }
     }
-    if (stalledFor < 36 || raid.retreat || raid.fearRetreat || raid.boss != null && survivors.some(unit=>unit.vaultProof)) return;
+    const breaching = Object.keys(raid.mechanisms?.breachJobs ?? {}).length>0;
+    const resolving = raid.firstAid || raid.holdSince!=null || this.units.some(unit=>this.downed(unit) && unit.deathSaves.nextAt!=null);
+    if (stalledFor < (breaching || resolving ? 36 : 14) || raid.retreat || raid.fearRetreat) return;
     raid.withdrawn = true;
     if (raid.mechanisms) this.doorSay(survivors[0],"findExit",raid.wave,{count:survivors.length});
     this.retreat("冒险队迟迟无法推进，决定撤回入口。","retreat",survivors[0]);

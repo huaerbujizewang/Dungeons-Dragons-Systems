@@ -350,10 +350,9 @@ const MECHANISMS = (() => {
       const stats=d.advancedProfile(unit);
       for (const [text] of layouts) {
         const c=Number(text), key=c+":"+unit.id;
-        if (!state.seenDoors[c] && !state.searched[key] && ready(d,unit) &&
+        if (!state.seenDoors[c] && !state.searched[key] &&
             d.distance(unit,d.point(c))<=1.6 && d.sight(unit,d.point(c),true)) {
           state.searched[key]=true;
-          unit.ready=d.clock+DATA.round;
           d.doorSay(unit,"clue",c);
           if (d.advancedCheck(unit,"perception")>=15) {
             state.seenDoors[c]=true;
@@ -383,7 +382,7 @@ const MECHANISMS = (() => {
     });
     if (!waiting) { delete state.clueSince; return false; }
     state.clueSince ??= d.clock;
-    return d.clock-state.clueSince<18;
+    return d.clock-state.clueSince<.65;
   }
 
   function stagingGoal(d,unit) {
@@ -477,8 +476,7 @@ const MECHANISMS = (() => {
         if (!ally.swing && !ally.combo?.waiting) delete ally.combo;
       }
       const attackers=gathered.filter(ally=>ready(d,ally));
-      const formed=gathered.length===party.length || d.clock>=job.started+DATA.round;
-      if (formed && attackers.length>=2) {
+      if (attackers.length>=2) {
         const first=attackers.filter(ally=>d.distance(ally,point)<=1.1);
         if (first.length) {
           if (!job.announced) {
@@ -507,7 +505,7 @@ const MECHANISMS = (() => {
   function approach(d,unit,c) {
     const value=door(d,c);
     if (!value || isOpen(d,c)) return true;
-    if (!ready(d,unit) || d.distance(unit,d.point(c))>1.1) return false;
+    if (!able(d,unit) || d.distance(unit,d.point(c))>1.1) return false;
     const raider=unit.faction==="raiders";
     if (raider && isHidden(d,c) || !raider && (managed(d,c) || lock(d,c))) return false;
     if (profile(d,c).solid) {
@@ -519,14 +517,15 @@ const MECHANISMS = (() => {
       if (raider) d.tryNeedle(unit,c);
       if (!able(d,unit)) return false;
       value.manual=value.open=true;
-      unit.ready=d.clock+DATA.round;
       return true;
     }
+    if (!ready(d,unit)) return false;
     const stats=d.advancedProfile(unit);
     if (locked==="arcane" && (stats.prepared?.length || d.advancedSkill(stats,"arcana").rank)) d.doorSay(unit,"arcane",c);
     const tries=r(d).tried[c] ??= {};
     const needsTools=locked==="mundane" && !tries.lock && !managed(d,c);
     const needsMagic=Boolean(locked && !managed(d,c));
+    const canForce=locked!=="arcane" && !tries.force && !managed(d,c);
     const power=ally=>{
       const p=d.advancedProfile(ally);
       const mage=needsMagic && !SPELL_RUNTIME.silence(d,ally) &&
@@ -535,13 +534,13 @@ const MECHANISMS = (() => {
       if (mage) return 30;
       const tools=d.advancedSkill(p,"tools");
       if (needsTools && tools.rank) return 20+tools.bonus;
-      if (tries.unable?.[ally.id]) return -10;
-      return (!p.spell || p.spellId==="fire-bolt" ? 3 : 0)+p.str;
+      return canForce && p.str>=1 ? p.str : 0;
     };
     const job=r(d).doorJob;
-    if (!d.raid.retreat && (!job || job.cell!==c || !able(d,d.units.find(ally=>ally.id===job.helper)) || job.until<=d.clock)) {
+    const assigned=job?.cell===c && able(d,d.units.find(ally=>ally.id===job.helper)) && job.until>d.clock;
+    if (!d.raid.retreat && !assigned && !tries.calledHelper && (needsTools || needsMagic || canForce)) {
       const tiles=d.raid.search.tiles;
-      const helpers=d.activeRaiders().filter(ally=>able(d,ally) && d.distance(unit,ally)<=5 &&
+      const helpers=d.activeRaiders().filter(ally=>ready(d,ally) && d.distance(unit,ally)<=3 &&
         !d.visibleEnemies(ally,d.advancedProfile(ally)).some(entry=>entry.distance<=1.65))
         .sort((a,b)=>power(b)-power(a));
       const spotOf=ally=>d.adjacent(c).find(spot=>WORLD.walkable(tiles[spot]) &&
@@ -549,10 +548,11 @@ const MECHANISMS = (() => {
         d.route(d.cellAt(ally.x,ally.y),spot,null,tiles,ally));
       const helper=helpers.find(ally=>power(ally)>power(unit) && spotOf(ally)!=null);
       if (helper) {
-        r(d).doorJob={cell:c,helper:helper.id,spot:spotOf(helper),until:d.clock+10};
+        tries.calledHelper=true;
+        r(d).doorJob={cell:c,helper:helper.id,spot:spotOf(helper),until:d.clock+2};
         return false;
       }
-    } else if (!d.raid.retreat && job.helper!==unit.id) return false;
+    } else if (!d.raid.retreat && assigned && job.helper!==unit.id) return false;
     if (locked && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) && stats.prepared?.includes("knock") &&
         unit.spellSlots?.[1]>0) {
       unit.spellSlots[1]--;
@@ -583,6 +583,7 @@ const MECHANISMS = (() => {
       return isOpen(d,c);
     }
     unit.ready=d.clock+DATA.round;
+    if (!managed(d,c) && !lock(d,c)) value.manual=value.open=true;
     return isOpen(d,c);
   }
 
@@ -682,13 +683,12 @@ const MECHANISMS = (() => {
         threatened && doorJob.helper===unit.id)) delete state.doorJob;
     else if (doorJob && doorJob.helper===unit.id && !threatened) {
       if (d.distance(unit,d.point(doorJob.cell))<=1.1) approach(d,unit,doorJob.cell);
-      else d.walk(unit,doorJob.spot,dt);
-      return true;
+      else if (!d.walk(unit,doorJob.spot,dt)) delete state.doorJob;
+      if (state.doorJob===doorJob) return true;
     } else if (doorJob && !threatened && here===doorJob.spot) {
       const aside=d.adjacent(here).find(c=>c!==doorJob.cell && WORLD.walkable(tiles[c]) &&
         !unit.knownTraps?.includes(c) && !d.livingRaiders().some(ally=>d.cellAt(ally.x,ally.y)===c));
-      if (aside!=null) d.walk(unit,aside,dt);
-      return true;
+      if (aside!=null && d.walk(unit,aside,dt)) return true;
     }
     const task=state.tasks[unit.id];
     if (task && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
@@ -731,9 +731,8 @@ const MECHANISMS = (() => {
           (trigger(d,rule.from)?.type!=="plate" || trigger(d,rule.from).faction!=="monsters"));
         if (!reachable.length || and && rules.length!==reachable.length) continue;
         if (!state.known[k]) {
-          const thinker=party.filter(ally=>ready(d,ally)).sort((a,b)=>d.advancedProfile(b).int-d.advancedProfile(a).int)[0];
+          const thinker=party.slice().sort((a,b)=>d.advancedProfile(b).int-d.advancedProfile(a).int)[0];
           if (!thinker) continue;
-          thinker.ready=d.clock+DATA.round;
           state.known[k]=true;
           d.combatText(thinker,"查明机关联动");
           d.doorSay(thinker,"link",gate);

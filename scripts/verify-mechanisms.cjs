@@ -172,11 +172,29 @@ function scene(level=7) {
   assert.equal(d.coverBonus(shooter,target),5);
   const mage=d.spawn('mage','raiders',at(13));
   mage.spellSlots=[4,3,2];
-  assert.equal(MECHANISMS.cross(d,mage,iron),false);
+  assert(MECHANISMS.cross(d,mage,iron),'Knock opens the door on the same movement step');
   assert.equal(MECHANISMS.door(d,iron).suppressUntil,d.clock+600);
   assert.equal(mage.spellSlots[1],2);
-  d.clock+=DATA.round;
-  assert(MECHANISMS.cross(d,mage,iron));
+}
+{
+  const {d,gate,at,begin}=scene(3);
+  const wood=gate(11,'door');
+  begin();
+  const raider=d.spawn('ranger','raiders',at(10));
+  raider.ready=d.clock+DATA.round;
+  d.advancedFormation([raider]);
+  assert(d.advancedCrossing(raider,d.point(wood),at(12)),'a doorway check never requests a movement pause');
+  assert(MECHANISMS.cross(d,raider,wood),'an unlocked door opens even during attack cooldown');
+  assert.equal(raider.ready,d.clock+DATA.round,'opening a plain door does not extend combat cooldown');
+}
+{
+  const {d,gate,at,begin}=scene(3);
+  const wood=gate(11,'door',true);
+  begin();
+  const scout=d.spawn('ranger','raiders',wood);
+  const follower=d.spawn('fighter','raiders',at(10));
+  d.advancedFormation([scout,follower]);
+  assert(d.advancedCrossing(follower,d.point(wood),at(13)),'formation adds no extra doorway queue');
 }
 {
   const {d,gate,device,wire,begin}=scene(3);

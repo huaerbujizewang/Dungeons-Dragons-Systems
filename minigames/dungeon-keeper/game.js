@@ -31,6 +31,8 @@
   let hover = null;
   let keyCell = DATA.entrance;
   let paused = false;
+  let waveRefresh = false;
+  let logRefresh = false;
   let showPath = true;
   let showRooms = true;
   let roundStats = false;
@@ -527,7 +529,10 @@
         autoSave();
       }
     } else if (type === "log") {
-      refreshLog();
+      if (dungeon.raid) logRefresh = true;
+      else refreshLog();
+    } else if (type === "wave") {
+      waveRefresh = true;
     } else {
       if (type === "build") {
         for (const cell of doorDirections.keys()) {
@@ -1732,7 +1737,7 @@
     patrolEdit = null;
     selection = null;
     tool = null;
-    paused = Boolean(dungeon.raid);
+    paused = false;
     roundStats = false;
     resize();
     if (!dungeon.raid && dungeon.followupLevel) dungeon.startRaid();
@@ -2822,7 +2827,7 @@
       state.placements.every(entry => !entry.patrol || entry.patrol.every(cell => validCell(cell) && WORLD.walkable(state.tiles[cell])));
   }
 
-  const anyDialogOpen = () => Array.from(document.querySelectorAll("dialog")).some(dialog => dialog.open);
+  const anyDialogOpen = () => Boolean(document.querySelector("dialog[open]"));
 
   function dragCell(point, state) {
     const cell = dungeon.cellAt(point.x, point.y);
@@ -3283,6 +3288,7 @@
   let accumulator = 0;
   let refreshAt = 0;
   let lastAutoSave = dungeon.clock;
+  const step = 1 / 40;
   function frame(time) {
     const elapsed = Math.min(0.075, (time - previousTime) / 1000);
     previousTime = time;
@@ -3290,18 +3296,32 @@
       showCampaignScene();
     }
     if (dungeon.raid && !paused && !anyDialogOpen()) {
-      accumulator += elapsed * speed;
-      while (accumulator >= 1 / 40 && dungeon.raid && !anyDialogOpen()) {
-        accumulator -= 1 / 40;
-        dungeon.step(1 / 40);
+      accumulator = Math.min(accumulator + elapsed * speed, 6 * step);
+      const deadline = performance.now() + 7;
+      let steps = 0;
+      // Keep a live draw even when a burst of AI work cannot keep up at 4x.
+      while (accumulator >= step && dungeon.raid && !anyDialogOpen() &&
+          (steps===0 || performance.now()<deadline)) {
+        accumulator -= step;
+        steps++;
+        dungeon.step(step);
       }
       if (dungeon.clock < lastAutoSave) lastAutoSave = dungeon.clock;
-      if (dungeon.raid && dungeon.clock - lastAutoSave > 5) {
+      if (dungeon.raid && (waveRefresh || dungeon.clock - lastAutoSave > 5)) {
         lastAutoSave = dungeon.clock;
         autoSave();
       }
     } else accumulator = 0;
+    if (waveRefresh) {
+      waveRefresh = false;
+      refresh();
+      logRefresh = false;
+    }
     if (time >= refreshAt) {
+      if (logRefresh) {
+        refreshLog();
+        logRefresh = false;
+      }
       setText("timer", stamp(dungeon.clock));
       if (dungeon.raid) {
         setText("gold", sandbox ? "∞" : dungeon.gold);

@@ -197,4 +197,32 @@ for (const [level,roll,result] of [[3,3,'broken'],[3,4,'cross'],[7,10,'cross'],[
   assert.equal(d.raid.firstAid?.helper,rogue.id,'a distant paladin does not veto nearby first aid');
 }
 
-console.log('PASS: per-wave AI gate, scouting, 30% trap destruction, healthiest raider leads, follow-through, needle, spell memory, web and first aid.');
+{
+  const {d,scout,rogue,goal} = scene('arrows');
+  d.raid.search.goal=goal;
+  d.recoverRaidSurvivors([scout,rogue]);
+  d.clock+=3.01;
+  d.recoverRaidSurvivors([scout,rogue]);
+  assert.equal(d.raid.search.goal,null,'replan a stalled advance promptly');
+  assert.equal(d.raidRecovery.avoidGoal,goal);
+  assert(!d.raid.retreat,'retry before ordering a retreat');
+}
+
+console.log('PASS: per-wave AI gate, scouting, trap rush, spell memory, first aid and stalled-route recovery.');
+
+if (process.argv[2]) {
+  const save=JSON.parse(fs.readFileSync(process.argv[2],'utf8').replace(/^\uFEFF/,''));
+  const state=save.state;
+  assert(state?.raid,'the optional fixture must contain a running raid');
+  const {wave,number}=state.raid;
+  const random=Object.create(Math);
+  context.Math=random;
+  for (const seed of [1729,6047,9887]) {
+    let value=seed;
+    random.random=()=>((value=(Math.imul(value,1664525)+1013904223)>>>0)/4294967296);
+    const replay=new Dungeon(()=>{},save.mode==='sandbox',structuredClone(state));
+    for (let i=0;i<6400 && replay.raid?.number===number;i++) replay.step(1/40);
+    assert.equal(replay.lastRaid?.number,number,`wave ${wave} did not finish with seed ${seed}`);
+    console.log(`PASS: imported wave ${wave} finished in ${(replay.clock-state.clock).toFixed(1)}s (seed ${seed}).`);
+  }
+}
