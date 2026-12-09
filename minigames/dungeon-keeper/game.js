@@ -3479,10 +3479,12 @@
   el("menu-open").onclick = showMenu;
   el("menu-continue").onclick = () => loadSlot(activeSlot ?? read("active"));
   function describeDifficulty() {
-    const {price,bonus,hp,damage} = DATA.difficulties[el("campaign-difficulty").value];
-    setText("difficulty-summary", bonus ?
-      `招募价 +${price-100}% · 冒险者 AC、命中、DC +${bonus} · 生命 +${hp-100}% · 伤害 +${damage-100}%` :
-      "基础招募价格与冒险者面板。");
+    const {price,bonus,hp,damage,bossStep} = DATA.difficulties[el("campaign-difficulty").value];
+    const base = bonus ?
+      `招募价 +${price-100}% · AC/命中/DC +${bonus} · 生命 +${hp-100}% · 伤害 +${damage-100}%` :
+      "基础招募价格与基础面板";
+    const boss = `Boss 额外 +0/+${bossStep}/+${bossStep*2}%（逐队 +${bossStep}%）`;
+    setText("difficulty-summary", `${base}；2–5 级通用生命/伤害 +5%–+20%（断矛除外），${boss}。`);
   }
   el("campaign-difficulty").onchange = describeDifficulty;
   el("menu-new").onclick = () => {
