@@ -54,6 +54,24 @@ class Dungeon {
     this.nextRoomId ??= Math.max(0, ...this.rooms.map(room => room.id)) + 1;
     this.normalizeRooms();
     if (this.raid) {
+      if (!this.raid.mechanisms) {
+        MECHANISMS.initialize(this);
+        for (const cell of this.raid.breachedDoors ?? []) {
+          const door=MECHANISMS.door(this,cell);
+          if (door) Object.assign(door,{hp:0,broken:true,open:true});
+        }
+        for (const [cell,hp] of Object.entries(this.raid.doorHp ?? {})) {
+          const door=MECHANISMS.door(this,cell);
+          if (door && !door.broken && Number.isFinite(hp) && hp>0) door.hp=Math.min(door.hp,hp);
+        }
+      }
+      for (const [cell,attempt] of Object.entries(this.raid.mechanisms.escapeBreaches ?? {})) {
+        if (!attempt?.attackStarted) delete this.raid.mechanisms.escapeBreaches[cell];
+      }
+      for (const [cell,job] of Object.entries(this.raid.mechanisms.breachJobs ?? {})) {
+        if (!job || typeof job!=="object") delete this.raid.mechanisms.breachJobs[cell];
+        else if (!job.weaponAttacks) Object.assign(job,{started:this.clock,weaponAttacks:true});
+      }
       if (this.units.some(unit => this.downed(unit))) delete this.raid.finishedAt;
       if (this.raid.boss == null) this.clearSpeech();
       else this.restoreBossBubbles();
@@ -2049,10 +2067,7 @@ class Dungeon {
       const range = melee ? stats.range / DATA.feetPerTile + 1e-8 : fiveFootReach;
       if (this.combatDistance(enemy,unit) > range || this.combatDistance(enemy,landing) <= range ||
           !this.sight(enemy,unit) || this.closedGratingBetween(enemy,unit)) continue;
-      const profile = melee ? stats : {
-        range:5,ranged:false,weapon:"fist",toHit:stats.str+stats.proficiency+(stats.difficultyBonus ?? 0),
-        dice:[0,1,1+stats.str],damageType:"钝击",champion:stats.champion
-      };
+      const profile = melee ? stats : this.unarmedStrike(stats);
       enemy.reactionAt = this.clock + DATA.round;
       const angle = Math.atan2(unit.y-enemy.y,unit.x-enemy.x);
       enemy.facing = angle;
@@ -2565,7 +2580,7 @@ class Dungeon {
       unit.bonusUntil = this.clock + DATA.round;
       this.combatText(unit, "先天术法", "#ffb7da");
     }
-    if (!stats.mark || (unit.markUntil > this.clock && unit.markTarget &&
+    if (enemy.doorCell!=null || !stats.mark || (unit.markUntil > this.clock && unit.markTarget &&
         this.units.some(other => other.id === unit.markTarget && other.hp > 0))) return;
     this.castSpell("hunters-mark",{mode:"rider",caster:unit,target:enemy});
   }
@@ -2584,6 +2599,7 @@ class Dungeon {
   classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction) {
     let extra = 0;
     if (stats.rage && unit.ragingUntil > this.clock) extra += 2;
+    if (enemy.doorCell!=null) return extra;
     if ((stats.mark && unit.markTarget === enemy.id && unit.markUntil > this.clock) ||
         SPELL_RUNTIME.effect(this,enemy,"hunterMark")?.source === unit.id) {
       extra += this.dice([1, 6, 0], critical);
@@ -2656,13 +2672,14 @@ class Dungeon {
 
   rollAttack(unit, enemy, stats, threats, reaction = false) {
     if (!reaction) this.prepareStrike(unit, enemy, stats);
-    const targetStats = this.unitStats(enemy.faction, enemy.type, enemy.level);
+    const object = enemy.doorCell!=null;
+    const targetStats = object ? enemy : this.unitStats(enemy.faction,enemy.type,enemy.level);
     const distance = this.combatDistance(unit,enemy);
-    let defense = this.defenseAgainst(enemy,unit,targetStats);
+    let defense = object ? enemy.ac : this.defenseAgainst(enemy,unit,targetStats);
     const close = distance <= fiveFootReach;
     const ranged = stats.ranged ?? stats.range > 5;
-    const unconscious = SPELL_RUNTIME.unconscious(this,enemy);
-    const prone = this.prone(enemy);
+    const unconscious = !object && SPELL_RUNTIME.unconscious(this,enemy);
+    const prone = !object && this.prone(enemy);
     const mocked = SPELL_RUNTIME.effect(this,unit,"mocked");
     const frightened = SPELL_RUNTIME.effect(this,unit,"frightened");
     const feared = frightened && this.units.find(other=>other.id===frightened.source && this.sight(unit,other));
@@ -2676,13 +2693,14 @@ class Dungeon {
     for (const id of Object.keys(unit.vex)) if (unit.vex[id] <= this.clock) delete unit.vex[id];
     const guide = SPELL_RUNTIME.effect(this,enemy,"guided");
     const paralyzed = SPELL_RUNTIME.paralyzed(this,enemy);
-    const advantage = Boolean(guide || paralyzed || SPELL_RUNTIME.restraint(this,enemy) || SPELL_RUNTIME.has(this,enemy,"stunned") ||
-      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || unconscious || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") || (stats.spell && unit.innateUntil > this.clock) ||
+    const advantage = Boolean((stats.spell && unit.innateUntil > this.clock) || !object &&
+      (guide || paralyzed || SPELL_RUNTIME.restraint(this,enemy) || SPELL_RUNTIME.has(this,enemy,"stunned") ||
+      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || unconscious || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") ||
       unit.vex[enemy.id] || enemy.blindUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"blind") || this.glowing(enemy) ||
       (prone && close) || (unit.hidden != null && unit.hidden > targetStats.passive) ||
       unit.wolfUntil > this.clock && this.units.some(ally=>ally!==unit && ally.faction===unit.faction &&
         ally.hp>0 && this.combatDistance(ally,enemy)<=fiveFootReach && !SPELL_RUNTIME.has(this,ally,"stunned") &&
-        !SPELL_RUNTIME.has(this,ally,"paralyzed")));
+        !SPELL_RUNTIME.has(this,ally,"paralyzed"))));
     delete unit.hidden;
     const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
     unit.sapUntil = 0;
@@ -2702,7 +2720,7 @@ class Dungeon {
       total += this.roll(8);
       this.combatText(unit,"精准攻击");
     }
-    if (rolled !== 1) defense = BOSS_COMBAT.shield(this,enemy,unit,total,defense,naturalCritical);
+    if (!object && rolled !== 1) defense = BOSS_COMBAT.shield(this,enemy,unit,total,defense,naturalCritical);
     const hit = naturalCritical || (rolled !== 1 && total >= defense);
     const critical = naturalCritical || (hit && (unconscious || paralyzed) && close);
     if (hit && this.tryJinx(unit,enemy)) return {damage:0,critical:false,shield:false,hit:false};
@@ -2742,8 +2760,44 @@ class Dungeon {
     } else this.launchAttack(unit,enemy,stats,threats);
   }
 
+  unarmedStrike(stats) {
+    return {range:5,ranged:false,weapon:"fist",toHit:stats.str+stats.proficiency+(stats.difficultyBonus ?? 0),
+      dice:[0,1,1+stats.str],damageType:"钝击",champion:stats.champion};
+  }
+
+  attackReady(unit) {
+    return !unit.swing && !unit.combo?.waiting &&
+      this.clock >= (unit.combo ? unit.combo.nextAt : unit.ready ?? Infinity);
+  }
+
+  attackTurn(unit,target,stats,threats=[],finishing=false) {
+    if (!this.attackReady(unit)) return false;
+    if (!unit.combo) {
+      const extraAttack = !stats.spell && SPELL_RUNTIME.has(this,unit,"haste") ? 1 : 0;
+      const surge = target.doorCell==null && unit.surge && target.hp>stats.dice[2]+stats.dice[1];
+      if (surge) {
+        unit.surge=false;
+        this.combatText(unit,"动作如潮");
+      }
+      unit.combo={remaining:(stats.attacks || 1)*(surge ? 2 : 1)+extraAttack,waiting:false,nextAt:this.clock};
+      unit.ready=this.clock+DATA.round;
+    }
+    unit.combo.remaining--;
+    if (target.doorCell==null && !finishing && stats.spellDC && !unit.combo.spellUsed &&
+        this.tryHexSpell(unit,target,stats.spellDC)) {
+      unit.combo.spellUsed=true;
+      this.finishStrike(unit);
+    } else this.attack(unit,target,stats,threats);
+    return true;
+  }
+
+  weaponCanTarget(unit,target) {
+    return target.doorCell!=null ? unit.hp>0 && target.hp>0 && this.canFight(unit) && this.canFight(target) :
+      this.canThreaten(unit,target,unit.faction==="monsters");
+  }
+
   launchAttack(unit, enemy, stats, threats) {
-    if (!this.canThreaten(unit, enemy, unit.faction === "monsters")) return;
+    if (!this.weaponCanTarget(unit,enemy)) { this.finishStrike(unit); return; }
     SPELL_RUNTIME.clearInvisibility(this,unit);
     const angle = Math.atan2(enemy.y - unit.y, enemy.x - unit.x);
     unit.facing = angle;
@@ -2753,6 +2807,7 @@ class Dungeon {
       const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
       const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
       unit.swing = { target: enemy.id, angle, second, range:stats.range, start: this.clock, impactAt: this.clock + windup };
+      if (enemy.doorCell!=null) Object.assign(unit.swing,{doorCell:enemy.doorCell,attack:stats});
       this.showSwing(unit);
       this.onEvent("sound", "swing");
       return;
@@ -2771,6 +2826,7 @@ class Dungeon {
       ...result, x: unit.x, y: unit.y,
       toX: enemy.x - Math.sin(angle) * offset, toY: enemy.y + Math.cos(angle) * offset,
       source: unit.id, target: enemy.id, weapon: stats.weapon,
+      doorCell:enemy.doorCell,
       ...visual,
       start: this.clock, lastAt: this.clock, until: this.clock + flight
     });
@@ -2782,7 +2838,7 @@ class Dungeon {
     const stats = DATA.groups[unit.faction][unit.type];
     const { angle, start, impactAt } = unit.swing;
     this.effects.push({ kind: "swing", source: unit.id, x: unit.x, y: unit.y, angle, start, impactAt,
-      weapon: stats.weapon, color: stats.color, until: impactAt + 0.29 });
+      weapon: unit.swing.attack?.weapon ?? stats.weapon, color: stats.color, until: impactAt + 0.29 });
   }
 
   finishStrike(unit) {
@@ -2794,6 +2850,10 @@ class Dungeon {
   }
 
   impact(unit, enemy, result, angle, projectile = null) {
+    if (enemy.doorCell!=null) {
+      MECHANISMS.damageDoor(this,unit,enemy.doorCell,result);
+      return;
+    }
     const origin = projectile ?? unit;
     if (enemy.hp <= 0 && !this.downed(enemy)) return;
     if (projectile && unit?.faction === "monsters" && result.hit && !result.critical &&
@@ -2849,9 +2909,11 @@ class Dungeon {
   resolveSwing(unit, stats) {
     const swing = unit.swing;
     delete unit.swing;
+    stats = swing.attack ?? stats;
     stats = { ...stats, ...(swing.second ? stats.secondStrike : null), range:swing.range ?? stats.range };
-    const enemy = this.units.find(other => other.id === swing.target);
-    if (enemy && this.canThreaten(unit, enemy, unit.faction === "monsters") && this.sight(unit, enemy) &&
+    const enemy = swing.doorCell!=null ? MECHANISMS.attackTarget(this,swing.doorCell) :
+      this.units.find(other=>other.id===swing.target);
+    if (enemy && this.weaponCanTarget(unit,enemy) && this.sight(unit,enemy,swing.doorCell!=null) &&
         this.combatDistance(unit,enemy) <= stats.range / DATA.feetPerTile +
           (this.downed(enemy) ? 1e-8 : 0.06 + DATA.meleeLunge)) {
       const target = this.redirectAttack(unit, enemy);
@@ -2936,9 +2998,9 @@ class Dungeon {
     return contact >= 0 && contact <= 1 ? { x: from.x + dx * contact, y: from.y + dy * contact } : null;
   }
 
-  projectilePath(from, to) {
+  projectilePath(from, to, targetDoor = null) {
     const clear = cell => WORLD.walkable(this.tiles[cell]) && !this.entryProtected(cell) &&
-      (this.tiles[cell] !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell));
+      (cell===targetDoor || this.tiles[cell] !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell));
     return clear(this.cellAt(from.x, from.y)) && this.trace(from, to, clear);
   }
 
@@ -2995,14 +3057,15 @@ class Dungeon {
   resolveShots() {
     this.shots = this.shots.filter(shot => {
       const source = this.units.find(unit => unit.id === shot.source);
-      const enemy = this.units.find(unit => unit.id === shot.target);
+      const enemy = shot.doorCell!=null ? MECHANISMS.attackTarget(this,shot.doorCell) :
+        this.units.find(unit=>unit.id===shot.target);
       const from = this.shotPoint(shot, shot.lastAt ?? shot.start);
       const to = this.shotPoint(shot, this.clock);
       const contact = (shot.hit || shot.shield) && enemy &&
         (enemy.hp > 0 || this.downed(enemy)) && this.canFight(enemy) ?
         this.shotContact(from, to, enemy) : null;
       const angle = Math.atan2(shot.toY - shot.y, shot.toX - shot.x);
-      if (this.canFight(shot) && this.projectilePath(from, contact || to)) {
+      if (this.canFight(shot) && this.projectilePath(from,contact || to,shot.doorCell)) {
         if (contact) {
           this.impact(source, enemy, shot, angle, shot);
           this.showSpellPulse(contact,{motif:shot.shield ? "guard" : shot.shape ?? "steel",
@@ -3011,7 +3074,8 @@ class Dungeon {
         else if (this.clock < shot.until) {
           shot.lastAt = this.clock;
           return true;
-        } else {
+        } else if (enemy?.doorCell!=null) this.impact(source,enemy,shot,angle,shot);
+        else {
           this.combatText(to, "未命中");
           this.onEvent("sound", "miss");
         }
@@ -3552,53 +3616,6 @@ class Dungeon {
     this.doorSay(unit,"broken",cell);
   }
 
-  trySorcererDoor(unit, stats, threats) {
-    if (this.raid.mechanisms) return false;
-    if ((unit.type !== "sorcerer" && unit.type !== "green") ||
-        unit.type !== "green" && unit.doorBlastUsed || unit.combo || unit.ready > this.clock ||
-        unit.blindUntil > this.clock || threats.some(threat => threat.distance < 2)) return false;
-    const search = this.raid.search;
-    const here = this.cellAt(unit.x, unit.y);
-    const path = this.route(here, search.goal, null, search.tiles);
-    const gate = path?.find(cell => this.tiles[cell] === 2 && !this.doorOpen(cell));
-    if (gate == null) return false;
-    const point = this.point(gate);
-    if (!this.canFight(point) || this.distance(unit, point) > 2.5 || !this.sight(unit, point, true)) return false;
-    if (unit.type === "green") {
-      if (!(unit.spellSlots[1]>0) || unit.slotUntil>this.clock || SPELL_RUNTIME.silence(this,unit)) return false;
-      const exposed = SPELL_RUNTIME.areaTargets(this,unit,point,SPELL_EFFECTS.shatter);
-      const damage = this.dice([3,8,0]);
-      const health = this.raid.doorHp ??= {};
-      health[gate] = (health[gate] ?? 15)-Math.round(damage*stats.damagePercent/100);
-      unit.spellSlots[1]--;
-      unit.ready = unit.slotUntil = this.clock+DATA.round;
-      this.combatText(point,"粉碎音波");
-      if (health[gate] <= 0) this.breachDoor(unit,gate);
-      this.showSpellArea(unit,point,SPELL_EFFECTS.shatter.area,COMBAT_VISUALS.spell("shatter",SPELL_EFFECTS.shatter));
-      const protectedAllies = unit.sorceryPoints > 0 ?
-        exposed.filter(target=>target.faction==="raiders").slice(0,stats.cha) : [];
-      if (protectedAllies.length) unit.sorceryPoints--;
-      for (const target of exposed) {
-        if (protectedAllies.includes(target)) continue;
-        const dc = stats.spellSaveDC + Number(unit.innateUntil > this.clock);
-        const saved = this.savingThrow(target,"con",dc);
-        this.hurt(target,saved ? Math.floor(damage/2) : damage,{damageType:"雷鸣",source:unit});
-      }
-      this.bossCue(unit.type,"special");
-      return true;
-    }
-    unit.doorBlastUsed = true;
-    unit.ready = this.clock + DATA.round;
-    unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
-    const rolled = this.roll(20);
-    if (rolled === 20 || (rolled > 1 && rolled + stats.toHit >= 12)) {
-      this.breachDoor(unit, gate);
-      this.speak(unit, "sorcererDoor", { priority: 3 });
-    } else this.combatText(point, "未命中");
-    this.onEvent("sound", "magic");
-    return true;
-  }
-
   contactSpeech(unit, threats) {
     if (this.raid.boss != null) {
       if (unit.type === "gareth" && threats.some(({enemy})=>this.unitSpan(DATA.monsters[enemy.type])>=2)) this.bossCue(unit.type,"contact");
@@ -3988,7 +4005,7 @@ class Dungeon {
       if (!usedRaiderAction) {
         usedRaiderAction = stats.mainline && BOSS_COMBAT.act(this,unit,stats,threats) ||
           (advanced ? this.advancedSpells(unit,stats,threats) : !stats.mainline && this.tryRaiderSpell(unit,stats,threats)) ||
-          this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats);
+          this.tryRelayShot(unit,stats,threats);
       }
       if (usedRaiderAction && threats.length) this.reportRaiderFight(unit,this.chooseTarget(unit,threats,true)?.enemy);
     }
@@ -4042,30 +4059,13 @@ class Dungeon {
 
     const immediate = ranged && !retreating && !finishing && threats.find(entry =>
       entry.distance < (DATA.groups[entry.enemy.faction][entry.enemy.type].range <= 5 ? 1.65 : 1.07));
-    const nextAttack = unit.swing ? Infinity : unit.combo ? (unit.combo.waiting ? Infinity : unit.combo.nextAt) :
-      unit.ready ?? Infinity;
-
-    if (!usedAbility && this.clock >= nextAttack) {
+    if (!usedAbility && this.attackReady(unit)) {
       if (!inReach) delete unit.combo;
       else {
         this.raid.engaged = true;
         if (raider && !retreating) this.reportRaiderFight(unit,inReach.enemy);
         else if (!raider && !finishing) this.reportRaiderFight(inReach.enemy,unit);
-        if (!unit.combo) {
-          const extraAttack = !stats.spell && SPELL_RUNTIME.has(this,unit,"haste") ? 1 : 0;
-          const surge = unit.surge && inReach.enemy.hp > stats.dice[2] + stats.dice[1];
-          if (surge) {
-            unit.surge = false;
-            this.combatText(unit,"动作如潮");
-          }
-          unit.combo = { remaining: (stats.attacks || 1) * (surge ? 2 : 1) + extraAttack, waiting: false, nextAt: this.clock };
-          unit.ready = this.clock + DATA.round;
-        }
-        unit.combo.remaining--;
-        if (!finishing && stats.spellDC && !unit.combo.spellUsed && this.tryHexSpell(unit, inReach.enemy, stats.spellDC)) {
-          unit.combo.spellUsed = true;
-          this.finishStrike(unit);
-        } else this.attack(unit, inReach.enemy, stats, threats);
+        this.attackTurn(unit,inReach.enemy,stats,threats,finishing);
       }
     }
     if (unit.hp <= 0) return;
@@ -4929,8 +4929,9 @@ class Dungeon {
     }
     const stalledFor = this.clock-recovery.since;
     if (raid.mechanisms && raid.retreat) {
-      const status=survivors.map(unit=>MECHANISMS.escapeBreachStatus(this,unit));
-      const failed=status.every(result=>result==="failed" || result!=="working" && stalledFor>=30);
+      const status=survivors.map(unit=>MECHANISMS.escapeBreachStatus(this,unit,stalledFor));
+      const failed=status.every(result=>result==="failed" ||
+        (result==="unknown" || result==="clear") && stalledFor>=30);
       if (failed && !this.units.some(unit=>this.downed(unit) && unit.deathSaves.nextAt!=null)) {
         this.settleStranded(this.futureWaves().length ? survivors : this.livingRaiders());
         return true;

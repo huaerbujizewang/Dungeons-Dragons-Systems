@@ -49,6 +49,17 @@ function scene(level=7) {
   return {d,at,gate,device,wire,begin};
 }
 
+function swingDoor(d,unit,cell) {
+  const target=MECHANISMS.attackTarget(d,cell);
+  const stats=d.advancedProfile(unit);
+  unit.ready ??= d.clock;
+  assert(d.attackTurn(unit,target,stats));
+  assert.equal(unit.swing.doorCell,cell);
+  assert.equal(MECHANISMS.door(d,cell).hp,target.hp,'damage waits for the actual melee impact');
+  d.clock=unit.swing.impactAt;
+  d.resolveSwing(unit,stats);
+}
+
 {
   const {d,at,gate,device,wire,begin}=scene(5);
   const slab=gate(11);
@@ -116,13 +127,13 @@ function scene(level=7) {
   d.raid.mechanisms.breachJobs={[iron]:{started:d.clock}};
   assert.equal(MECHANISMS.doorActivity(d,iron).status,'集合破门');
   d.dice=()=>10;
-  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  swingDoor(d,fighter,iron);
   const panel=node();
   ui.mechanismInspector(panel,iron,null);
   assert.match(flatten(panel),/交互状态 正在破门.*攻击门体.*10 伤害.*门体 62\/72/);
   d.clock+=DATA.round+.01;
   d.roll=()=>1;
-  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  swingDoor(d,fighter,iron);
   assert.equal(MECHANISMS.doorActivity(d,iron).last.result,'未命中');
   d.raid.mechanisms.blocked[iron]=true;
   assert.equal(MECHANISMS.doorActivity(d,iron).status,'破门失败');
@@ -234,7 +245,7 @@ for (const downed of [true,false]) {
   MECHANISMS.tick(d);
   assert(!d.doorOpen(slab));
   assert.equal(d.route(at(12),at(8),null,d.guardTerrain(),guard),null,'guards cannot phase through stone gates');
-  assert(!MECHANISMS.hit(d,guard,slab,d.unitStats('monsters','goblin')));
+  assert.equal(MECHANISMS.attackTarget(d,slab),null);
 }
 {
   const {d,gate,device,wire,at,begin}=scene();
@@ -341,9 +352,14 @@ for (const downed of [true,false]) {
   d.raid.mechanisms.doorJob={cell:slab,helper:999,spot:at(12),until:d.clock+120};
   d.roll=()=>1;
   d.act(survivor,.05,survivor);
-  assert.equal(MECHANISMS.door(d,slab).hp,72,'one survivor cannot chip away at the door alone');
+  assert.equal(MECHANISMS.escapeBreachStatus(d,survivor),'working','a lone survivor starts a real attack');
+  d.act(survivor,.05,survivor);
+  assert.equal(survivor.swing?.doorCell,slab);
+  d.clock=survivor.swing.impactAt;
+  d.resolveSwing(survivor,d.advancedProfile(survivor));
+  assert.equal(MECHANISMS.door(d,slab).hp,72,'a genuine miss does not nick the door');
   d.recoverRaidSurvivors([survivor]);
-  assert.equal(d.raid.mechanisms.escapeBreaches[slab].hp,72,'start the window even with no attack');
+  assert.equal(d.raid.mechanisms.escapeBreaches[slab].hp,72,'the 30-second window starts on the real attack');
   d.clock+=31;
   assert(d.recoverRaidSurvivors([survivor]));
   assert.equal(survivor.hp,0);
@@ -358,16 +374,22 @@ for (const downed of [true,false]) {
   d.mechanisms.doors[iron].lock='mundane';
   begin();
   const first=d.spawn('fighter','raiders',at(12));
+  const second=d.spawn('fighter','raiders',at(13));
   d.raid.retreat=true;
   d.raid.mechanisms.tried[iron]={force:true};
   d.roll=()=>20;
   d.dice=()=>8;
   d.act(first,.05,first);
   d.act(first,.05,first);
-  assert.equal(MECHANISMS.door(d,iron).hp,72,'wait for the second fighter');
-  const second=d.spawn('fighter','raiders',at(13));
+  assert(first.swing,'the nearby fighter starts a normal swing');
+  assert.equal(MECHANISMS.door(d,iron).hp,72);
   d.act(second,.05,first);
-  assert.equal(MECHANISMS.door(d,iron).hp,56,'two fighters each strike in the same volley');
+  assert(!second.swing,'a melee attacker two tiles away cannot deal free damage');
+  for (let i=0;i<45 && MECHANISMS.door(d,iron).hp>56;i++) {
+    d.clock+=.05;
+    for (const fighter of [first,second]) d.act(fighter,.05,first);
+  }
+  assert.equal(MECHANISMS.door(d,iron).hp,56,'both fighters deal damage after reaching melee range and swinging');
   assert(first.ready>d.clock && second.ready>d.clock);
 }
 {
@@ -392,11 +414,17 @@ for (const [damage,expected] of [[14,'failed'],[15,'working']]) {
   begin();
   const fighter=d.spawn('fighter','raiders',at(12));
   d.raid.retreat=true;
+  d.raid.mechanisms.tried[iron]={force:true};
   d.roll=()=>20;
   d.dice=()=>damage;
-  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  d.act(fighter,.05,fighter);
+  d.act(fighter,.05,fighter);
+  assert.equal(fighter.swing?.doorCell,iron);
+  const started=d.clock;
+  d.clock=fighter.swing.impactAt;
+  d.resolveSwing(fighter,d.advancedProfile(fighter));
   assert.equal(MECHANISMS.door(d,iron).hp,72-damage);
-  d.clock+=29.99;
+  d.clock=started+29.99;
   assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),'working');
   d.clock+=.02;
   assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),expected,damage+' damage after 30 seconds');
@@ -405,6 +433,66 @@ for (const [damage,expected] of [[14,'failed'],[15,'working']]) {
     d.clock+=30;
     assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),'failed','the next window needs another 15 HP');
   }
+}
+{
+  const {d,gate,at,begin}=scene(3);
+  const iron=gate(11,'ironDoor');
+  d.mechanisms.doors[iron].lock='mundane';
+  begin();
+  const fighter=d.spawn('fighter','raiders',at(12));
+  d.raid.retreat=true;
+  d.roll=()=>1;
+  assert(!MECHANISMS.cross(d,fighter,iron),'a failed Strength check leaves the door closed');
+  assert(d.raid.mechanisms.breachJobs[iron],'a failed Strength check immediately queues an attack');
+  assert.equal(d.raid.mechanisms.escapeBreaches,undefined,'the failed check is not an attack');
+  assert.equal(MECHANISMS.door(d,iron).hp,72);
+  d.clock+=DATA.round+.01;
+  const stats=d.advancedProfile(fighter);
+  d.roll=sides=>sides===20 ? 19-stats.toHit-1 : 2;
+  fighter.spellEffects=[{status:'bless',until:d.clock+60}];
+  d.dice=()=>9;
+  d.act(fighter,.05,fighter);
+  assert.equal(fighter.swing?.doorCell,iron);
+  d.clock=fighter.swing.impactAt;
+  d.resolveSwing(fighter,stats);
+  assert.equal(MECHANISMS.door(d,iron).hp,63,'Bless supplies the normal attack bonus against AC 19');
+}
+{
+  const {d,gate,at,begin}=scene(5);
+  const iron=gate(11,'ironDoor');
+  begin();
+  const archer=d.spawn('archer','raiders',at(8));
+  archer.ready=d.clock;
+  archer.ammo=3;
+  const ammo=archer.ammo;
+  d.roll=()=>20;
+  d.dice=()=>12;
+  assert(d.attackTurn(archer,MECHANISMS.attackTarget(d,iron),d.advancedProfile(archer)));
+  assert.equal(archer.ammo,ammo-1);
+  assert.equal(d.shots[0].doorCell,iron);
+  assert.equal(MECHANISMS.door(d,iron).hp,72,'a shot does not damage the door at launch');
+  for (let i=0;i<45 && d.shots.length;i++) {
+    d.clock+=.025;
+    d.resolveShots();
+  }
+  assert.equal(MECHANISMS.door(d,iron).hp,60,'the projectile reaches the closed door');
+}
+{
+  const {d,gate,at,begin}=scene(5);
+  const iron=gate(11,'ironDoor');
+  begin();
+  const paladin=d.spawn('paladin','raiders',at(12));
+  const smites=paladin.smiteUses;
+  paladin.ready=d.clock;
+  assert(d.attackTurn(paladin,MECHANISMS.attackTarget(d,iron),d.advancedProfile(paladin)));
+  const replay=new Dungeon(()=>{},true,structuredClone(d.snapshot()));
+  const restored=replay.units.find(unit=>unit.id===paladin.id);
+  replay.roll=sides=>sides;
+  replay.clock=restored.swing.impactAt;
+  replay.resolveSwing(restored,replay.advancedProfile(restored));
+  assert(MECHANISMS.door(replay,iron).hp<72,'a saved swing still strikes the door on load');
+  assert.match(MECHANISMS.doorActivity(replay,iron).last.result,/重击/);
+  assert.equal(restored.smiteUses,smites,'creature-only smites stay unused');
 }
 {
   const {d,gate,at,begin}=scene(3);

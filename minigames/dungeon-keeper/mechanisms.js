@@ -420,43 +420,53 @@ const MECHANISMS = (() => {
     return status ? {status,last:recent ? last : null} : null;
   }
 
-  function hit(d,unit,c,stats,atRange = false) {
+  function attackTarget(d,c) {
     const value=door(d,c), spec=profile(d,c);
-    if (!value || value.broken || spec.solid || !ready(d,unit)) return false;
-    const before=value.hp;
-    let spell=false;
-    const escape=d.raid.retreat && escapePlan(d,unit)?.gate===c;
-    if (escape) updateBreachWindow(d,c);
-    if (stats.prepared?.includes("shatter") && unit.spellSlots?.[1]>0 && !SPELL_RUNTIME.silence(d,unit) &&
-        !SPELL_RUNTIME.areaTargets(d,unit,d.point(c),SPELL_EFFECTS.shatter).some(ally=>ally.faction==="raiders")) {
-      value.hp-=d.dice([3,8,0]);
-      unit.spellSlots[1]--;
-      spell=true;
-    } else {
-      const suitable=stats.dice && !["毒素","心灵"].includes(stats.damageType) &&
-        (!stats.spell || stats.spellId==="fire-bolt");
-      if (atRange && (!suitable || stats.range<=5)) return false;
-      const attack=suitable ? stats : {toHit:stats.str+stats.proficiency,dice:[0,1,1]};
-      const roll=d.roll(20);
-      if (roll===20 || roll!==1 && roll+attack.toHit>=spec.ac) value.hp-=d.dice(attack.dice,roll===20);
+    if (!value || !spec || isOpen(d,c) || spec.solid || isHidden(d,c)) return null;
+    return {id:"door:"+c,doorCell:c,...d.point(c),hp:value.hp,ac:spec.ac};
+  }
+
+  function damageDoor(d,unit,c,result) {
+    const target=attackTarget(d,c);
+    if (!target) return;
+    const value=door(d,c);
+    const secondary=result.secondary;
+    const total=result.hit ? Math.max(0,result.damage)+
+      (secondary && !["毒素","心灵"].includes(secondary.type) ? secondary.amount : 0) : 0;
+    const damage=Math.min(value.hp,total);
+    value.hp-=damage;
+    if (unit) recordDoorAction(d,unit,c,"攻击门体",result.hit ?
+      (result.critical ? "重击" : "命中")+" · "+damage+" 伤害" : "未命中");
+    d.combatText(target,damage>0 ? "门体 −"+damage : result.hit ? "门体未受损" : "破门未命中",
+      damage>0 ? "#ffc68b" : "#d1cbc1");
+    if (damage>0) d.onEvent("sound","impact");
+    if (!value.hp) {
+      value.broken=value.open=true;
+      if (unit) d.breachDoor(unit,c);
     }
-    unit.ready=d.clock+DATA.round;
-    if (escape) {
-      (r(d).escapeBreaches ??= {})[c] ??= {started:d.clock,hp:before};
-    }
-    value.hp=Math.max(0,value.hp);
-    const damage=before-value.hp;
-    const result=damage>0 ? (spell ? "粉碎音波" : "命中")+" · "+damage+" 伤害" : "未命中";
-    recordDoorAction(d,unit,c,"攻击门体",result);
-    d.combatText(unit,damage>0 ? "破门 −"+damage : "破门未命中",damage>0 ? "#ffc68b" : "#d1cbc1");
-    if (!value.hp) { value.broken=value.open=true; d.breachDoor(unit,c); }
-    return true;
   }
 
   function requestBreach(d,c) {
-    if (!door(d,c) || isOpen(d,c) || isHidden(d,c) || profile(d,c).solid || r(d).blocked[c]) return;
+    if (!attackTarget(d,c) || r(d).blocked[c]) return;
     if (r(d).doorJob?.cell===c) delete r(d).doorJob;
-    return (r(d).breachJobs ??= {})[c] ??= {started:d.clock,hp:door(d,c).hp};
+    return (r(d).breachJobs ??= {})[c] ??= {started:d.clock,hp:door(d,c).hp,weaponAttacks:true};
+  }
+
+  function doorWeapon(d,unit,target) {
+    const base=BOSS_COMBAT.form(d,unit,d.advancedProfile(unit));
+    const alternates=unit.ammo!==0 && base.altAttack ? [{...base,...base.altAttack}] : [];
+    const candidates=[base,...alternates,{...d.unarmedStrike(base),attacks:base.attacks,rage:base.rage}];
+    const distance=d.distance(unit,target);
+    return candidates.find(weapon=>{
+      if (!weapon.dice || ["毒素","心灵"].includes(weapon.damageType)) return false;
+      const ranged=weapon.ranged ?? weapon.range>5;
+      if (weapon.spellId==="fire-bolt") {
+        if (SPELL_RUNTIME.silence(d,unit)) return false;
+      } else if (weapon.spell || weapon.spellId || ranged && unit.ammo===0) return false;
+      return distance<=(ranged ? weapon.longRange ?? weapon.range : weapon.range)/DATA.feetPerTile+.06 &&
+        (ranged ? d.projectilePath(unit,target,target.doorCell) :
+          d.trace(unit,target,cell=>!bars(d,cell) || isOpen(d,cell),true));
+    });
   }
 
   function teamBreachAction(d,unit,dt,requiredGate) {
@@ -469,20 +479,14 @@ const MECHANISMS = (() => {
       next=>next!==c && door(d,next) && !isOpen(d,next) && (managed(d,next) || lock(d,next)));
     for (const [key,job] of Object.entries(state.breachJobs)) {
       const c=Number(key);
-      if (isOpen(d,c)) { delete state.breachJobs[c]; continue; }
+      const target=attackTarget(d,c);
+      if (!target) { delete state.breachJobs[c]; continue; }
       if (requiredGate!==undefined && requiredGate!==c) continue;
-      if (d.raid.retreat && exit!==c) continue;
-      if (d.raid.retreat && updateBreachWindow(d,c)?.failed) continue;
+      if (d.raid.retreat && (exit!==c || updateBreachWindow(d,c)?.failed)) continue;
       const path=routeTo(unit,c);
       if (!path?.length) continue;
-      const point=d.point(c);
-      const party=d.activeRaiders().filter(ally=>able(d,ally) &&
-        (!d.raid.retreat || escapePlan(d,ally)?.gate===c) &&
-        !state.tasks[ally.id] && routeTo(ally,c)?.length &&
-        !d.visibleEnemies(ally,d.advancedProfile(ally)).some(entry=>entry.distance<=2));
-      const gathered=party.filter(ally=>d.distance(ally,point)<=2.15 && d.sight(ally,point,true));
-      if (job.hp!==door(d,c).hp) {
-        job.hp=door(d,c).hp;
+      if (job.hp!==target.hp) {
+        job.hp=target.hp;
         job.started=d.clock;
       }
       if (!d.raid.retreat && d.clock-job.started>=30) {
@@ -491,37 +495,24 @@ const MECHANISMS = (() => {
         d.raid.search.planAt=0;
         continue;
       }
-      if (party.length<2 && !d.raid.retreat) continue;
-      if (!gathered.includes(unit)) {
-        const stage=path.find(cell=>cell!==c && d.distance(d.point(cell),point)<=2.0 && d.sight(d.point(cell),point,true));
-        if (stage!=null && stage!==here) d.walk(unit,stage,dt);
-        else d.walk(unit,c,dt);
-        return true;
-      }
-      // Let a second attacker reach the door before spending any attacks.
-      if (d.raid.retreat) for (const ally of gathered) {
-        if (!ally.swing && !ally.combo?.waiting) delete ally.combo;
-      }
-      const attackers=gathered.filter(ally=>ready(d,ally));
-      if (attackers.length>=2) {
-        const first=attackers.filter(ally=>d.distance(ally,point)<=1.1);
-        if (first.length) {
-          if (!job.announced) {
-            job.announced=true;
-            d.writeLog("冒险队在门前集合，一起破门。");
-          }
-          for (const ally of [...first,...attackers.filter(ally=>!first.includes(ally))]) {
-            if (isOpen(d,c)) break;
-            hit(d,ally,c,d.advancedProfile(ally));
-          }
-        } else if (unit===attackers[0]) {
-          d.walk(unit,c,dt);
-          return true;
+      const weapon=d.sight(unit,target,true) && doorWeapon(d,unit,target);
+      if (!weapon) return d.walk(unit,c,dt);
+      const party=d.activeRaiders().filter(ally=>ally!==unit && able(d,ally) && !state.tasks[ally.id]);
+      const company=party.some(ally=>d.sight(ally,target,true) &&
+        (d.distance(ally,target)<=2.15 || doorWeapon(d,ally,target)));
+      // Assemble nearby allies without preventing the last attacker from making a real attempt.
+      if (party.length && !company && d.clock-job.started<2) return true;
+      if (!unit.swing && (unit.combo?.nextAt>d.clock+DATA.round ||
+          unit.combo?.waiting && !d.shots.some(shot=>shot.source===unit.id))) delete unit.combo;
+      unit.altWeapon=Boolean(d.advancedProfile(unit).altAttack?.weapon===weapon.weapon);
+      unit.ready ??= d.clock;
+      if (d.attackTurn(unit,target,weapon)) {
+        if (!job.announced) {
+          job.announced=true;
+          d.writeLog(company ? "冒险队在门前集合，一起破门。" : "冒险者开始攻击门体。");
         }
-      } else if (gathered.length<2 && d.distance(unit,point)>1.1 &&
-          !gathered.some(ally=>d.distance(ally,point)<=1.1)) {
-        d.walk(unit,c,dt);
-        return true;
+        recordDoorAction(d,unit,c,"攻击门体","出手");
+        if (d.raid.retreat) (state.escapeBreaches ??= {})[c] ??= {started:d.clock,hp:target.hp,attackStarted:true};
       }
       unit.step=null;
       return true;
@@ -546,6 +537,7 @@ const MECHANISMS = (() => {
       value.manual=value.open=true;
       return true;
     }
+    if (r(d).breachJobs?.[c]) return false;
     if (!ready(d,unit)) return false;
     const stats=d.advancedProfile(unit);
     if (locked==="arcane" && (stats.prepared?.length || d.advancedSkill(stats,"arcana").rank)) d.doorSay(unit,"arcane",c);
@@ -607,10 +599,10 @@ const MECHANISMS = (() => {
     } else if (!managed(d,c) && locked!=="arcane" && !tries.force && stats.str>=1) {
       tries.force=true;
       if (d.roll(20)+stats.str>=profile(d,c).dc) value.unlocked=value.manual=value.open=true;
-      else tries.forceFailed=true;
+      else if (requestBreach(d,c)) d.doorSay(unit,"forceFailed",c);
       recordDoorAction(d,unit,c,"强行开门",value.open ? "成功" : "失败");
     } else {
-      if (requestBreach(d,c) && tries.forceFailed) d.doorSay(unit,"forceFailed",c);
+      requestBreach(d,c);
       return isOpen(d,c);
     }
     unit.ready=d.clock+DATA.round;
@@ -666,12 +658,15 @@ const MECHANISMS = (() => {
     return attempt;
   }
 
-  function escapeBreachStatus(d,unit) {
+  function escapeBreachStatus(d,unit,stalledFor=0) {
     const plan=escapePlan(d,unit);
     if (!plan || plan.gate==null) return plan?.clear ? "clear" : "unknown";
-    if (!r(d).escapeBreaches?.[plan.gate] && !r(d).breachJobs?.[plan.gate] &&
-        d.distance(unit,d.point(plan.gate))>2.15) return "approaching";
-    (r(d).escapeBreaches ??= {})[plan.gate] ??= {started:d.clock,hp:door(d,plan.gate).hp};
+    const job=r(d).breachJobs?.[plan.gate] ?? (stalledFor>=8 ? requestBreach(d,plan.gate) : null);
+    if (!r(d).escapeBreaches?.[plan.gate]) {
+      if (!job) return "approaching";
+      if (d.clock>=job.started+30) return "failed";
+      return "working";
+    }
     return updateBreachWindow(d,plan.gate).failed ? "failed" : "working";
   }
 
@@ -916,6 +911,6 @@ const MECHANISMS = (() => {
 
   return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,doorActivity,
     available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
-    enabled,hit,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
+    enabled,attackTarget,damageDoor,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
     retreatAction,escapeBreachStatus};
 })();
