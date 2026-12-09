@@ -1,0 +1,407 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const root = path.resolve(__dirname, '../minigames/dungeon-keeper');
+const context = vm.createContext({structuredClone,console});
+for (const [,file] of fs.readFileSync(path.join(root,'index.html'),'utf8').matchAll(/<script defer src="([^"?]+)(?:\?[^"]*)?"><\/script>/g)) {
+  if (!['game.js','audio.js'].includes(file)) vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
+}
+const { Dungeon, DATA, MECHANISMS, BATTLE_ANALYSIS } = vm.runInContext('({Dungeon,DATA,MECHANISMS,BATTLE_ANALYSIS})',context);
+assert.deepEqual([...Object.keys(MECHANISMS.doors)],['door','ironDoor','portcullis','stoneGate']);
+assert.equal(Object.keys(MECHANISMS.devices).length,5);
+
+function scene(level=7) {
+  const d=new Dungeon(()=>{},true);
+  const at=(x,y=8)=>d.cell(x,y);
+  d.tiles.fill(0);
+  d.placements=[];
+  d.rooms=[];
+  d.progress.population=6;
+  for(let x=1;x<=18;x++) d.tiles[at(x)]=1;
+  d.vaults=[{cell:at(18),value:70}];
+  d.normalizeRooms();
+  d.attraction=()=>({party:['ranger','rogue','fighter','mage'],level,levelLabel:'Test'});
+  function gate(x,type='stoneGate',open=false) {
+    const cell=at(x);
+    d.tiles[cell]=2;
+    d.mechanisms.doors[cell]={type,open};
+    return cell;
+  }
+  function device(x,type,setup={}) {
+    const cell=at(x);
+    d.placements.push({type,cell});
+    d.mechanisms.devices[cell]={...setup};
+    return cell;
+  }
+  function wire(from,to,action='open',latch=false,join='or') {
+    assert.equal(MECHANISMS.link(d,{from,to,action,latch},join),null);
+  }
+  function begin() {
+    assert.equal(d.startRaid(),undefined);
+    d.pending=[];
+    d.units=[];
+    d.raid.search.tiles=d.tiles.slice();
+    d.clock=10;
+    d.roll=()=>20;
+  }
+  return {d,at,gate,device,wire,begin};
+}
+
+{
+  const {d,gate,device,wire}=scene();
+  const gateA=gate(10);
+  wire(device(12,'lever'),gateA);
+  assert.match(MECHANISMS.validate(d,4),/从入口不能启动/);
+  const gateB=gate(14);
+  wire(device(8,'lever'),gateB);
+  assert.match(MECHANISMS.validate(d,4),/从入口不能启动/);
+}
+{
+  const {d,gate,device,wire}=scene();
+  const slab=gate(13);
+  for(const x of [6,7,8,9,10]) wire(device(x,'plate'),slab,'open',false,'and');
+  assert.match(MECHANISMS.validate(d,4),/人手/);
+}
+{
+  const {d,gate,device,wire}=scene();
+  const slab=gate(10);
+  wire(device(8,'holdLever'),slab);
+  assert.match(MECHANISMS.validate(d,1),/人手/);
+  assert.equal(MECHANISMS.validate(d,2),null);
+}
+{
+  const {d,gate,device,wire,at,begin}=scene();
+  const slab=gate(12);
+  const a=device(7,'plate');
+  const b=device(9,'plate');
+  wire(a,slab,'open',false,'and');
+  wire(b,slab,'open',false,'and');
+  begin();
+  const one=d.spawn('fighter','raiders',a);
+  const two=d.spawn('rogue','raiders',at(8));
+  MECHANISMS.tick(d);
+  assert(!d.doorOpen(slab));
+  Object.assign(two,d.point(b));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab));
+  const passing=d.spawn('ranger','raiders',slab);
+  Object.assign(one,d.point(at(6)));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab),'do not crush an occupant');
+  Object.assign(passing,d.point(at(13)));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab),'stone door cannot cut off the only exit');
+  Object.assign(passing,d.point(at(11)));
+  MECHANISMS.tick(d);
+  assert(!d.doorOpen(slab));
+  assert.equal(d.raid.analysis.triggered,2);
+  const resumed=new Dungeon(()=>{},true,structuredClone(d.snapshot()));
+  assert(!resumed.doorOpen(slab));
+  assert.equal(resumed.mechanisms.links.length,2);
+}
+{
+  const {d,gate,device,wire,at,begin}=scene();
+  const slab=gate(10);
+  const lever=device(8,'holdLever');
+  wire(lever,slab);
+  begin();
+  const holder=d.spawn('ranger','raiders',lever);
+  const guard=d.spawn('goblin','monsters',at(12));
+  assert(MECHANISMS.operate(d,holder,lever));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab));
+  holder.hp=0;
+  MECHANISMS.tick(d);
+  assert(!d.doorOpen(slab));
+  assert.equal(d.route(at(12),at(8),null,d.guardTerrain(),guard),null,'guards cannot phase through stone gates');
+  assert(!MECHANISMS.hit(d,guard,slab,d.unitStats('monsters','goblin')));
+}
+{
+  const {d,gate,device,wire,at,begin}=scene();
+  const slab=gate(11);
+  const lever=device(8,'holdLever');
+  wire(lever,slab);
+  begin();
+  const scout=d.spawn('ranger','raiders',at(10));
+  const helper=d.spawn('fighter','raiders',at(7));
+  d.raid.search.tiles=d.tiles.slice();
+  d.raid.mechanisms.seenDevices[lever]=true;
+  MECHANISMS.mainPartyAction(d,scout,scout,[],.1);
+  assert.equal(d.raid.mechanisms.tasks[helper.id]?.cell,lever);
+  d.clock+=DATA.round;
+  assert(MECHANISMS.mainPartyAction(d,helper,scout,[],.1));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab));
+  Object.assign(scout,d.point(at(12)));
+  d.raid.retreat=true;
+  assert(MECHANISMS.mainPartyAction(d,helper,scout,[],.1),'stay at the lever while a teammate is inside');
+  Object.assign(scout,d.point(at(10)));
+  assert(!MECHANISMS.mainPartyAction(d,helper,scout,[],.1),'release after the last teammate returns');
+}
+{
+  const {d,gate,device,wire,at,begin}=scene();
+  const slab=gate(11);
+  const lever=device(8,'holdLever');
+  wire(lever,slab);
+  begin();
+  d.raid.size=2;
+  d.raid.capacity=15;
+  d.raid.search.tiles.fill(0);
+  d.spawn('ranger','raiders',at(9));
+  d.spawn('fighter','raiders',at(7));
+  const trace=[];
+  for(let i=0;i<3000 && d.raid?.wave===1;i++) {
+    d.step(.05);
+    if (i%20===0 && d.raid?.wave===1) trace.push([d.clock,d.raid.search.goal,d.livingRaiders().map(u=>u.x),
+      d.raid.mechanisms.seenDevices[lever],JSON.stringify(d.raid.mechanisms.tasks),d.doorOpen(slab)]);
+  }
+  assert.equal(d.lastRaid?.escaped,2,'a live 7th-level party must enter, loot and exit the gate with its operator');
+  assert.equal(d.lastRaid?.stolen,15,JSON.stringify({trace:trace.slice(-12),log:d.log.slice(0,15)}));
+}
+{
+  const {d,gate,at,begin}=scene(5);
+  const bars=gate(10,'portcullis');
+  const iron=gate(14,'ironDoor');
+  d.mechanisms.doors[iron].lock='arcane';
+  begin();
+  const shooter=d.spawn('ranger','raiders',at(9));
+  const target=d.spawn('goblin','monsters',at(11));
+  assert(!d.doorOpen(bars) && d.sight(shooter,target) && d.projectilePath(shooter,target));
+  assert.equal(d.coverBonus(shooter,target),5);
+  const mage=d.spawn('mage','raiders',at(13));
+  mage.spellSlots=[4,3,2];
+  assert.equal(MECHANISMS.cross(d,mage,iron),false);
+  assert.equal(MECHANISMS.door(d,iron).suppressUntil,d.clock+600);
+  assert.equal(mage.spellSlots[1],2);
+  d.clock+=DATA.round;
+  assert(MECHANISMS.cross(d,mage,iron));
+}
+{
+  const {d,gate,device,wire,begin}=scene(3);
+  const iron=gate(12,'ironDoor');
+  d.placements.push({type:'needle',cell:iron});
+  const plate=device(8,'plate');
+  wire(plate,iron,'open');
+  wire(plate,iron,'disable');
+  begin();
+  d.spawn('fighter','raiders',plate);
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(iron) && !MECHANISMS.enabled(d,iron),'the door and its attached needle are independent targets');
+}
+{
+  const {d,gate,device,wire,at,begin}=scene(3);
+  const slab=gate(11,'ironDoor',true);
+  const close=device(13,'plate');
+  wire(close,slab,'close',true);
+  assert.equal(MECHANISMS.validate(d,4),null);
+  begin();
+  const survivor=d.spawn('fighter','raiders',close);
+  MECHANISMS.tick(d);
+  assert(!d.doorOpen(slab));
+  d.raid.retreat=true;
+  Object.assign(survivor,d.point(at(12)),{combo:{remaining:1,waiting:false,nextAt:d.clock+60}});
+  d.raid.mechanisms.doorJob={cell:slab,helper:999,spot:at(12),until:d.clock+120};
+  d.roll=()=>1;
+  d.act(survivor,.05,survivor);
+  assert.equal(MECHANISMS.door(d,slab).hp,72,'one survivor cannot chip away at the door alone');
+  d.recoverRaidSurvivors([survivor]);
+  assert.equal(d.raid.mechanisms.escapeBreaches[slab].hp,72,'start the window even with no attack');
+  d.clock+=31;
+  assert(d.recoverRaidSurvivors([survivor]));
+  assert.equal(survivor.hp,0);
+  d.endRaid();
+  assert.equal(d.lastRaid.strandedDeaths,1);
+  assert.equal(d.lastRaid.killed,0);
+  assert.equal(d.lastRaid.earned,0);
+}
+{
+  const {d,gate,at,begin}=scene(3);
+  const iron=gate(11,'ironDoor');
+  d.mechanisms.doors[iron].lock='mundane';
+  begin();
+  const first=d.spawn('fighter','raiders',at(12));
+  d.raid.retreat=true;
+  d.raid.mechanisms.tried[iron]={force:true};
+  d.roll=()=>20;
+  d.dice=()=>8;
+  d.act(first,.05,first);
+  d.act(first,.05,first);
+  assert.equal(MECHANISMS.door(d,iron).hp,72,'wait for the second fighter');
+  const second=d.spawn('fighter','raiders',at(13));
+  d.act(second,.05,first);
+  assert.equal(MECHANISMS.door(d,iron).hp,56,'two fighters each strike in the same volley');
+  assert(first.ready>d.clock && second.ready>d.clock);
+}
+{
+  const {d,gate,device,wire,at,begin}=scene(3);
+  const slab=gate(11);
+  const broken=device(8,'lever');
+  const spare=device(9,'lever');
+  wire(broken,slab);
+  wire(spare,slab);
+  begin();
+  const scout=d.spawn('ranger','raiders',at(10));
+  const helper=d.spawn('fighter','raiders',at(7));
+  d.raid.mechanisms.seenDevices[broken]=d.raid.mechanisms.seenDevices[spare]=true;
+  d.raid.mechanisms.signals[broken].disabled=true;
+  MECHANISMS.mainPartyAction(d,scout,scout,[],.05);
+  assert.equal(d.raid.mechanisms.tasks[helper.id]?.cell,spare,'OR picks the usable alternative');
+}
+for (const [damage,expected] of [[14,'failed'],[15,'working']]) {
+  const {d,gate,at,begin}=scene(3);
+  const iron=gate(11,'ironDoor');
+  d.mechanisms.doors[iron].lock='mundane';
+  begin();
+  const fighter=d.spawn('fighter','raiders',at(12));
+  d.raid.retreat=true;
+  d.roll=()=>20;
+  d.dice=()=>damage;
+  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  assert.equal(MECHANISMS.door(d,iron).hp,72-damage);
+  d.clock+=29.99;
+  assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),'working');
+  d.clock+=.02;
+  assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),expected,damage+' damage after 30 seconds');
+  if (damage===15) {
+    assert.equal(d.raid.mechanisms.escapeBreaches[iron].hp,57,'a successful window starts a fresh 30 seconds');
+    d.clock+=30;
+    assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),'failed','the next window needs another 15 HP');
+  }
+}
+{
+  const {d,gate,at,begin}=scene(3);
+  const iron=gate(11,'ironDoor');
+  d.mechanisms.doors[iron].lock='mundane';
+  for(const x of [10,11,12]) d.tiles[at(x,9)]=1;
+  begin();
+  const fighter=d.spawn('fighter','raiders',at(12));
+  d.raid.retreat=true;
+  assert.equal(MECHANISMS.escapeBreachStatus(d,fighter),'clear','do not gate the outcome on a door that can be bypassed');
+  d.act(fighter,.1,fighter);
+  assert.equal(d.raid.mechanisms.escapeBreaches,undefined);
+}
+{
+  const {d,at,begin}=scene(3);
+  begin();
+  const adventurer=d.spawn('fighter','raiders',at(9));
+  const goblin=d.spawn('goblin','monsters',at(10));
+  BATTLE_ANALYSIS.sample(d);
+  d.hurt(adventurer,3,{source:goblin});
+  Object.assign(adventurer,d.point(at(8)));
+  BATTLE_ANALYSIS.sample(d);
+  BATTLE_ANALYSIS.sample(d);
+  d.hurt(adventurer,999,{trap:'flame'});
+  d.hurt(goblin,999,{source:adventurer});
+  d.endRaid();
+  const report=d.lastAnalysis.waves[0];
+  assert.equal(report.visits[at(9)],1);
+  assert.equal(report.visits[at(8)],1);
+  assert.equal(report.damage[DATA.monsters.goblin.name],3);
+  assert.equal(report.injuries[at(9)],3);
+  assert.equal(report.deaths[at(8)],1);
+  assert.equal(report.guardDown,1);
+  assert(report.damage[DATA.traps.flame.name]<999,'overkill is not damage contribution');
+  assert.equal(d.lastAnalysis.layout[0].tiles.length,27*17);
+}
+{
+  const {d,at,begin}=scene(5);
+  d.scheduleWaves=()=>[4,3];
+  begin();
+  const old=d.spawn('fighter','raiders',at(13));
+  d.settleStranded([old]);
+  assert.equal(d.raid.wave,2);
+  assert.equal(d.lastRaid.trapped,1);
+  assert(d.units.includes(old) && old.awaitingParty && old.hp>0);
+  const entrant=d.activeRaiders()[0];
+  Object.assign(entrant,d.point(at(12)));
+  d.mergeStrandedRaiders();
+  assert(!old.awaitingParty && d.activeRaiders().includes(old));
+  assert(entrant.speech?.door && old.speech?.door);
+  d.settleStranded(d.activeRaiders());
+  assert.equal(d.raid.wave,3);
+  assert.deepEqual([...d.futureWaves()],[]);
+  d.settleStranded(d.livingRaiders());
+  assert(d.units.filter(unit=>unit.faction==='raiders').every(unit=>unit.hp===0));
+  assert(d.raid.strandedDeaths>0 && d.raid.earned===0 && d.raid.killed===0);
+  d.endRaid();
+  assert.equal(d.lastAnalysis.waves.length,3);
+  assert(BATTLE_ANALYSIS.valid(d.lastAnalysis));
+}
+{
+  const {d,at,begin}=scene(3);
+  begin();
+  const mage=d.spawn('mage','raiders',at(8));
+  const enemy=d.spawn('goblin','monsters',at(10));
+  enemy.spellSlots=[3];
+  mage.maxHp=40;
+  mage.hp=40;
+  mage.tempHp=0;
+  d.roll=()=>1;
+  assert(d.castSpell('magic-missile',{caster:enemy,target:mage}).ok);
+  assert.equal(mage.hp,34,'save the reaction for substantial damage');
+  assert(d.effects.filter(effect=>effect.shape==='missile').every(effect=>effect.homingTarget===mage.id));
+  const slots=mage.spellSlots[0];
+  d.clock+=DATA.round+.1;
+  d.roll=sides=>sides;
+  assert(d.castSpell('magic-missile',{caster:enemy,target:mage}).ok);
+  assert.equal(mage.spellSlots[0],slots-1);
+  assert.equal(mage.hp,34,'shield blocks every dart from the cast');
+}
+{
+  const {d,at,begin}=scene(5);
+  begin();
+  const warrior=d.spawn('fighter','raiders',at(8));
+  const priest=d.spawn('cleric','raiders',at(9));
+  const before=d.gold;
+  d.hurt(warrior,999);
+  assert(warrior.corpseAt!=null && d.raid.killed===1);
+  assert(d.tryRevive(priest,d.advancedProfile(priest)));
+  assert.equal(warrior.hp,1);
+  assert.equal(d.raid.killed,0);
+  assert.equal(d.gold,before);
+  assert.equal(priest.diamonds,0);
+}
+{
+  const {d,gate,device,wire,at,begin}=scene(3);
+  const slab=gate(11);
+  const lever=device(8,'holdLever');
+  wire(lever,slab);
+  begin();
+  const scout=d.spawn('ranger','raiders',at(10));
+  const mage=d.spawn('mage','raiders',at(7));
+  d.raid.mechanisms.seenDevices[lever]=true;
+  d.raid.mechanisms.known[slab+':open']=true;
+  MECHANISMS.mainPartyAction(d,scout,scout,[],.05);
+  assert.equal(mage.familiar.job.cell,lever);
+  for(let i=0;i<30;i++) { d.clock+=.05; MECHANISMS.tick(d,.05); }
+  assert(d.doorOpen(slab) && mage.familiar.job.kind==='hold');
+  assert.equal(d.raid.mechanisms.signals[lever].holder,undefined);
+  const trap={cell:at(12),type:'arrows',ready:0};
+  d.trapStates=[trap];
+  delete mage.familiar.job;
+  d.clock+=DATA.round;
+  Object.assign(mage.familiar,d.point(at(11)));
+  assert(MECHANISMS.familiarTrap(d,trap));
+  for(let i=0;i<30;i++) { d.clock+=.05; MECHANISMS.tick(d,.05); d.triggerTraps(); }
+  assert.equal(mage.familiar.hp,0);
+  assert(trap.ready>d.clock);
+}
+{
+  const {d,gate,device,wire,at,begin}=scene(3);
+  const slab=gate(11);
+  const plate=device(8,'plate');
+  wire(plate,slab);
+  begin();
+  const scout=d.spawn('ranger','raiders',at(10));
+  const helper=d.spawn('fighter','raiders',at(7));
+  d.raid.mechanisms.seenDevices[plate]=true;
+  d.raid.mechanisms.known[slab+':open']=true;
+  MECHANISMS.mainPartyAction(d,scout,scout,[],.05);
+  MECHANISMS.mainPartyAction(d,helper,scout,[],.05);
+  MECHANISMS.tick(d);
+  assert.equal(helper.plateWeights,0);
+  assert(d.doorOpen(slab) && d.cellAt(helper.x,helper.y)!==plate);
+}
+console.log('PASS: layouts, heatmaps, stone interlock, variable waves and merge, homing missiles and Shield, Revivify, familiars and weights.');
