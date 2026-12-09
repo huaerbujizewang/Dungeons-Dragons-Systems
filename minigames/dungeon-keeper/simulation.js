@@ -1800,25 +1800,34 @@ class Dungeon {
 
   killRaider(unit) {
     if (!this.downed(unit)) return;
-    this.admitWaitingRaider(unit);
     const lastWords = DATA.raiders[unit.type]?.lines?.death;
     if (lastWords) unit.speech = {text:lastWords,until:this.clock+5,lastWords:true};
-    delete unit.deathSaves;
-    this.raid.killed++;
-    BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,this.cellAt(unit.x,unit.y));
-    this.specialOutcome(unit,false);
+    const bounty = this.recordRaiderDeath(unit);
     const survivors = this.livingRaiders();
     if (survivors.length === 1 && !this.pending.length && !this.units.some(ally => this.downed(ally))) {
       this.speak(survivors[0], "lastSurvivor");
     }
+    this.writeLog(`${DATA.raiders[unit.type].name}死亡，回收 ${bounty} 金币。`, "gain");
+  }
+
+  recordRaiderDeath(unit, stranded = false) {
+    this.admitWaitingRaider(unit);
+    unit.hp = 0;
+    delete unit.deathSaves;
+    if (stranded) {
+      unit.strandedDeath = true;
+      this.raid.strandedDeaths = (this.raid.strandedDeaths ?? 0) + 1;
+    } else this.raid.killed++;
     const bounty = this.unitStats("raiders", unit.type, unit.level).bounty;
     unit.corpseAt = this.clock;
     unit.killBounty = bounty;
     unit.deathRaid = this.raid.number;
     unit.deathCell = this.cellAt(unit.x,unit.y);
+    BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,unit.deathCell);
+    this.specialOutcome(unit,false);
     this.raid.earned += bounty;
     this.gold += bounty;
-    this.writeLog(`${DATA.raiders[unit.type].name}死亡，回收 ${bounty} 金币。`, "gain");
+    return bounty;
   }
 
   onCorpseRevived(corpse, spellId = "revivify") {
@@ -5403,6 +5412,8 @@ class Dungeon {
   }
 
   settleStranded(survivors) {
+    survivors=survivors.filter(unit=>unit.hp>0);
+    if (!survivors.length) return;
     const raid=this.raid;
     raid.withdrawn=true;
     if (this.futureWaves().length) {
@@ -5421,20 +5432,12 @@ class Dungeon {
     }
     const duration=this.doorSay(survivors[0],"lastWave",raid.wave,
       {count:survivors.length,immediate:true,lastWords:true});
-    raid.strandedDeaths=(raid.strandedDeaths ?? 0)+survivors.length;
+    let bounty=0;
     for (const unit of survivors) {
-      this.admitWaitingRaider(unit);
-      unit.hp=0;
-      delete unit.deathSaves;
       unit.loot=[];
-      unit.corpseAt=this.clock;
-      unit.strandedDeath=true;
-      unit.deathRaid=raid.number;
-      unit.deathCell=this.cellAt(unit.x,unit.y);
-      this.specialOutcome(unit,false);
-      BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,unit.deathCell);
+      bounty+=this.recordRaiderDeath(unit,true);
     }
-    this.writeLog(`末波受困：${survivors.length} 名冒险者死亡，不计为守军击杀，不发赏金。`);
+    this.writeLog(`末波受困：${survivors.length} 名冒险者死亡，回收 ${bounty} 金币。`, "gain");
     raid.finishedAt=this.clock+Math.max(.8,duration);
   }
 

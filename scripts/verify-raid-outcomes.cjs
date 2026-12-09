@@ -125,10 +125,12 @@ for (const wake of ['natural20','healing-word','aid','three successes','first ai
 for (const merge of [false,true]) {
   const d = scene([5]);
   const old = d.spawn('fighter','raiders',DATA.entrance);
+  const waitingGold = d.gold;
   d.settleStranded([old]);
   assert.equal(d.raid.wave,2);
   assert.equal(d.lastRaid.trapped,1);
   assert(old.awaitingParty);
+  assert.equal(d.gold,waitingGold,'still-living adventurers do not pay a bounty');
   if (merge) d.mergeStrandedRaiders();
   const gold = d.gold;
   d.hurt(old,999);
@@ -144,15 +146,36 @@ for (const merge of [false,true]) {
 {
   const d = scene();
   const fighter = d.spawn('fighter','raiders',DATA.entrance);
+  const named = d.spawn('lorenzo','raiders',DATA.entrance);
+  const gold = d.gold;
+  const bounty = d.unitStats('raiders',fighter.type,fighter.level).bounty + 950;
+  d.settleStranded([fighter,named]);
+  d.settleStranded([fighter,named]);
+  assert.equal(d.raid.killed,0);
+  assert.equal(d.raid.strandedDeaths,2);
+  assert.equal(d.raid.earned,bounty);
+  assert.equal(d.gold,gold+bounty);
+  tickUntil(d,()=>!d.raid,8);
+  assert.equal(d.lastAnalysis.waves[0].strandedDeaths,2);
+  assert.equal(d.total.strandedDeaths,2);
+  assert.equal(d.total.earned,bounty);
+  assert.equal(d.gold,gold+bounty,'ending the wave does not pay again');
+}
+
+{
+  const d = scene();
+  d.entryProtected = ()=>false;
+  const fighter = d.spawn('fighter','raiders',DATA.entrance);
+  const priest = d.spawn('cleric','raiders',DATA.entrance);
   const gold = d.gold;
   d.settleStranded([fighter]);
+  const bounty = fighter.killBounty;
+  assert(d.tryRevive(priest,d.advancedProfile(priest)));
+  assert.equal(d.raid.strandedDeaths,0);
   assert.equal(d.raid.killed,0);
-  assert.equal(d.raid.strandedDeaths,1);
   assert.equal(d.raid.earned,0);
+  assert.equal(d.raid.revivedBounty,bounty);
   assert.equal(d.gold,gold);
-  tickUntil(d,()=>!d.raid,8);
-  assert.equal(d.lastAnalysis.waves[0].strandedDeaths,1);
-  assert.equal(d.total.strandedDeaths,1);
 }
 
 {
