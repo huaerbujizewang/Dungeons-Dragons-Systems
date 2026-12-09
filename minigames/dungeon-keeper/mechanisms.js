@@ -574,6 +574,11 @@ const MECHANISMS = (() => {
       value.manual=value.open=true;
       return true;
     }
+    if (raider && !d.raid.retreat && d.raid.boss==null && d.raid.killed>0 &&
+        !d.pending.length && !d.units.some(ally=>d.downed(ally)) && d.activeRaiders().length===1) {
+      d.retreat("同伴全部阵亡，最后的冒险者放弃撬门硬闯，直接撤离。","retreat",unit);
+      return false;
+    }
     if (r(d).breachJobs?.[c]) return false;
     if (!ready(d,unit)) return false;
     const stats=d.advancedProfile(unit);
@@ -740,8 +745,14 @@ const MECHANISMS = (() => {
       const latched=controlled.length && controlled.every(rule=>state.latched[stateKey(rule.to,rule.action)+":"+rule.from]);
       const hit=unit.lastHurtAt>=(hold[1].heldAt ?? d.clock);
       const anyFreePartner=others.some(other=>!Object.values(state.signals).some(signal=>signal.holder===other.id));
+      const allLost=!others.length && !d.pending.length && !d.units.some(ally=>d.downed(ally)) && d.raid.killed>0;
       if (hit || threatened || latched || !others.length || !anyFreePartner ||
           !holdsPassage(Number(hold[0])) || d.raid.retreat && free(Number(hold[0]))) {
+        if (allLost && d.raid.boss==null) {
+          delete hold[1].holder;
+          d.retreat("同伴全部阵亡，门外留守的冒险者放弃进入，转身撤离。","retreat",unit);
+          return true;
+        }
         if (hit || threatened) d.doorSay(unit,"letGo",hold[0],hit ? {} : {allowed:[2]});
         else if (d.raid.retreat && others.length) d.doorSay(unit,"returned",hold[0]);
         delete hold[1].holder;
@@ -784,10 +795,20 @@ const MECHANISMS = (() => {
       const aside=d.adjacent(here).find(c=>c!==doorJob.cell && WORLD.walkable(tiles[c]) &&
         !unit.knownTraps?.includes(c) && !d.livingRaiders().some(ally=>d.cellAt(ally.x,ally.y)===c));
       if (aside!=null && d.walk(unit,aside,dt)) return true;
+    } else if (doorJob && doorJob.helper!==unit.id && !threatened &&
+        d.distance(unit,d.point(doorJob.spot))<=1.15 && d.sight(unit,d.point(doorJob.cell),true)) {
+      unit.step=null;
+      return true;
     }
     if (state.tasks[unit.id] && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
       delete state.tasks[unit.id];
     } else if (state.tasks[unit.id]) {
+      if (!others.length && !d.pending.length && !d.units.some(ally=>d.downed(ally)) &&
+          d.raid.killed>0 && d.raid.boss==null) {
+        delete state.tasks[unit.id];
+        d.retreat("同伴全部阵亡，门外留守的冒险者放弃进入，转身撤离。","retreat",unit);
+        return true;
+      }
       if (task.type==="plate") {
         const signal=state.signals[task.cell];
         if (d.advancedRaid() && unit.plateWeights>0 && ready(d,unit) &&
