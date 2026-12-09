@@ -50,6 +50,33 @@ function scene(level=7) {
 }
 
 {
+  const {d,at,gate,device,wire,begin}=scene(5);
+  const slab=gate(11);
+  const holdingLever=device(8,'holdLever');
+  wire(holdingLever,slab);
+  const spareGate=gate(15,'ironDoor');
+  const spareLever=device(6,'lever');
+  wire(spareLever,spareGate);
+  begin();
+  const holder=d.spawn('fighter','raiders',holdingLever);
+  const front=d.spawn('paladin','raiders',at(12));
+  const rear=d.spawn('rogue','raiders',at(9));
+  assert(MECHANISMS.operate(d,holder,holdingLever));
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(slab));
+  const battle=at(12);
+  assert(MECHANISMS.mainPartyAction(d,holder,front,[],.05,battle),'the active holder keeps the passage open');
+  assert.equal(d.raid.mechanisms.signals[holdingLever].holder,holder.id);
+
+  const state=d.raid.mechanisms;
+  state.tasks[rear.id]={cell:spareLever,gate:spareGate,type:'lever',until:d.clock+30};
+  state.doorJob={cell:spareGate,helper:rear.id,spot:at(14),until:d.clock+2};
+  assert(!MECHANISMS.mainPartyAction(d,rear,front,[],.05,battle),'rear raider drops unrelated jobs to reinforce');
+  assert.equal(state.tasks[rear.id],undefined);
+  assert.equal(state.doorJob,undefined);
+}
+
+{
   const {d,at,gate,device,begin}=scene(3);
   const iron=gate(11,'ironDoor');
   const lever=device(8,'holdLever');

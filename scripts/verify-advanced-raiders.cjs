@@ -208,7 +208,46 @@ for (const [level,roll,result] of [[3,3,'broken'],[3,4,'cross'],[7,10,'cross'],[
   assert(!d.raid.retreat,'retry before ordering a retreat');
 }
 
-console.log('PASS: per-wave AI gate, scouting, trap rush, spell memory, first aid and stalled-route recovery.');
+for (const level of [2,5]) {
+  const {d}=scene('arrows');
+  const at=(x,y)=>d.cell(x,y);
+  d.raid.level=level;
+  d.raid.size=4;
+  d.trapStates=[];
+  d.units=[];
+  d.tiles.fill(0);
+  for (let x=1;x<=10;x++) d.tiles[at(x,8)]=1;
+  for (let y=9;y<=12;y++) d.tiles[at(10,y)]=1;
+  for (let y=11;y<=14;y++) for (let x=9;x<=13;x++) d.tiles[at(x,y)]=1;
+  d.tiles[at(8,8)]=2;
+  d.raid.mechanisms.doors[at(8,8)]={open:true,manual:true,hp:18};
+  d.raid.search={tiles:d.tiles.slice(),checked:[],vaults:[],drops:[],goal:at(10,12),planAt:Infinity};
+  d.roll=sides=>Math.ceil(sides/2);
+  const paladin=d.spawn('paladin','raiders',at(10,11));
+  const followers=[d.spawn('cleric','raiders',at(7,8)),d.spawn('fighter','raiders',at(6,8)),
+    d.spawn('ranger','raiders',at(5,8))];
+  paladin.hp=paladin.maxHp=300;
+  const guard=d.spawn('goblin','monsters',at(11,11));
+  guard.hp=guard.maxHp=300;
+  guard.battleOrder={kind:'hold'};
+  const strikes=new Set();
+  const attack=d.attack.bind(d),cast=d.castSpell.bind(d);
+  d.attack=(unit,enemy,...args)=>{
+    if (enemy===guard) strikes.add(unit.id);
+    return attack(unit,enemy,...args);
+  };
+  d.castSpell=(id,args)=>{
+    const result=cast(id,args);
+    if (result.ok && args.target===guard) strikes.add(args.caster?.id);
+    return result;
+  };
+  assert(followers.every(unit=>!d.sight(unit,guard)),'the rear rank starts behind the corner');
+  for (let i=0;i<560 && d.raid && !followers.every(unit=>strikes.has(unit.id));i++) d.step(.05);
+  assert(followers.every(unit=>unit.x>9 && strikes.has(unit.id)),
+    'everyone rounds the corner and joins the fight, level '+level+'; '+JSON.stringify(d.units.map(u=>[u.type,u.x,u.y,u.target])));
+}
+
+console.log('PASS: per-wave AI gate, scouting, trap rush, spell memory, first aid, stalled-route recovery and combat reinforcements.');
 
 if (process.argv[2]) {
   const save=JSON.parse(fs.readFileSync(process.argv[2],'utf8').replace(/^\uFEFF/,''));

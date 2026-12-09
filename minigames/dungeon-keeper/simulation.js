@@ -2136,6 +2136,28 @@ class Dungeon {
     return warning;
   }
 
+  reportRaiderFight(ally,enemy) {
+    if (ally.faction!=="raiders" || ally.hp<=0 || enemy?.faction!=="monsters" || enemy.hp<=0) return;
+    ally.fightReport={id:enemy.id,x:enemy.x,y:enemy.y,wave:this.raid.number,until:this.clock+DATA.round+1};
+  }
+
+  raiderReinforcement(unit) {
+    let contact, distance=Infinity;
+    for (const ally of this.units) {
+      const report=ally.fightReport;
+      if (!report || ally===unit || ally.faction!=="raiders" || ally.hp<=0 || ally.awaitingParty || ally.fleeing ||
+          report?.wave!==this.raid.number || report.until<=this.clock ||
+          !this.units.some(enemy=>enemy.id===report.id && enemy.hp>0)) continue;
+      const front=this.cellAt(ally.x,ally.y);
+      if (!WORLD.walkable(this.raid.search.tiles[front])) continue;
+      const score=this.distance(unit,ally);
+      if (contact && score>=distance) continue;
+      contact={...report,front};
+      distance=score;
+    }
+    return contact;
+  }
+
   relaySites() {
     return this.placements.filter(entry => entry.type === "relay" && !this.raid?.disabledRelays?.includes(entry.cell) &&
       MECHANISMS.enabled(this,entry.cell))
@@ -3864,7 +3886,8 @@ class Dungeon {
     let stats = BOSS_COMBAT.form(this,unit,this.unitStats(unit.faction, unit.type, unit.level));
     const raider = unit.faction === "raiders";
     const advanced = raider && this.advancedRaid();
-    if (raider && this.tryRevive(unit,stats,dt)) return;
+    const reinforcement=raider && !this.raid.retreat && !unit.fleeing ? this.raiderReinforcement(unit) : null;
+    if (raider && this.tryRevive(unit,stats,reinforcement ? 0 : dt)) return;
     if (!raider && unit.orders?.wait && !unit.released) return;
     if (!raider && this.raid.mechanisms && Object.values(this.raid.mechanisms.signals).some(signal=>signal.holder===unit.id) &&
         unit.battleOrder?.kind!=="move") return;
@@ -3884,7 +3907,8 @@ class Dungeon {
     const orderedPosition = order?.kind === "move" ? order.target : null;
     const orderedHold = order?.kind === "hold" || orderedPosition != null;
     const retreating = raider && (this.raid.retreat || unit.fleeing);
-    if (raider && !this.raid.withdrawn && !this.raid.fearRetreat && !unit.fleeing && this.firstAidAction(unit,dt)) return;
+    if (raider && !reinforcement && !this.raid.withdrawn && !this.raid.fearRetreat &&
+        !unit.fleeing && this.firstAidAction(unit,dt)) return;
     if (retreating && this.raid.boss != null && !this.raid.withdrawn && !unit.vaultProof &&
         this.distance(unit,this.point(DATA.entrance)) < 1.5) {
       const carrier = this.livingRaiders().find(ally=>ally.vaultProof);
@@ -3916,7 +3940,9 @@ class Dungeon {
       this.noticeTraps(unit, stats);
     }
     let threats = this.visibleEnemies(unit, stats);
-    if (raider && MECHANISMS.mainPartyAction(this,unit,leader,threats,dt)) return;
+    const closeThreat=raider && !retreating && threats.find(entry=>entry.distance<=1.65);
+    if (closeThreat) this.reportRaiderFight(unit,closeThreat.enemy);
+    if (raider && MECHANISMS.mainPartyAction(this,unit,leader,threats,dt,reinforcement?.front)) return;
     const fireBreath = !raider && stats.powers?.find(isDragonBreath);
     const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
     const source = fear && this.units.find(other=>other.id===fear.source);
@@ -3951,8 +3977,9 @@ class Dungeon {
     let usedRaiderAction = false;
     if (raider) this.trySupport(unit, stats, threats);
     if (advanced && !retreating) {
-      if (this.advancedSupportMove(unit,stats,threats,dt) || this.advancedRushAction(unit,threats,dt) ||
-          this.advancedDeviceCover(unit,stats,threats,dt)) return;
+      if (this.advancedSupportMove(unit,stats,threats,dt) ||
+          !reinforcement && (this.advancedRushAction(unit,threats,dt) ||
+          this.advancedDeviceCover(unit,stats,threats,dt))) return;
     }
     if (raider && !retreating) {
       if (stats.rage && threats.some(threat => threat.distance <= 2.1)) this.startRage(unit);
@@ -3963,6 +3990,7 @@ class Dungeon {
           (advanced ? this.advancedSpells(unit,stats,threats) : !stats.mainline && this.tryRaiderSpell(unit,stats,threats)) ||
           this.tryRelayShot(unit,stats,threats) || this.trySorcererDoor(unit,stats,threats);
       }
+      if (usedRaiderAction && threats.length) this.reportRaiderFight(unit,this.chooseTarget(unit,threats,true)?.enemy);
     }
     if (!order && stats.stealth && this.tryNimbleEscape(unit, stats, threats, dt)) return;
     const finishTarget = raider || order ? null : this.finishTargets.get(unit);
@@ -4000,7 +4028,8 @@ class Dungeon {
     const inReach = this.chooseTarget(unit, reachable, ranged);
     const personal = inReach || this.chooseTarget(unit, threats, false);
     const seen = personal || this.chooseTarget(unit,breathThreats,false);
-    const remembered = finishing && !seen ? finishTarget : this.combatContact(unit, stats, seen);
+    const remembered = finishing && !seen ? finishTarget :
+      !seen && reinforcement ? reinforcement : this.combatContact(unit,stats,seen);
     const contact = retreating ? null : focus || remembered;
     unit.target = personal?.enemy.id ?? contact?.id ?? null;
     if (fireBreath && !orderedHold && !finishing && !inReach && !unit.combo && !usedAbility) {
@@ -4020,6 +4049,8 @@ class Dungeon {
       if (!inReach) delete unit.combo;
       else {
         this.raid.engaged = true;
+        if (raider && !retreating) this.reportRaiderFight(unit,inReach.enemy);
+        else if (!raider && !finishing) this.reportRaiderFight(inReach.enemy,unit);
         if (!unit.combo) {
           const extraAttack = !stats.spell && SPELL_RUNTIME.has(this,unit,"haste") ? 1 : 0;
           const surge = unit.surge && inReach.enemy.hp > stats.dice[2] + stats.dice[1];
@@ -4050,7 +4081,7 @@ class Dungeon {
       if (!this.walk(unit, DATA.entrance, dt) && this.raid.exitGoal!=null) this.walk(unit,this.raid.exitGoal,dt);
       return;
     }
-    if (raider && !advanced && this.prioritizeLoot(unit,leader,threats,dt)) return;
+    if (raider && !advanced && !contact && this.prioritizeLoot(unit,leader,threats,dt)) return;
     if (!raider && !order && !inReach && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
     if (inReach && (!focus || inReach.enemy === focus)) {
       const breath = advanced && threats.find(({enemy})=> {
@@ -4066,16 +4097,14 @@ class Dungeon {
       return;
     }
 
-    // A support unit stays with a frontliner unless a threat reaches its own position.
     const support = stats.heal && leader && leader !== unit && DATA.raiders[leader.type].range <= 5;
-    if (contact && (finishing || focus || unit.orders?.station == null) && (!support || (personal && personal.distance < 2.3))) {
+    if (contact && (finishing || focus || unit.orders?.station == null)) {
       const target = focus || personal?.enemy;
       if (!ranged && target && this.approachMelee(unit,target,reach,dt)) return;
       const knownContact = this.cellAt(contact.x, contact.y);
-      if (this.approachingDoor(unit, knownContact) && this.walk(unit, knownContact, dt)) {
-        // Hold the approach while the front unit fights or clears the doorway.
-        return;
-      }
+      if (!raider && this.approachingDoor(unit,knownContact) && this.walk(unit,knownContact,dt)) return;
+      if (reinforcement && !personal && this.cellAt(unit.x,unit.y)!==reinforcement.front &&
+          this.walk(unit,reinforcement.front,dt)) return;
       const position = this.combatPosition(unit, stats, contact, threats, "engage");
       if (this.walk(unit, position ?? knownContact, dt)) return;
       if (Number.isInteger(position) && this.distance(unit, this.point(position)) <= 0.08) return;

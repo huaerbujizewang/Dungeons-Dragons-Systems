@@ -459,7 +459,7 @@ const MECHANISMS = (() => {
     return (r(d).breachJobs ??= {})[c] ??= {started:d.clock,hp:door(d,c).hp};
   }
 
-  function teamBreachAction(d,unit,dt) {
+  function teamBreachAction(d,unit,dt,requiredGate) {
     const state=r(d);
     if (!state.breachJobs) return false;
     const here=d.cellAt(unit.x,unit.y);
@@ -470,6 +470,7 @@ const MECHANISMS = (() => {
     for (const [key,job] of Object.entries(state.breachJobs)) {
       const c=Number(key);
       if (isOpen(d,c)) { delete state.breachJobs[c]; continue; }
+      if (requiredGate!==undefined && requiredGate!==c) continue;
       if (d.raid.retreat && exit!==c) continue;
       if (d.raid.retreat && updateBreachWindow(d,c)?.failed) continue;
       const path=routeTo(unit,c);
@@ -688,7 +689,7 @@ const MECHANISMS = (() => {
     return true;
   }
 
-  function mainPartyAction(d,unit,leader,threats,dt) {
+  function mainPartyAction(d,unit,leader,threats,dt,fightFront) {
     const state=r(d);
     if (!state || !able(d,unit)) return false;
     const hold=Object.entries(state.signals).find(([,signal])=>signal.holder===unit.id);
@@ -697,18 +698,51 @@ const MECHANISMS = (() => {
     const path=(candidate,to,exclude=null)=>d.route(d.cellAt(candidate.x,candidate.y),to,null,tiles,candidate,exclude);
     const others=d.activeRaiders().filter(other=>other!==unit);
     const free = c => others.every(other=>path(other,DATA.entrance,next=>inputs(d,next,"open").some(link=>link.from===c)));
+    const reinforcing=fightFront!=null;
+    const holdsPassage=cell=>d.mechanisms.links.some(rule=>{
+      if (rule.from!==cell || rule.action!=="open" || !requiresHolder(d,rule) || door(d,rule.to)?.broken) return false;
+      const key=stateKey(rule.to,"open");
+      return d.mechanisms.joins[key]==="and" || !inputs(d,rule.to,"open").some(other=>
+        other.from!==cell && (state.signals[other.from]?.on || state.latched[key+":"+other.from]));
+    });
     if (hold) {
       const controlled=d.mechanisms.links.filter(link=>link.from===Number(hold[0]));
       const latched=controlled.length && controlled.every(rule=>state.latched[stateKey(rule.to,rule.action)+":"+rule.from]);
       const hit=unit.lastHurtAt>=(hold[1].heldAt ?? d.clock);
-      if (hit || threatened || latched || !others.length || d.raid.retreat && free(Number(hold[0]))) {
+      if (hit || threatened || latched || !others.length ||
+          reinforcing && !holdsPassage(Number(hold[0])) || d.raid.retreat && free(Number(hold[0]))) {
         if (hit || threatened) d.doorSay(unit,"letGo",hold[0],hit ? {} : {allowed:[2]});
         else if (d.raid.retreat && others.length) d.doorSay(unit,"returned",hold[0]);
         delete hold[1].holder;
       }
       else return true;
     }
-    const doorJob=d.raid.retreat ? null : state.doorJob;
+    let requiredGate;
+    const task=state.tasks[unit.id];
+    if (reinforcing) {
+      if (threatened) {
+        delete state.tasks[unit.id];
+        if (state.doorJob?.helper===unit.id) delete state.doorJob;
+        return false;
+      }
+      const plate=task?.type==="plate" && task.cell===here && state.signals[here];
+      if (plate?.on && !plate.weight && holdsPassage(here) &&
+          !others.some(ally=>matches(ally,trigger(d,here).faction) && d.cellAt(ally.x,ally.y)===here)) return true;
+      const motion=d.stateFor(unit);
+      let approach=motion.reinforcementRoute;
+      if (!approach || approach.from!==here || approach.to!==fightFront || approach.until<=d.clock ||
+          approach.gate!=null && isOpen(d,approach.gate)) {
+        const closed=c=>door(d,c) && !isOpen(d,c);
+        // Check whether a closed gate is the only known route before diverting anyone.
+        const route=path(unit,fightFront,closed) ? null : d.route(here,fightFront,null,tiles);
+        approach=motion.reinforcementRoute={from:here,to:fightFront,until:d.clock+.3,gate:route?.find(closed) ?? null};
+      }
+      requiredGate=approach.gate;
+      if (task && task.gate!==requiredGate) delete state.tasks[unit.id];
+      if (state.doorJob?.helper===unit.id && state.doorJob.cell!==requiredGate) delete state.doorJob;
+      if (requiredGate==null) return false;
+    }
+    const doorJob=d.raid.retreat || reinforcing && state.doorJob?.cell!==requiredGate ? null : state.doorJob;
     if (doorJob && (isOpen(d,doorJob.cell) || doorJob.until<=d.clock ||
         threatened && doorJob.helper===unit.id)) delete state.doorJob;
     else if (doorJob && doorJob.helper===unit.id && !threatened) {
@@ -720,10 +754,9 @@ const MECHANISMS = (() => {
         !unit.knownTraps?.includes(c) && !d.livingRaiders().some(ally=>d.cellAt(ally.x,ally.y)===c));
       if (aside!=null && d.walk(unit,aside,dt)) return true;
     }
-    const task=state.tasks[unit.id];
-    if (task && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
+    if (state.tasks[unit.id] && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
       delete state.tasks[unit.id];
-    } else if (task) {
+    } else if (state.tasks[unit.id]) {
       if (task.type==="plate") {
         const signal=state.signals[task.cell];
         if (d.advancedRaid() && unit.plateWeights>0 && ready(d,unit) &&
@@ -748,6 +781,7 @@ const MECHANISMS = (() => {
       const party=[unit,...others].filter(ally=>able(d,ally) && d.distance(unit,ally)<=7);
       for (const text of Object.keys(state.doors)) {
         const gate=Number(text);
+        if (reinforcing && gate!==requiredGate) continue;
         if (isOpen(d,gate) || isHidden(d,gate) || !tiles[gate] || d.distance(unit,d.point(gate))>5 ||
             !d.adjacent(gate).some(c=>path(unit,c))) continue;
         if (profile(d,gate).solid) {
@@ -796,7 +830,7 @@ const MECHANISMS = (() => {
         }
       }
     }
-    if (!state.tasks[unit.id] && teamBreachAction(d,unit,dt)) return true;
+    if (!state.tasks[unit.id] && teamBreachAction(d,unit,dt,requiredGate)) return true;
     if (!d.advancedRaid() && ready(d,unit) && d.advancedSkill(d.advancedProfile(unit),"tools").rank>0) {
       const plate=Object.keys(state.seenDevices).map(Number).find(c=>trigger(d,c)?.type==="plate" &&
         d.distance(unit,d.point(c))<=1.06 && !state.signals[c].disarmTried && !state.signals[c].on &&
