@@ -24,6 +24,7 @@
   let linkPick = null;
   let linkDraft = null;
   let battleOrderPick = null;
+  let boxAttackPick = false;
   let patrolPick = false;
   let patrolEdit = null;
   let patrolPreview = null;
@@ -862,6 +863,9 @@
     if (boss != null) setText("expedition-title",MAINLINE.chapters[boss].name);
     el("pause").disabled = !raid;
     setText("pause", paused ? "继续" : "暂停");
+    if (!raid) boxAttackPick = false;
+    el("box-attack").hidden = !raid;
+    el("box-attack").setAttribute("aria-pressed", Boolean(boxAttackPick || battleOrderPick === "focus"));
     el("undo").disabled = Boolean(raid) || (patrolEdit ? !patrolEdit.points.length : !history.length);
     refreshBuildTabs();
     el("inspect-clear").hidden = !selection;
@@ -1649,9 +1653,43 @@
       root.replaceChildren(hint);
       return;
     }
-    const { group, key, id, cell } = selection;
+    const { group, key, id, ids, cell } = selection;
     const placement = dungeon.placements.find(entry => entry.cell === cell);
     const unit = id ? dungeon.units.find(unit => unit.id === id) : null;
+    if (group === "monsters" && ids?.length) {
+      const guards = selectedGuards();
+      if (!guards.length) { selection = null; refreshInspector(); return; }
+      if (guards.length === 1) {
+        selection = { group: "monsters", key: guards[0].type, id: guards[0].id };
+        refreshInspector();
+        return;
+      }
+      const body = document.createElement("div");
+      body.className = "inspect-body";
+      body.style.setProperty("--item", "#d9c293");
+      const title = document.createElement("h3");
+      title.textContent = `已框选 ${guards.length} 名守军`;
+      const hint = document.createElement("p");
+      hint.className = "empty";
+      hint.textContent = "左键拖框冒险者、点「集火/移动」或直接右键目标，可集体下令。";
+      const list = document.createElement("div");
+      list.className = "inspect-actions";
+      const orderNames = { move: "移动", focus: "集火", hold: "坚守" };
+      for (const guard of guards) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const tag = orderNames[guard.battleOrder?.kind] ?? "自动";
+        btn.textContent = `${DATA.monsters[guard.type].name} (${guard.hp}/${guard.maxHp}) · ${tag}`;
+        btn.onclick = () => {
+          selection = { group: "monsters", key: guard.type, id: guard.id };
+          refreshInspector();
+        };
+        list.append(btn);
+      }
+      body.append(title, hint, list);
+      root.replaceChildren(body);
+      return;
+    }
     if (group==="familiar") {
       if (unit?.familiar) familiarInspector(root,unit);
       else { selection=null; refreshInspector(); }
@@ -1845,6 +1883,7 @@
     floorView = 0;
     orderPick = null;
     battleOrderPick = null;
+    boxAttackPick = false;
     keyCell = DATA.entrance;
     buildTab = dungeon.openingDay ? "intro" : "monsters";
     patrolPick = false;
@@ -1884,36 +1923,89 @@
     return null;
   }
 
+  function selectedGuards() {
+    if (!dungeon.raid || selection?.group !== "monsters") return [];
+    const ids = selection.ids ?? (selection.id != null ? [selection.id] : []);
+    return ids.map(id => dungeon.units.find(unit => unit.id === id && unit.hp > 0)).filter(Boolean);
+  }
+
   function selectedGuard() {
-    return dungeon.raid && selection?.group === "monsters" &&
-      dungeon.units.find(unit=>unit.id === selection.id && unit.hp > 0);
+    return selectedGuards()[0] ?? null;
+  }
+
+  function unitsInBox(faction, start, end) {
+    const left = Math.min(start.x, end.x);
+    const right = Math.max(start.x, end.x);
+    const top = Math.min(start.y, end.y);
+    const bottom = Math.max(start.y, end.y);
+    return dungeon.units.filter(unit => {
+      if (unit.faction !== faction || unit.hp <= 0 || WORLD.rowFloor(unit.y) !== floorView) return false;
+      const span = dungeon.unitSpan(DATA.groups[unit.faction][unit.type]);
+      return unit.x + span - 0.65 >= left && unit.x - 0.35 <= right &&
+        unit.y + span - 0.65 >= top && unit.y - 0.35 <= bottom;
+    });
   }
 
   function refreshBattleOrders() {
-    const guard = selectedGuard();
-    el("battle-orders").hidden = !guard;
-    if (!guard) {
+    const guards = selectedGuards();
+    const guard = guards[0] ?? null;
+    el("battle-orders").hidden = !guards.length;
+    if (!dungeon.raid) boxAttackPick = false;
+    if (!guards.length) {
       battleOrderPick = null;
+      if (el("box-attack")) el("box-attack").setAttribute("aria-pressed", Boolean(boxAttackPick));
       return;
     }
     const labels = {move:"移动，到达后守住目标格",focus:"集火",hold:"原地坚守",auto:"自动战斗"};
-    setText("battle-order-status",battleOrderPick === "move" ? "点击目标格，Esc 取消。" :
-      battleOrderPick === "focus" ? "点击要集火的冒险者，Esc 取消。" :
+    setText("battle-order-status",
+      battleOrderPick === "move" ? "点击目标格，Esc 取消。" :
+      battleOrderPick === "focus" ? "点击或拖框要集火的冒险者，Esc 取消。" :
+      guards.length > 1 ? `已框选 ${guards.length} 名守军 · 可拖框/点击「集火」或右键目标` :
         labels[guard.battleOrder?.kind ?? "auto"]);
     for (const button of el("battle-orders").querySelectorAll("[data-battle-order]")) {
-      button.setAttribute("aria-pressed",button.dataset.battleOrder === (battleOrderPick ?? guard.battleOrder?.kind ?? "auto"));
+      const pressed = guards.length === 1 ? (battleOrderPick ?? guard.battleOrder?.kind ?? "auto") : battleOrderPick;
+      button.setAttribute("aria-pressed", button.dataset.battleOrder === pressed);
     }
+    if (el("box-attack")) el("box-attack").setAttribute("aria-pressed", Boolean(boxAttackPick || battleOrderPick === "focus"));
   }
 
   function issueBattleOrder(kind, target = null) {
-    const guard = selectedGuard();
-    if (!guard) return;
-    const error = dungeon.commandGuard(guard.id,kind,target);
-    if (error) { message(error); return; }
+    const guards = selectedGuards();
+    if (!guards.length) return;
+    let ok = 0;
+    let lastError = null;
+    for (const guard of guards) {
+      const error = dungeon.commandGuard(guard.id, kind, target);
+      if (!error) ok++;
+      else lastError = error;
+    }
+    if (!ok) { message(lastError); return; }
     battleOrderPick = null;
+    boxAttackPick = false;
     refreshBattleOrders();
+    refreshInspector();
     autoSave();
     audio.play("confirm");
+  }
+
+  function issueBoxFocus(guards, enemies) {
+    if (!guards.length || !enemies.length) return;
+    let ok = 0;
+    let lastError = null;
+    for (const guard of guards) {
+      const target = enemies.slice().sort((a, b) => dungeon.distance(guard, a) - dungeon.distance(guard, b))[0];
+      const error = dungeon.commandGuard(guard.id, "focus", target.id);
+      if (!error) ok++;
+      else lastError = error;
+    }
+    if (!ok) { message(lastError); return; }
+    battleOrderPick = null;
+    boxAttackPick = false;
+    refreshBattleOrders();
+    refreshInspector();
+    autoSave();
+    audio.play("confirm");
+    message(`已下令 ${ok} 名守军攻击框选目标。`);
   }
 
   function unitAtPointer(cell, point) {
@@ -1989,7 +2081,15 @@
       unit.familiar.job && dungeon.distance(unit.familiar,worldPoint)<.2);
     const clicked = petOwner ? null : unitAtPointer(cell,worldPoint);
     if (petOwner) selection={group:"familiar",id:petOwner.id};
-    else if (clicked) selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
+    else if (clicked) {
+      selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
+      if (boxAttackPick && clicked.faction === "monsters" && clicked.hp > 0) {
+        battleOrderPick = "focus";
+        message("已选中守军，请点击或拖框要攻击的冒险者。");
+      } else if (boxAttackPick && clicked.faction === "raiders") {
+        boxAttackPick = false;
+      }
+    }
     else if (dungeon.tiles[cell] === 2 && !MECHANISMS.isHidden(dungeon,cell)) {
       selection = {group:"buildings",key:MECHANISMS.installed(dungeon,cell).type,cell};
     } else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay" || MECHANISMS.devices[entry.type])) {
@@ -2471,7 +2571,8 @@
         ctx.restore();
       }
       if (dungeon.carried(unit)) tileLabel(x, y - 0.68, "◆", "#ffca82");
-      if (selection?.group!=="familiar" && selection?.id===unit.id)
+      if (selection?.group!=="familiar" &&
+          (selection?.id===unit.id || (selection?.group==="monsters" && selection?.ids?.includes(unit.id))))
         circle(x+offset, y+offset, (span>1 ? .31*span : radius) + 0.14, null, "#fff0bf", 0.055);
     }
   }
@@ -2522,19 +2623,34 @@
   }
 
   function drawBattleOrder() {
-    const guard = selectedGuard();
-    const order = guard?.battleOrder;
-    if (!order) return;
-    const enemy = order.kind === "focus" && dungeon.units.find(unit=>unit.id === order.target && unit.hp > 0);
-    const point = order.kind === "move" ? dungeon.point(order.target) : enemy;
-    if (!point || WORLD.rowFloor(point.y) !== floorView) return;
-    const size = order.kind === "move" ? dungeon.unitSpan(DATA.monsters[guard.type]) : 1;
-    ctx.save();
-    ctx.strokeStyle = enemy ? "#ef9e86" : "#93e9ce";
-    ctx.lineWidth = .055;
-    ctx.setLineDash([.13,.11]);
-    ctx.strokeRect(point.x-.46,point.y-.46,size-.08,size-.08);
-    ctx.restore();
+    for (const guard of selectedGuards()) {
+      const order = guard.battleOrder;
+      if (!order) continue;
+      const enemy = order.kind === "focus" && dungeon.units.find(unit=>unit.id === order.target && unit.hp > 0);
+      const point = order.kind === "move" ? dungeon.point(order.target) : enemy;
+      if (!point || WORLD.rowFloor(point.y) !== floorView) continue;
+      const size = order.kind === "move" ? dungeon.unitSpan(DATA.monsters[guard.type]) : 1;
+      ctx.save();
+      ctx.strokeStyle = enemy ? "#ef9e86" : "#93e9ce";
+      ctx.lineWidth = .055;
+      ctx.setLineDash([.13,.11]);
+      ctx.strokeRect(point.x-.46,point.y-.46,size-.08,size-.08);
+      ctx.restore();
+    }
+    if (press?.boxing && press.boxStart && press.boxEnd &&
+        WORLD.rowFloor(press.boxStart.y) === floorView) {
+      const left = Math.min(press.boxStart.x, press.boxEnd.x);
+      const top = Math.min(press.boxStart.y, press.boxEnd.y);
+      const width = Math.abs(press.boxEnd.x - press.boxStart.x);
+      const height = Math.abs(press.boxEnd.y - press.boxStart.y);
+      ctx.save();
+      ctx.fillStyle = battleOrderPick === "focus" ? "#ef9e8628" : "#8be4b526";
+      ctx.strokeStyle = battleOrderPick === "focus" ? "#ef9e86" : "#a8f0c8";
+      ctx.lineWidth = 0.055;
+      ctx.fillRect(left, top, width, height);
+      ctx.strokeRect(left, top, width, height);
+      ctx.restore();
+    }
   }
 
   function drawProjectiles() {
@@ -3022,6 +3138,8 @@
     const entry = !dungeon.raid && !patrolEdit && !patrolPick && !orderPick && linkPick==null &&
       tool?.key !== "hoard" && movable(dungeon.cellAt(point.x, point.y));
     const state = { pointer: event.pointerId, entry, x: event.clientX, y: event.clientY,
+      boxStart: dungeon.raid && !orderPick && !anyDialogOpen() ? point : null,
+      boxEnd: point, boxing: false,
       cancelled: false, drag: false, timer: null, offsetX: 0, offsetY: 0 };
     press = state;
     canvas.setPointerCapture(event.pointerId);
@@ -3042,11 +3160,16 @@
   });
   canvas.addEventListener("pointermove", event => {
     if (!view) return;
+    const point = pointerWorld(event);
     if (press && !press.drag && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 9) {
       clearTimeout(press.timer);
-      press.cancelled = true;
+      if (press.boxStart) {
+        press.boxing = true;
+        press.boxEnd = point;
+      } else press.cancelled = true;
+    } else if (press?.boxing) {
+      press.boxEnd = point;
     }
-    const point = pointerWorld(event);
     hover = dragCell(point, press);
     setText("coordinates", hover >= 0 ? `格 ${Math.floor(point.x) + 1}, ${Math.floor(point.y) % WORLD.stride + 1}` : "");
   });
@@ -3060,6 +3183,32 @@
     const state = clearPress(true);
     if (state.cancelled) return;
     const point = pointerWorld(event);
+    if (state.boxing && state.boxStart && state.boxEnd) {
+      const guardsInBox = unitsInBox("monsters", state.boxStart, state.boxEnd);
+      const raidersInBox = unitsInBox("raiders", state.boxStart, state.boxEnd);
+      const selected = selectedGuards();
+      if (battleOrderPick === "focus" && selected.length && raidersInBox.length) {
+        issueBoxFocus(selected, raidersInBox);
+      } else if (guardsInBox.length && battleOrderPick !== "focus") {
+        selection = guardsInBox.length === 1 ?
+          { group: "monsters", key: guardsInBox[0].type, id: guardsInBox[0].id } :
+          { group: "monsters", ids: guardsInBox.map(unit => unit.id) };
+        if (boxAttackPick) {
+          battleOrderPick = "focus";
+          message(`已框选 ${guardsInBox.length} 名守军，请点击或拖框要攻击的冒险者。`);
+        } else {
+          battleOrderPick = null;
+        }
+        refreshInspector();
+        el("inspect-clear").hidden = !selection;
+        audio.play("confirm");
+      } else if (selected.length && raidersInBox.length) {
+        issueBoxFocus(selected, raidersInBox);
+      } else if (raidersInBox.length) {
+        message("请先左键拖框选中己方守军，再拖框或右键目标冒险者。");
+      }
+      return;
+    }
     const cell = dragCell(point, state);
     if (cell >= 0) keyCell = cell;
     if (state.drag && cell === state.entry.cell) {
@@ -3089,6 +3238,7 @@
     }
     orderPick = null;
     battleOrderPick = null;
+    boxAttackPick = false;
     patrolPick = false;
     patrolEdit = null;
     tool = null;
@@ -3114,8 +3264,9 @@
     if (anyDialogOpen()) return;
     if (event.key === "Escape") {
       if (linkPick!=null) { linkPick=null; event.preventDefault(); return; }
-      if (battleOrderPick) {
+      if (battleOrderPick || boxAttackPick) {
         battleOrderPick = null;
+        boxAttackPick = false;
         refreshBattleOrders();
         return;
       }
@@ -3169,6 +3320,26 @@
     } else if (!dungeon.openingDay) dungeon.startRaid();
   };
   el("pause").onclick = togglePause;
+  el("box-attack").onclick = () => {
+    if (!dungeon.raid) return;
+    if (battleOrderPick === "focus" || boxAttackPick) {
+      battleOrderPick = null;
+      boxAttackPick = false;
+      refreshBattleOrders();
+      return;
+    }
+    if (selectedGuards().length) {
+      battleOrderPick = "focus";
+      boxAttackPick = false;
+      refreshBattleOrders();
+      message("请点击或拖框选中要攻击的冒险者，Esc 取消。");
+    } else {
+      boxAttackPick = true;
+      refreshBattleOrders();
+      message("请左键拖框选中己方守军，再拖框或点击目标冒险者，Esc 取消。");
+    }
+    canvas.focus({ preventScroll: true });
+  };
   for (const button of el("battle-orders").querySelectorAll("[data-battle-order]")) {
     button.onclick = () => {
       const kind = button.dataset.battleOrder;
@@ -3502,7 +3673,7 @@
           if (selection?.key === "vault" || dungeon.tiles[selection?.cell]===2 ||
               MECHANISMS.devices[selection?.key]) refreshInspector();
           refreshStats();
-          if (selection?.id) refreshInspector();
+          if (selection?.id || selection?.ids?.length) refreshInspector();
         }
         refreshAt = time + 230;
       }
