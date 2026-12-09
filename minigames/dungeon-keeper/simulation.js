@@ -2,6 +2,8 @@
 
 const fiveFootReach = 5 / DATA.feetPerTile + 1e-8;
 const deploymentTiles = 8;
+const turretTiles = 16;
+const roomTurretCap = 3;
 const threatBudget = [50,100,200,400,500,1100];
 const advancedThreatBudget = [1400,1700,2100,2600,3100,4100,4700,5400,6200,7800,9800,11700,14200,17200,22000];
 const breakableTraps = new Set(["net","pit","arrows","rocks","flame","mist","needle","frostRune","stormRune"]);
@@ -422,10 +424,22 @@ class Dungeon {
     return new Set([...cells].filter(point=>!this.entryProtected(point)));
   }
 
+  deploymentWeight(type) {
+    const size = DATA.monsters[type]?.size;
+    return size === "huge" ? 4 : size === "large" ? 2 : DATA.monsters[type] ? 1 : 0;
+  }
+
   roomDeployment(cell) {
     const area = this.deploymentArea(cell);
-    const used = this.placements.filter(entry=>DATA.monsters[entry.type] && area.has(entry.cell)).length;
-    return {used,limit:Math.floor(area.size/deploymentTiles)};
+    const used = this.placements.reduce((sum, entry) =>
+      sum + (area.has(entry.cell) ? this.deploymentWeight(entry.type) : 0), 0);
+    const turrets = this.placements.filter(entry => DATA.traps[entry.type]?.turret && area.has(entry.cell)).length;
+    return {
+      used,
+      limit: Math.floor(area.size / deploymentTiles),
+      turrets,
+      turretLimit: Math.min(roomTurretCap, Math.floor(area.size / turretTiles))
+    };
   }
 
   occupant(cell) {
@@ -977,12 +991,26 @@ class Dungeon {
         if (monsters[tool]) {
           const area = this.deploymentArea(cell);
           const limit = Math.floor(area.size/deploymentTiles);
-          const used = this.placements.filter(entry=>DATA.monsters[entry.type] && entry.cell !== source && area.has(entry.cell)).length;
-          if (used >= limit && !area.has(source)) return `该区域的驻军已满（${limit} 名，每 8 格可部署 1 名）。`;
+          const weight = this.deploymentWeight(tool);
+          const used = this.placements.reduce((sum,entry)=>
+            sum + (entry.cell !== source && area.has(entry.cell) ? this.deploymentWeight(entry.type) : 0), 0);
+          if (used + weight > limit && !(source != null && area.has(source))) {
+            return `该区域的驻军占用将超出上限（需 ${weight} 点，当前 ${used}/${limit}，大型占 2、巨型占 4）。`;
+          }
           const footprint = this.footprint(cell,span);
           if (footprint.length !== span*span || footprint.some(point=>this.stairAt(point) != null ||
               !area.has(point) || this.vaultAt(point) || (this.occupant(point) && this.occupant(point).cell!==source))) {
             return `需要 ${span}×${span} 格完整、空出的部署区。`;
+          }
+        }
+        if (traps[tool]?.turret) {
+          const area = this.deploymentArea(cell);
+          const turretLimit = Math.min(roomTurretCap, Math.floor(area.size / turretTiles));
+          const turrets = this.placements.filter(entry => DATA.traps[entry.type]?.turret &&
+            entry.cell !== source && area.has(entry.cell)).length;
+          if (turrets >= turretLimit && !(source != null && area.has(source))) {
+            return turretLimit ? `该区域的炮台数量已达上限（${turrets}/${turretLimit} 座，每 16 格 1 座，单区最多 ${roomTurretCap} 座）。` :
+              "炮台需要至少 16 格可用地板区域。";
           }
         }
         if (tool === "vault") {
@@ -1063,22 +1091,29 @@ class Dungeon {
       }
     }
     if ((MECHANISMS.doors[tool] || ["plan","room","floor","wall","sell","sellDoor"].includes(tool)) &&
-        this.placements.some(entry=>DATA.monsters[entry.type])) {
+        this.placements.some(entry=>DATA.monsters[entry.type] || DATA.traps[entry.type]?.turret)) {
       this.normalizeRooms();
       const examined = new Set();
       const previousRooms = new Map(old.rooms.filter(room=>room.enclosed)
         .flatMap(room=>room.cells.map(point=>[point,room])));
-      for (const guard of this.placements) {
-        if (!DATA.monsters[guard.type] || examined.has(guard.cell)) continue;
-        const area = this.deploymentArea(guard.cell);
+      for (const placed of this.placements) {
+        const isGuard = Boolean(DATA.monsters[placed.type]);
+        const isTurret = Boolean(DATA.traps[placed.type]?.turret);
+        if ((!isGuard && !isTurret) || examined.has(placed.cell)) continue;
+        const area = this.deploymentArea(placed.cell);
         for (const point of area) examined.add(point);
-        const count = this.placements.filter(entry=>DATA.monsters[entry.type] && area.has(entry.cell)).length;
-        if (count <= Math.floor(area.size/deploymentTiles)) continue;
-        const before = this.deploymentArea(guard.cell,old.tiles,previousRooms.get(guard.cell) ?? null);
+        const troopUsed = this.placements.reduce((sum,entry)=>
+          sum + (area.has(entry.cell) ? this.deploymentWeight(entry.type) : 0), 0);
+        const turretsUsed = this.placements.filter(entry=>
+          DATA.traps[entry.type]?.turret && area.has(entry.cell)).length;
+        const overTroop = troopUsed > Math.floor(area.size / deploymentTiles);
+        const overTurret = turretsUsed > Math.min(roomTurretCap, Math.floor(area.size / turretTiles));
+        if (!overTroop && !overTurret) continue;
+        const before = this.deploymentArea(placed.cell,old.tiles,previousRooms.get(placed.cell) ?? null);
         if ([...area].every(point=>before.has(point)) && area.size===before.size) continue;
         Object.assign(this,old);
         this.normalizeRooms();
-        return "改建会让这个区域的驻军超过部署上限。";
+        return overTurret ? "改建会让这个区域的炮台超过数量上限。" : "改建会让这个区域的驻军超过部署上限。";
       }
     }
     if (!this.sandbox) this.gold -= cost;

@@ -1321,7 +1321,7 @@
     details.className = "empty";
     const relays = dungeon.relaySites().filter(site => site.room === room).length;
     const capacity = dungeon.roomDeployment(room.cells[0]);
-    const usage = `驻军 ${capacity.used}/${capacity.limit} · `;
+    const usage = `驻军 ${capacity.used}/${capacity.limit}（大2/巨4） · 炮台 ${capacity.turrets}/${capacity.turretLimit} · `;
     details.textContent = usage + (room.enclosed ? `守军在 ${DATA.alarmRange} 格内且彼此看得见时才传令 · 已启用发报器 ${relays}` :
       "用墙封住开口并留一道门，才会启用房间传令。");
     root.replaceChildren(title, summary, details);
