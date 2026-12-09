@@ -757,12 +757,6 @@ const MECHANISMS = (() => {
     if (!state) return true;
     if (unit.faction!=="monsters" && !d.footprint(c,d.unitSpan(DATA.groups[unit.faction][unit.type]))
       .every(cell=>!door(d,cell) || isOpen(d,cell) || approach(d,unit,cell))) return false;
-    const plate=unit.faction==="raiders" && d.advancedRaid() && state.seenDevices[c] && trigger(d,c);
-    if (plate?.type==="plate" && matches(unit,plate.faction) && !state.signals[c]?.disabled &&
-        !state.signals[c]?.on && d.mechanisms.links.some(rule=>rule.from===c &&
-          ["close","enable","release"].includes(rule.action)) &&
-        !d.mechanisms.links.some(rule=>rule.from===c && rule.action==="open") &&
-        d.advancedTrapRoll(unit,c,"压力板")) state.signals[c].disabled=true;
     return true;
   }
 
@@ -932,20 +926,6 @@ const MECHANISMS = (() => {
       }
     }
     if (!state.tasks[unit.id] && teamBreachAction(d,unit,dt,requiredGate)) return true;
-    if (ready(d,unit) && d.advancedSkill(d.advancedProfile(unit),"tools").rank>0) {
-      const plate=Object.keys(state.seenDevices).map(Number).find(c=>trigger(d,c)?.type==="plate" &&
-        d.distance(unit,d.point(c))<=1.06 && !state.signals[c].disarmTried && !state.signals[c].on &&
-        d.mechanisms.links.some(rule=>rule.from===c && ["close","enable","release"].includes(rule.action)) &&
-        !d.mechanisms.links.some(rule=>rule.from===c && rule.action==="open"));
-      if (plate!=null && d.sight(unit,d.point(plate),true)) {
-        const signal=state.signals[plate];
-        signal.disarmTried=true;
-        signal.disabled=d.advancedCheck(unit,"tools")>=15;
-        unit.ready=d.clock+DATA.round;
-        if (signal.disabled) BATTLE_ANALYSIS.active(d).disarmed++;
-        return true;
-      }
-    }
     return false;
   }
 
