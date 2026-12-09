@@ -1519,6 +1519,14 @@ class Dungeon {
     return turn + Math.max(0, elapsed + 1) * DATA.round;
   }
 
+  pauseDeathSaves(unit) {
+    if (!unit.deathSaves) return;
+    const {failures} = unit.deathSaves;
+    if (unit.hp > 0) this.safetyWake.delete(unit);
+    if (unit.hp === 0 || failures) unit.deathSaves = {successes:0,failures,nextAt:null};
+    else delete unit.deathSaves;
+  }
+
   restoreHealth(unit, amount, recovery = "healing") {
     if (DATA.raiders[unit.type]?.undead && !["regeneration","drain"].includes(recovery)) return 0;
     if (SPELL_RUNTIME.has(this,unit,"noHeal")) return 0;
@@ -1526,12 +1534,9 @@ class Dungeon {
     const healed = Math.max(0, Math.min(max - unit.hp, amount));
     if (!healed) return 0;
     const downed = this.downed(unit);
-    const failures = recovery === "natural20" ? unit.deathSaves.failures : 0;
     unit.hp += healed;
-    if (failures) unit.deathSaves = { successes: 0, failures };
-    else delete unit.deathSaves;
     if (downed) {
-      this.safetyWake.delete(unit);
+      this.pauseDeathSaves(unit);
       if (recovery === "safe" || recovery === "stable") delete unit.proneUntil;
       else unit.proneUntil = Math.max(unit.proneUntil ?? 0, this.clock + DATA.round / 2);
       this.invalidateSpeech();
@@ -1587,7 +1592,7 @@ class Dungeon {
       this.combatText(unit, "自然 20 · 苏醒 +1", "#9ce8a5");
     } else if (roll < 10) this.failDeathSave(unit, roll === 1 ? 2 : 1);
     else if (++saves.successes === 3) {
-      unit.deathSaves = { successes: 0, failures: 0, nextAt: null };
+      this.pauseDeathSaves(unit);
       this.combatText(unit, "死亡豁免 · 稳定", "#b7dbd7");
     } else this.combatText(unit, `死亡豁免 · 成功 ${saves.successes}/3`, "#b7dbd7");
   }
@@ -5224,7 +5229,7 @@ class Dungeon {
       const stats = this.unitStats(unit.faction,unit.type,unit.level);
       const medicine = stats.wis + (["cleric","noviceCleric","druid"].includes(unit.type) ? stats.proficiency : 0);
       const roll = this.advancedRaid() ? this.advancedCheck(unit,"medicine") : this.roll(20)+medicine;
-      if (roll>=10) target.deathSaves = {successes:0,failures:0,nextAt:null};
+      if (roll>=10) this.pauseDeathSaves(target);
       else target.firstAidFailed = true;
       this.writeLog(`${stats.name}进行急救，医学 ${roll} / DC 10。`);
       this.speak(unit,roll>=10 ? "aidSuccess" : "aidFail",

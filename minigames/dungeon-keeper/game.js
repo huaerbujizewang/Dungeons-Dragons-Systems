@@ -1194,8 +1194,8 @@
       if (stats.damagePercent > 100) values.push(["难度伤害加成", "+" + (stats.damagePercent-100) + "%"]);
       if (unit?.deathSaves) {
         const { successes, failures, nextAt } = unit.deathSaves;
-        const save = unit.hp > 0 ? `苏醒后保留 ${failures}/3 次失败` :
-          nextAt == null ? "稳定" : `成功 ${successes}/3 · 失败 ${failures}/3`;
+        const save = unit.hp > 0 ? `保留失败 ${failures}/3` :
+          nextAt == null ? `稳定 · 保留失败 ${failures}/3` : `成功 ${successes}/3 · 失败 ${failures}/3`;
         values.push(["死亡豁免", save]);
       }
       if (unit?.hp > 0 && dungeon.prone(unit)) values.push(["状态", "伏地"]);
@@ -2410,7 +2410,7 @@
         circle(unit.x, unit.y, 0.22, "#26302d", color,
           selection?.group!=="familiar" && selection?.id===unit.id ? .085 : .045);
         tileLabel(unit.x, unit.y, "×", color);
-        if (!stable && unit.deathSaves.failures) tileLabel(unit.x, unit.y + 0.35, `${unit.deathSaves.failures}/3`, color);
+        if (unit.deathSaves.failures) tileLabel(unit.x, unit.y + 0.35, `${unit.deathSaves.failures}/3`, color);
         continue;
       }
       if (unit.corpseAt!=null && dungeon.clock-unit.corpseAt<=60) {

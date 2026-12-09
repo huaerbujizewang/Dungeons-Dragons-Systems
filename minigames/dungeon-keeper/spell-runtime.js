@@ -338,7 +338,7 @@ const SPELL_RUNTIME = (() => {
       const increase = Math.max(0,entry.bonus-before);
       if (increase > 0) {
         unit.hp = Math.min(unit.maxHp+entry.bonus,unit.hp+increase);
-        if (unit.hp > 0) delete unit.deathSaves;
+        if (unit.hp > 0) d.pauseDeathSaves(unit);
       }
     }
     return entry;
@@ -413,7 +413,7 @@ const SPELL_RUNTIME = (() => {
       }
       case "stabilize":
         for (const target of targets) if (d.downed(target)) {
-          target.deathSaves = {successes:0,failures:0,nextAt:null};
+          d.pauseDeathSaves(target);
         }
         return;
       case "zone": {

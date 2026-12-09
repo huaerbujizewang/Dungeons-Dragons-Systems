@@ -82,6 +82,46 @@ for (const waves of [[],[5]]) {
   assert(d.lastRaid.earned>0,'a failed death save still pays exactly one bounty');
 }
 
+for (const wake of ['natural20','healing-word','aid','three successes','first aid','spare-the-dying']) {
+  let d = scene();
+  d.entryProtected = ()=>false;
+  let fighter = d.spawn('fighter','raiders',DATA.entrance);
+  const healer = d.spawn('cleric','raiders',DATA.entrance);
+  fighter.hp = 0;
+  fighter.deathSaves = {successes:2,failures:2,nextAt:d.clock};
+  d.roll = ()=>wake==='three successes' ? 10 : 20;
+  const gold = d.gold;
+  if (wake === 'natural20' || wake === 'three successes') {
+    d.rollDeathSave(fighter);
+  } else if (wake === 'first aid') {
+    d.raid.firstAid = {helper:healer.id,target:fighter.id,started:d.clock,resolveAt:d.clock};
+    assert(d.firstAidAction(healer,.05));
+  } else {
+    const slot = {'healing-word':1,aid:2,'spare-the-dying':0}[wake];
+    assert(d.castSpell(wake,{caster:healer,target:fighter,slot}).ok,wake);
+  }
+  if (d.downed(fighter)) {
+    assert.equal(fighter.deathSaves.nextAt,null,wake+' stabilizes the target');
+    assert.equal(fighter.deathSaves.failures,2,wake+' preserves failures while stable');
+    tickUntil(d,()=>fighter.hp>0);
+  }
+  assert(fighter.hp>0,wake+' restores consciousness');
+  assert.equal(fighter.deathSaves.failures,2,wake+' retains failures on waking');
+  assert.equal(fighter.deathSaves.successes,0);
+  assert.equal(fighter.deathSaves.nextAt,null);
+  d.restoreHealth(fighter,3);
+  assert.equal(fighter.deathSaves.failures,2,'healing again while awake does not erase failures');
+  d = new Dungeon(()=>{},true,structuredClone(d.snapshot()));
+  fighter = d.units.find(unit=>unit.id===fighter.id);
+  fighter.tempHp = 0;
+  d.hurt(fighter,fighter.hp);
+  assert(d.downed(fighter));
+  assert.equal(fighter.deathSaves.failures,2,'reloading and falling again retains the count');
+  d.failDeathSave(fighter,1);
+  assert.equal(d.raid.killed,1);
+  assert.equal(d.gold,gold+fighter.killBounty);
+}
+
 for (const merge of [false,true]) {
   const d = scene([5]);
   const old = d.spawn('fighter','raiders',DATA.entrance);
@@ -149,4 +189,4 @@ for (const merge of [false,true]) {
   assert.equal(rows['复活扣回赏金'],24);
 }
 
-console.log('PASS: downed recovery, old saves, wave transitions, unique arrivals, kill bounty, stranded deaths, and cross-wave refunds.');
+console.log('PASS: persistent death-save failures, downed recovery, old saves, wave transitions, unique arrivals, kill bounty, stranded deaths, and cross-wave refunds.');
