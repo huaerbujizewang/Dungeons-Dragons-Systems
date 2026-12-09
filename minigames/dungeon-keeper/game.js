@@ -1138,7 +1138,7 @@
     fragment.className = "inspect-body";
     fragment.style.setProperty("--item", stats.color);
     const biographyKey = {jackVeteran:"jack",rolandKnight:"roland"}[key] ?? key;
-    const biography = group === "raiders" && MAINLINE.biographies[biographyKey];
+    const biography = group === "raiders" && (ADVENTURERS.cards[key]?.biography ?? MAINLINE.biographies[biographyKey]);
     const header = document.createElement("div");
     header.className = "profile";
     const heading = document.createElement("div");
@@ -1175,7 +1175,7 @@
       const span = dungeon.unitSpan(stats);
       if (span > 1) values.push(["部署空间", span + "×" + span + " 格"]);
       const hp = unit ? `${unit.hp}/${unit.maxHp}` : stats.hp;
-      const initiative = (stats.dex >= 0 ? "+" : "") + stats.dex;
+      const initiative = ((stats.initiative ?? stats.dex) >= 0 ? "+" : "") + (stats.initiative ?? stats.dex);
       const armor = unit ? SPELL_RUNTIME.armor(dungeon,unit,stats.ac,stats.dex) :
         stats.abjurer ? Math.max(stats.ac,13+stats.dex+(stats.difficultyBonus ?? 0)) : stats.ac;
       values.push(["生命", stats.hpDice ? `${hp}（${stats.hpDice}）` : hp], ["AC", armor],
@@ -1195,8 +1195,9 @@
     if (unit?.restrainedUntil > dungeon.clock) values.push(["状态", unit.holdMode === "grappled" ? "受擒" : "束缚"]);
     if (unit?.poisonUntil > dungeon.clock) values.push(["状态", "中毒"]);
       if (stats.cr) values.push(["挑战等级", `CR ${stats.cr}（XP ${stats.xp} · PB +${stats.proficiency}）`]);
-      if (stats.stealth) values.push(["技能", `隐匿 +${stats.stealth}${stats.sleight ? ` · 巧手 +${stats.sleight}` : ""}`],
-        ["感官", stats.senses], ["语言", stats.languages]);
+      if (stats.stealth) values.push(["技能", `隐匿 +${stats.stealth}${stats.sleight ? ` · 巧手 +${stats.sleight}` : ""}`]);
+      if (stats.senses) values.push(["感官",stats.senses]);
+      if (stats.languages) values.push(["语言",stats.languages]);
       if (stats.gear || stats.daggers) values.push(["装备", stats.gear ?? `匕首（${unit?.daggers ?? stats.daggers}）`]);
       if (stats.monsterSkills) values.push(["技能", stats.monsterSkills]);
       if (stats.monsterSenses) values.push(["感官", stats.monsterSenses]);
@@ -1206,6 +1207,12 @@
       if (speeds.length) values.push(["其他速度", speeds.join(" · ")]);
       if (stats.fireImmune) values.push(["伤害免疫", "火焰"]);
       if (stats.coldImmune) values.push(["伤害免疫", "寒冷"]);
+      if (stats.poisonImmune) values.push(["伤害免疫","毒素"]);
+      const resistances=[stats.physicalResist ? "钝击、穿刺、挥砍、黯蚀" : "",stats.fireResist ? "火焰" : "",stats.poisonResist ? "毒素" : ""].filter(Boolean);
+      if (resistances.length) values.push(["伤害抗性",resistances.join("、")]);
+      if (stats.regeneration) values.push(["再生","每轮恢复 "+stats.regeneration+" HP，受到火焰伤害后下一轮不生效"]);
+      if (stats.undead) values.push(["治疗","常规治疗与治疗药水无效"]);
+      if (stats.militaryMusic) values.push(["军乐激励","30 尺内队友命中、开锁及拆除机关 +1；失能或沉默时失效"]);
       if (stats.iceWalk) values.push(["冰上行走", "在冰雪上移动、攀爬无需检定，忽略冰雪困难地形"]);
       if (stats.powers) for (const power of stats.powers) values.push([power.name,
         [power.dice ? DATA.notation(power.dice) : "", power.dc ? "DC " + power.dc : "", power.recharge ? "充能 5–6" : power.once ? "1 次/日" : ""].filter(Boolean).join(" · ")]);
@@ -1240,8 +1247,9 @@
       if (stats.attacks > 1) values.push(["攻击次数", stats.attacks + " 次 / 轮"]);
     if (stats.heal && !stats.mainline) values.push(["治愈真言", DATA.notation(stats.heal)], ["剩余法术位",
         (unit?.healSlots ?? stats.healSlots).map((count, index) => `${index + 1}环:${count}`).join(" ")]);
-      if (stats.mainline && stats.slots) values.push(["法术位", (unit?.spellSlots ?? stats.slots)
+      if (stats.slots && (stats.mainline || !stats.heal)) values.push(["法术位", (unit?.spellSlots ?? stats.slots)
         .map((count,index)=>`${index+1}环：${count}`).join(" · ")]);
+      if (stats.sorcery) values.push(["术法点",unit?.sorceryPoints ?? stats.sorcery]);
       if (stats.mainline && stats.potions) values.push([stats.level >= 5 ? "高等治疗药水" : "治疗药水",
         `${unit?.potions ?? stats.potions} 瓶`]);
       if (unit?.arcaneWard != null) values.push(["防护结界",unit.arcaneWard + " HP"]);
@@ -1281,7 +1289,7 @@
       story.append(title,origin,body);
       fragment.append(story);
     }
-    if (stats.mainline && stats.prepared) {
+    if ((stats.mainline || stats.special && stats.biography) && stats.prepared) {
       const spells = document.createElement("p");
       spells.textContent = "准备法术　" + stats.prepared.map(id=>SPELLS.get(id)?.name ?? id).join("、");
       fragment.append(spells);
@@ -2210,6 +2218,11 @@
     ctx.fillRect(x - 0.31, y - radius - 0.18, 0.62 * health, 0.075);
   }
 
+  function heldWeaponScale(span, weapon) {
+    if (span <= 1 || !["dagger", "sword", "bow", "pick", "axe", "spear", "mace", "hexStick"].includes(weapon)) return 1;
+    return 1 + (span - 1) * 0.8;
+  }
+
   function drawWeapon(x, y, facing, stats, swingAngle = 0) {
     ctx.save();
     ctx.translate(x, y);
@@ -2232,6 +2245,8 @@
       circle(0.32, -0.37, 0.05, "#ffdfac");
     }
     ctx.rotate(swingAngle);
+    const scale = heldWeaponScale(dungeon.unitSpan(stats), stats.weapon);
+    if (scale !== 1) ctx.scale(scale, scale);
     ctx.beginPath();
     if (stats.weapon === "dagger") {
       ctx.moveTo(0.13, 0.28);
@@ -2542,11 +2557,16 @@
     const elapsed = dungeon.clock - effect.impactAt;
     if (elapsed < -0.045 || elapsed > 0.22) return;
     const progress = Math.max(0, (elapsed + 0.045) / 0.265);
-    const reach = effect.weapon === "mace" ? 1.08 : effect.weapon === "claw" ? 0.86 : 1.15;
+    const source = dungeon.units.find(unit=>unit.id === effect.source);
+    const span = source ? dungeon.unitSpan(DATA.groups[source.faction][source.type]) : 1;
+    const weaponScale = heldWeaponScale(span, effect.weapon);
+    const reach = (effect.weapon === "mace" ? 1.08 : effect.weapon === "claw" ? 0.86 : 1.15) + (weaponScale - 1) * 0.56;
     const angle = effect.angle + progress * 0.82;
     ctx.globalAlpha = (1 - progress) * (effect.weapon === "mace" ? 0.94 : 0.88);
-    const inner = reach - (effect.weapon === "mace" ? 0.25 : 0.18);
-    const origin = elapsed < 0 ? dungeon.units.find(unit=>unit.id === effect.source) ?? effect : effect;
+    const inner = reach - (effect.weapon === "mace" ? 0.25 : 0.18) * Math.sqrt(weaponScale);
+    const anchor = elapsed < 0 ? source ?? effect : effect;
+    const offset = weaponScale > 1 ? (span - 1) / 2 : 0;
+    const origin = {x:anchor.x + offset,y:anchor.y + offset};
     const gradient = ctx.createRadialGradient(origin.x, origin.y, inner - 0.05, origin.x, origin.y, reach);
     gradient.addColorStop(0, effect.color + "08");
     gradient.addColorStop(0.54, effect.color + "b0");

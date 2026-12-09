@@ -21,6 +21,7 @@ const SPELL_EFFECTS = (() => {
     "chill-touch": attack([1,10],"暗蚀",boostDamage("noHeal",12)),
     "eldritch-blast": attack([1,10],"力场",{cantripBeams:true,projectile:true}),
     "fire-bolt": attack([1,10],"火焰",{projectile:true}),
+    "absorb-elements": spell("absorb","self",{trigger:"elementalDamage",types:["强酸","寒冷","火焰","闪电","雷鸣"]}),
     "resistance": boost("ally","resistance",{types:["强酸","钝击","寒冷","火焰","闪电","暗蚀","穿刺","毒素","光耀","挥砍","雷鸣"]}),
     "spare-the-dying": spell("stabilize","any",{scalingRange:true}),
     "mind-sliver": save("int",[1,6],"心灵",{half:false,...boostDamage("mindSliver",12)}),

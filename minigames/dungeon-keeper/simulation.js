@@ -1274,8 +1274,8 @@ class Dungeon {
     return Math.floor(Math.random() * sides) + 1;
   }
 
-  dice([count, sides, bonus], critical = false) {
-    for (let i = 0; i < count * (critical ? 2 : 1); i++) bonus += this.roll(sides);
+  dice([count, sides, bonus], critical = false, minimum = 1) {
+    for (let i = 0; i < count * (critical ? 2 : 1); i++) bonus += Math.max(minimum,this.roll(sides));
     return Math.max(0, bonus);
   }
 
@@ -1295,7 +1295,7 @@ class Dungeon {
       if (stats.potions) unit.potions = stats.potions;
       if (stats.scrolls) unit.scrolls = stats.scrolls.slice(0,2 + (this.encounterSeed % 2));
       if (stats.prepared?.length) {
-        unit.spellSlots = unit.level >= 5 ? [4,3,2] : [4,2];
+        unit.spellSlots = [...(stats.slots ?? (unit.level >= 5 ? [4,3,2] : [4,2]))];
       } else if (unit.healSlots?.length) {
         unit.spellSlots = [...unit.healSlots];
       }
@@ -1311,6 +1311,8 @@ class Dungeon {
     if (stats.inspire) unit.inspirationUses = Math.max(1, stats.cha);
     if (stats.rage) unit.rageUses = level >= 3 ? 3 : 2;
     if (stats.innate) unit.innateUses = 2;
+    if (stats.sorcery) unit.sorceryPoints = stats.sorcery;
+    if (stats.regeneration) unit.regenerateAt = this.clock+DATA.round;
     if (stats.mark) unit.markUses = stats.slots ? (level >= 5 ? 3 : 2) : 2 + (level >= 3 ? 3 : 2);
     if (stats.daggers) unit.daggers = stats.daggers;
     if (stats.ammo) unit.ammo = stats.ammo;
@@ -1511,6 +1513,7 @@ class Dungeon {
   }
 
   restoreHealth(unit, amount, recovery = "healing") {
+    if (DATA.raiders[unit.type]?.undead && !["regeneration","drain"].includes(recovery)) return 0;
     if (SPELL_RUNTIME.has(this,unit,"noHeal")) return 0;
     const max = unit.maxHp + (SPELL_RUNTIME.effect(this,unit,"aid")?.bonus ?? 0);
     const healed = Math.max(0, Math.min(max - unit.hp, amount));
@@ -1531,6 +1534,28 @@ class Dungeon {
       this.writeLog(name + message, "loss");
     }
     return healed;
+  }
+
+  militarySupport(unit) {
+    if (SPELL_RUNTIME.silence(this,unit) || SPELL_RUNTIME.has(this,unit,"deaf")) return null;
+    return this.units.find(ally => ally !== unit && ally.faction === unit.faction &&
+      DATA.raiders[ally.type]?.militaryMusic && !SPELL_RUNTIME.incapacitated(this,ally) &&
+      !SPELL_RUNTIME.silence(this,ally) && this.distance(ally,unit)*DATA.feetPerTile <= 30);
+  }
+
+  tickRegeneration() {
+    for (const unit of this.units) {
+      const amount = DATA.raiders[unit.type]?.regeneration;
+      if (!amount || unit.hp <= 0) continue;
+      unit.regenerateAt ??= this.clock+DATA.round;
+      if (this.clock < unit.regenerateAt) continue;
+      unit.regenerateAt += DATA.round;
+      if (!unit.regenerationBlocked) {
+        const healed = this.restoreHealth(unit,amount,"regeneration");
+        if (healed) this.combatText(unit,"再生 +"+healed,"#d4b2e6");
+      }
+      delete unit.regenerationBlocked;
+    }
   }
 
   failDeathSave(unit, count) {
@@ -1560,7 +1585,7 @@ class Dungeon {
   }
 
   hurt(unit, damage, { critical = false, shield = false, save = false, angle = 0, physical = false, damageType,
-    secondary, source, attacker = source, trap, reportSource = attacker, magicMissile = false } = {}) {
+    secondary, source, attacker = source, trap, reportSource = attacker, magicMissile = false, spellDamage = false } = {}) {
     if (SPELL_RUNTIME.has(this,unit,"banished")) return;
     const downed = this.downed(unit);
     if (unit.hp <= 0 && !downed) return;
@@ -1570,7 +1595,15 @@ class Dungeon {
     const adjusted = (amount,type,isPhysical) => {
       const immune = type === "火焰" && DATA.monsters[unit.type]?.fireImmune ||
         type === "寒冷" && DATA.monsters[unit.type]?.coldImmune;
-      const resistant = SPELL_RUNTIME.resistance(this,unit,type);
+      if (amount > 0 && SPELL_EFFECTS["absorb-elements"].types.includes(type) && !immune &&
+          !SPELL_RUNTIME.resistance(this,unit,type) &&
+          this.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("absorb-elements")) {
+        this.castSpell("absorb-elements",{caster:unit,type,slot:this.lowestSpellSlot(unit,1),
+          event:{kind:"elementalDamage",at:this.clock,caster:unit,type,damage:amount}});
+      }
+      const resistant = isPhysical && DATA.raiders[unit.type]?.physicalResist || !(spellDamage && attacker &&
+        this.unitStats(attacker.faction,attacker.type,attacker.level).elementalAdept === type) &&
+        SPELL_RUNTIME.resistance(this,unit,type);
       if ((immune || resistant) && type && amount > 0 && attacker?.faction === "raiders" &&
           this.advancedRaid() && this.sight(attacker,unit)) {
         (this.advancedState().resistance[unit.id] ??= {})[type] = immune ? 2 : 1;
@@ -1582,12 +1615,21 @@ class Dungeon {
         (type === "毒素" && DATA.raiders[unit.type]?.poisonResist) || resistant ?
         Math.floor(amount/2) : amount;
     };
+    let drainDamage = 0;
+    let reduceMax = false;
+    let fireDamage = 0;
     damage = adjusted(damage,damageType,physical);
+    if (damageType === "火焰") fireDamage += damage;
     for (const part of Array.isArray(secondary) ? secondary : secondary ? [secondary] : []) {
-      damage += adjusted(part.amount,part.type,["钝击","穿刺","挥砍"].includes(part.type));
+      const value = adjusted(part.amount,part.type,["钝击","穿刺","挥砍"].includes(part.type));
+      damage += value;
+      if (part.drain) drainDamage += value;
+      if (part.reduceMax && value > 0) reduceMax = true;
+      if (part.type === "火焰") fireDamage += value;
     }
     if (attacker?.faction === "raiders") {
       damage = Math.round(damage * this.raiderDifficulty(attacker.type).damage / 100);
+      drainDamage = Math.round(drainDamage * this.raiderDifficulty(attacker.type).damage / 100);
     }
     if (magicMissile && unit.hp>0) {
       const loss=Math.max(0,damage-(unit.arcaneWard ?? 0)-(unit.tempHp ?? 0));
@@ -1631,6 +1673,16 @@ class Dungeon {
     const color = unit.faction === "raiders" ? "#ffb08c" : "#a4f0d6";
     const before = unit.hp;
     unit.hp = Math.max(0, unit.hp - (damage - absorbed));
+    if (fireDamage > 0 && damage > 0 && DATA.raiders[unit.type]?.regeneration) unit.regenerationBlocked = true;
+    if (drainDamage > 0 && attacker?.hp > 0) {
+      const drained = before-unit.hp-Math.min(before,Math.max(0,damage-drainDamage-absorbed));
+      const healed = this.restoreHealth(attacker,Math.max(0,drained),"drain");
+      if (healed) this.combatText(attacker,"汲血 +"+healed,"#d4b2e6");
+      if (reduceMax && drained > 0) {
+        unit.maxHp = Math.max(0,unit.maxHp-drained);
+        unit.hp = Math.min(unit.hp,unit.maxHp);
+      }
+    }
     BATTLE_ANALYSIS.damage(this,unit,before-unit.hp+absorbed,reportSource,trap);
     if ((unit.markTarget != null || unit.concentration != null) && damage > 0 &&
         (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2))), null, { isConcentration: true }))) {
@@ -1695,7 +1747,7 @@ class Dungeon {
       this.invalidateSpeech();
       const witness = this.nearbyRaider(unit);
       const survivors = this.livingRaiders();
-      const instantDeath = damage - absorbed - before >= unit.maxHp;
+      const instantDeath = damage - absorbed - before >= unit.maxHp || DATA.raiders[unit.type]?.undead;
       if (survivors.length > 1 && witness) {
         const greedy = witness.level <= 1 && (witness.type === "thug" || witness.type === "burglar");
         const allowed = [0, 2];
@@ -1735,6 +1787,8 @@ class Dungeon {
 
   killRaider(unit) {
     if (!this.downed(unit)) return;
+    const lastWords = DATA.raiders[unit.type]?.lines?.death;
+    if (lastWords) unit.speech = {text:lastWords,until:this.clock+5,lastWords:true};
     delete unit.deathSaves;
     this.raid.killed++;
     BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,this.cellAt(unit.x,unit.y));
@@ -1813,7 +1867,8 @@ class Dungeon {
       id = "victorRich";
       this.victorMapsDay = this.raidDay+1;
     }
-    this.specialRoster[unit.type] = escaped && card.returns ? {
+    const returns = escaped && card.returns && (card.returnChance == null || this.roll(100) <= card.returnChance*100);
+    this.specialRoster[unit.type] = returns ? {
       state:"returning",returnDay:this.raidDay + (unit.type === "jack" ? 6+this.roll(8) : 14)
     } : {state:escaped ? "retired" : "dead"};
     if (GAZETTE.articles[id]) this.newsQueue.push({id,day:this.raidDay+1});
@@ -2570,7 +2625,10 @@ class Dungeon {
     if (held && (ability === "str" || ability === "dex")) return false;
     const disadvantage = extraDisadv || (ability === "dex" && (this.squeezing(unit) || SPELL_RUNTIME.restraint(this,unit) ||
       (unit.holdMode !== "grappled" && unit.restrainedUntil > this.clock)));
-    const advantage = ability === "con" && (unit.type === "ben" || unit.type === "dominic" || unit.type === "vera") &&
+    const traits = this.unitStats(unit.faction,unit.type,unit.level);
+    const advantage = ability === "dex" && traits.dangerSense && !SPELL_RUNTIME.incapacitated(this,unit) ||
+      ability === "str" && unit.ragingUntil > this.clock ||
+      ability === "con" && (unit.type === "ben" || unit.type === "dominic" || unit.type === "vera") &&
       Boolean(unit.concentration) || ability === "dex" && SPELL_RUNTIME.has(this,unit,"haste") ||
       ability === "wis" && SPELL_RUNTIME.has(this,unit,"beacon");
     const roll = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
@@ -2803,6 +2861,7 @@ class Dungeon {
       this.startRage(unit);
       if (unit.ragingUntil > this.clock) unit.ragingUntil = this.clock + DATA.round;
     }
+    if (stats.reckless && stats.primary === "str" && stats.range <= 5) unit.recklessUntil = this.clock+DATA.round;
     if (unit.bonusUntil > this.clock) return;
     if (stats.innate && unit.innateUses > 0 && !(unit.innateUntil > this.clock)) {
       unit.innateUses--;
@@ -2832,7 +2891,20 @@ class Dungeon {
     let extra = 0;
     const secondary = [];
     if (stats.rage && unit.ragingUntil > this.clock) extra += 2;
+    if (!stats.spell && stats.range <= 5) {
+      const rider = SPELL_RUNTIME.meleeRider(this,unit,critical);
+      if (rider) secondary.push(rider);
+    }
     if (enemy.isObject) return {extra,secondary};
+    if (!reaction && stats.greatWeapon && !stats.followup) extra += stats.proficiency;
+    if (stats.frenzy && unit.ragingUntil > this.clock && unit.recklessUntil > this.clock && !(unit.frenzyAt > this.clock)) {
+      unit.frenzyAt = this.clock+DATA.round;
+      extra += this.dice([2,6,0],critical);
+    }
+    if (stats.lifeDrain && !(unit.drainAt > this.clock)) {
+      unit.drainAt = this.clock+DATA.round;
+      secondary.push({amount:this.dice(stats.lifeDrain,critical),type:"暗蚀",drain:true});
+    }
     if (SPELL_RUNTIME.effect(this,enemy,"hunterMark")?.source === unit.id) {
       secondary.push({amount:this.dice([1,6,0],critical),type:"力场"});
     }
@@ -2921,7 +2993,9 @@ class Dungeon {
     }
     const guide = !object && SPELL_RUNTIME.effect(this,target,"guided");
     const paralyzed = !object && SPELL_RUNTIME.paralyzed(this,target);
-    const advantage = Boolean((allowBuffs && isSpell && attacker.innateUntil > this.clock) || !object &&
+    const advantage = Boolean((allowBuffs && isSpell && attacker.innateUntil > this.clock) ||
+      (allowBuffs && !isSpell && !ranged && attacker.recklessUntil > this.clock) ||
+      (!object && target.recklessUntil > this.clock) || !object &&
       (guide || paralyzed || SPELL_RUNTIME.restraint(this,target) || SPELL_RUNTIME.has(this,target,"stunned") ||
       (allowBuffs && SPELL_RUNTIME.has(this,attacker,"invisible")) || this.squeezing(target) || unconscious ||
       (target.restrainedUntil > this.clock && target.holdMode !== "grappled") ||
@@ -2947,6 +3021,9 @@ class Dungeon {
       SPELL_RUNTIME.consume(target,guide);
     }
     let baseDefense = object ? target.ac : this.defenseAgainst(target,origin,targetStats);
+    if (!object && isSpell && DATA.groups[attacker.faction]?.[attacker.type]?.ignoreHalfCover && this.coverBonus(origin,target) === 2) {
+      baseDefense -= 2;
+    }
     if (allowBuffs && rolled > 1 && !naturalCritical && total < baseDefense && attacker.inspiredUntil > this.clock) {
       delete attacker.inspiredUntil;
       total += this.roll(6);
@@ -2971,7 +3048,8 @@ class Dungeon {
     if (!reaction) this.prepareStrike(unit, enemy, stats);
     const object = Boolean(enemy.isObject);
     const ranged = stats.ranged ?? stats.range > 5;
-    const roll = this.resolveAttackRoll(unit,enemy,{
+    const roll = stats.attackSave && !object ? {hit:!this.savingThrow(enemy,stats.attackSave,stats.attackDC,unit),
+      critical:false,shield:false,advantage:false,disadvantage:false} : this.resolveAttackRoll(unit,enemy,{
       bonus:stats.toHit,isSpell:Boolean(stats.spell),ranged,maxRangeFeet:stats.range,
       champion:Boolean(stats.champion),battleMaster:Boolean(stats.battleMaster)
     });
@@ -2979,7 +3057,8 @@ class Dungeon {
     if (!hit) return {damage:0,critical:false,shield,hit:false};
     const bonusDice = advantage && !disadvantage ? stats.advantageDice : null;
     const bonus = bonusDice ? this.dice(bonusDice, critical) : 0;
-    const base = stats.burst ? this.burstDamage(stats, critical) : this.dice(stats.dice, critical);
+    const base = stats.burst ? this.burstDamage(stats, critical) :
+      this.dice(stats.dice, critical, stats.spell && stats.elementalAdept === stats.damageType ? 2 : 1);
     const {extra,secondary:classSecondary} = this.classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction);
     let tripDamage = 0;
     if (!object && stats.battleMaster && !maneuverSpent && unit.superiority>0 && DATA.monsters[enemy.type]?.size === "large" &&
@@ -2997,10 +3076,12 @@ class Dungeon {
     const physical = stats.damageType ? ["穿刺", "挥砍", "钝击", "挥砍 / 穿刺"].includes(stats.damageType) :
       !stats.spell && stats.weapon !== "bolt" && stats.weapon !== "hexStick";
     const charisma = unit.type === "vera" && stats.spell ? stats.cha : 0;
-    const secondary = [...classSecondary,...(extraDice ? [{amount:extraDice,type:stats.extraType}] : [])];
+    const secondary = [...classSecondary,...(extraDice ? [{amount:extraDice,type:stats.extraType}] : []),
+      ...(!object ? (stats.damageParts ?? []).map(part=>({...part,amount:this.dice(part.dice,critical)})) : [])];
     const result = { damage: base + bonus + extra + tripDamage + charisma,
       critical, shield:false, hit:true, mastery: stats.mastery, physical,
       damageType: stats.damageType, onHit: stats.onHit,
+      grappleDC:stats.grappleDC,cleave:!stats.followup && stats.mastery === "cleave",greatWeapon:!stats.followup && stats.greatWeapon,
       secondary: secondary.length ? secondary : undefined,
       poisonArrow: !object && stats.poisonArrow ? (unit.level>=4 ? 14 : 12)+(stats.difficultyBonus ?? 0) : 0 };
     if (unit.faction === "monsters" && ranged && bonusDice && !critical) result.advantageDamage = true;
@@ -3038,6 +3119,14 @@ class Dungeon {
       unit.ready=this.clock+DATA.round;
     }
     unit.combo.remaining--;
+    if (!target.isObject && stats.biteAttack && !(unit.biteAt > this.clock) &&
+        (SPELL_RUNTIME.incapacitated(this,target) || SPELL_RUNTIME.restraint(this,target) || target.restrainedUntil > this.clock)) {
+      unit.biteAt=this.clock+DATA.round;
+      stats={...stats,...stats.biteAttack};
+    } else if (!target.isObject && stats.clawAttack && this.unitSpan(DATA.groups[target.faction][target.type]) <= 1 &&
+        this.unitStats(target.faction,target.type,target.level).range > 5 && !(target.restrainedUntil > this.clock)) {
+      stats={...stats,...stats.clawAttack};
+    }
     if (!target.isObject && !finishing && stats.spellDC && !unit.combo.spellUsed &&
         this.tryHexSpell(unit,target,stats.spellDC)) {
       unit.combo.spellUsed=true;
@@ -3053,6 +3142,7 @@ class Dungeon {
 
   launchAttack(unit, enemy, stats, threats) {
     if (!this.weaponCanTarget(unit,enemy)) { this.finishStrike(unit); return; }
+    if (enemy.kind === "door" && stats.lines?.door) this.speak(unit,"door",{key:"door:"+enemy.cell,priority:3});
     SPELL_RUNTIME.clearInvisibility(this,unit);
     const angle = Math.atan2(enemy.y - unit.y, enemy.x - unit.x);
     unit.facing = angle;
@@ -3062,7 +3152,7 @@ class Dungeon {
     if (!(stats.ranged ?? stats.range > 5)) {
       const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
       const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
-      unit.swing = { target: enemy.id, angle, second, range:stats.range, start: this.clock, impactAt: this.clock + windup };
+      unit.swing = { target: enemy.id, angle, second, range:stats.range, start: this.clock, impactAt: this.clock + windup, attack:stats };
       if (objectRef) Object.assign(unit.swing,{objectRef,doorCell:enemy.doorCell,attack:stats});
       this.showSwing(unit);
       this.onEvent("sound", "swing");
@@ -3098,6 +3188,13 @@ class Dungeon {
   }
 
   finishStrike(unit) {
+    while (unit?.hp > 0 && unit.followupAttacks?.length) {
+      const next = unit.followupAttacks.shift();
+      const target = this.units.find(other=>other.id === next.target && other.hp > 0);
+      if (!target || !this.sight(unit,target) || this.combatDistance(unit,target) > fiveFootReach) continue;
+      this.launchAttack(unit,target,next.attack,[]);
+      return;
+    }
     if (!unit?.combo) return;
     if (unit.combo.remaining > 0 && unit.hp > 0) {
       unit.combo.waiting = false;
@@ -3133,9 +3230,12 @@ class Dungeon {
       result = {...result, damage:deflected};
     }
     if (result.hit && unit && result.damage > 0) {
+      if (result.grappleDC && this.unitSpan(DATA.groups[enemy.faction][enemy.type]) <= 1) {
+        this.restrain(enemy,result.grappleDC,unit.id,"grappled");
+      }
       if (result.onHit === "vitality") unit.tempHp = Math.max(unit.tempHp ?? 0, result.damage);
       if (result.onHit === "prone") enemy.proneUntil = Math.max(enemy.proneUntil ?? 0, this.clock + DATA.round / 2);
-      if (result.onHit === "poison") enemy.poisonUntil = this.clock + DATA.round * 2;
+      if (result.onHit === "poison" && !DATA.raiders[enemy.type]?.poisonImmune) enemy.poisonUntil = this.clock + DATA.round * 2;
       if (result.onHit === "pincer" && enemy.hp > 0) {
         this.restrain(enemy, 12, unit.id, "grappled");
         unit.pincerTarget = enemy.id;
@@ -3150,9 +3250,31 @@ class Dungeon {
     const venom = result.hit && result.poisonArrow && enemy.hp > 0 &&
       !this.savingThrow(enemy,"con",result.poisonArrow) ? {amount:this.dice([1,4,0]),type:"毒素"} : undefined;
     this.hurt(enemy, result.damage, { critical: result.critical, shield: result.shield, physical: result.physical, angle,
-      damageType: result.damageType, source: origin,attacker:unit,
+      damageType: result.damageType, source: origin,attacker:unit,spellDamage:Boolean(DATA.groups[unit?.faction]?.[unit?.type]?.spell),
       secondary:[...(Array.isArray(result.secondary) ? result.secondary : result.secondary ? [result.secondary] : []),
         venom].filter(Boolean) });
+    if (result.hit && unit?.hp > 0 && (result.cleave || result.greatWeapon)) {
+      const stats=this.unitStats(unit.faction,unit.type,unit.level);
+      const nearby=this.units.filter(other=>other !== enemy && other.hp > 0 && other.faction !== unit.faction &&
+        this.combatDistance(unit,other) <= fiveFootReach && this.sight(unit,other));
+      if (result.cleave && !(unit.cleaveAt > this.clock)) {
+        const target=nearby.find(other=>this.combatDistance(enemy,other) <= fiveFootReach);
+        if (target) {
+          unit.cleaveAt=this.clock+DATA.round;
+          (unit.followupAttacks ??= []).push({target:target.id,attack:{...stats,followup:true,
+            dice:[stats.dice[0],stats.dice[1],stats.dice[2]-Math.max(0,stats.str)]}});
+          this.combatText(unit,"顺劈");
+        }
+      }
+      if (result.greatWeapon && (result.critical || !enemy.hp) && !(unit.bonusUntil > this.clock)) {
+        const target=enemy.hp > 0 ? enemy : nearby[0];
+        if (target) {
+          unit.bonusUntil=this.clock+DATA.round;
+          (unit.followupAttacks ??= []).push({target:target.id,attack:{...stats,followup:true}});
+          this.combatText(unit,"重斧追击");
+        }
+      }
+    }
     if (frost && unit?.hp > 0) this.hurt(unit,frost.amount,{damageType:"寒冷",source:enemy});
     const fire = result.hit && !projectile && unit?.hp > 0 && this.distance(unit,enemy) <= fiveFootReach &&
       SPELL_RUNTIME.effect(this,enemy,"fireShield");
@@ -3389,7 +3511,9 @@ class Dungeon {
     const {bonus,rank} = this.advancedSkill(stats,kind);
     const reliable = rank > 0 && unit.level >= 7 && (stats.reliableTalent ?? Boolean(stats.sneak));
     const roll = SPELL_RUNTIME.rollD20(this,help,unit.poisonUntil > this.clock || SPELL_RUNTIME.has(this,unit,"poison"));
-    return Math.max(roll,reliable ? 10 : 1) + bonus;
+    return Math.max(roll,reliable ? 10 : 1) + bonus +
+      (stats.jackOfAllTrades && !rank ? Math.floor(stats.proficiency/2) : 0) +
+      (kind === "tools" ? Number(Boolean(this.militarySupport(unit))) : 0);
   }
 
   advancedHealing(unit) {
@@ -3693,7 +3817,7 @@ class Dungeon {
         if (this.castSpell("dispel-magic",{caster:unit,slot:dispelSlot+1,event:{zone}}).ok) return true;
       }
     }
-    const patients = this.units.filter(ally=>ally.faction === "raiders" &&
+    const patients = this.units.filter(ally=>ally.faction === "raiders" && !DATA.raiders[ally.type]?.undead &&
       (this.downed(ally) || ally.hp > 0 && ally.hp*2 <= ally.maxHp && !threats.some(entry=>entry.distance<=1.25)) &&
       this.sight(unit,ally)).sort((a,b)=>this.advancedHealOrder(a,b));
     for (const target of patients) {
@@ -3712,7 +3836,7 @@ class Dungeon {
     const target = selected.enemy;
     const ai = this.advancedState();
     const strong = threats.filter(({enemy})=>this.advancedHighThreat(enemy));
-    const expensive = strong.length > 0 || this.raid.fightingDanger;
+    const expensive = strong.length > 0 || threats.length >= 3 || this.raid.fightingDanger;
     const known = ai.resistance[target.id] ?? {};
     const scroll = unit.scrolls?.[0];
     const choices = [...new Set([...prepared,...(scroll && expensive ? [scroll] : [])])]
@@ -3732,7 +3856,11 @@ class Dungeon {
       const aims = [];
       for (const point of centers) {
         const affected = area ? SPELL_RUNTIME.areaTargets(this,unit,point,profile) : [];
-        if (area && (affected.some(ally=>ally.faction==="raiders") ||
+        const protectedAllies = stats.carefulSpell && unit.sorceryPoints > 0 && profile.area &&
+          profile.roll && !["attack","direct"].includes(profile.roll) &&
+          affected.filter(ally=>ally.faction==="raiders").every(ally=>ally !== unit) &&
+          affected.filter(ally=>ally.faction==="raiders").length <= stats.cha;
+        if (area && (affected.some(ally=>ally.faction==="raiders") && !protectedAllies ||
            !affected.some(enemy=>enemy.faction==="monsters"))) continue;
         if ((profile.zone || profile.effect === "thorns") &&
             !this.livingRaiders().every(ally=>this.advancedClearExit(ally,point,profile))) continue;
@@ -4021,7 +4149,7 @@ class Dungeon {
   trySupport(unit, stats, threats) {
     if (unit.bonusUntil > this.clock) return;
     if (stats.layOnHands && unit.layPool > 0) {
-      const ally = this.units.filter(other => other.faction === unit.faction &&
+      const ally = this.units.filter(other => other.faction === unit.faction && !DATA.raiders[other.type]?.undead &&
         (this.downed(other) || (other.hp > 0 && other.maxHp - other.hp >= 5)) &&
         this.distance(unit, other) <= 1.06 && this.sight(unit, other))
         .sort((a, b) => this.advancedRaid() ? this.advancedHealOrder(a,b) : a.hp / a.maxHp - b.hp / b.maxHp)[0];
@@ -4043,7 +4171,7 @@ class Dungeon {
         unit.bonusUntil = this.clock + DATA.round;
         ally.inspiredUntil = this.clock + 600;
         this.combatText(ally, "受到激励", "#efb5e1");
-        this.speak(unit, "bardRally", { priority: 3 });
+        this.speak(unit, stats.lines?.rally ? "rally" : "bardRally", { priority: 3 });
       }
     }
   }
@@ -4053,7 +4181,7 @@ class Dungeon {
     if (!stats.heal || !slot || unit.bonusUntil > this.clock || unit.slotUntil > this.clock ||
         unit.blindUntil > this.clock || SPELL_RUNTIME.has(this, unit, "blind")) return;
     const totalSlots = (unit.spellSlots ?? []).reduce((total,count) => total + count, 0);
-    const ally = this.units.filter(candidate => candidate.faction === "raiders" &&
+    const ally = this.units.filter(candidate => candidate.faction === "raiders" && !DATA.raiders[candidate.type]?.undead &&
       (this.downed(candidate) || (candidate.hp > 0 && candidate.maxHp - candidate.hp >= 5)) &&
       (!this.advancedRaid() || this.downed(candidate) || candidate.hp*2 <= candidate.maxHp ||
         (totalSlots > 2 && candidate.hp*3 <= candidate.maxHp*2)) &&
@@ -4521,7 +4649,13 @@ class Dungeon {
   checkPanic(survivors) {
     if (this.raid.retreat || !this.raid.killed) return;
     const active = survivors.filter(unit => !unit.fleeing);
-    const rattled = active.filter(unit => DATA.raiders[unit.type].panicOnLoss);
+    const rattled = active.filter(unit => {
+      if (!DATA.raiders[unit.type].panicOnLoss) return false;
+      if (!this.militarySupport(unit)) return true;
+      const checks = this.raid.moraleChecks ??= {};
+      const key = unit.id+":"+this.raid.killed;
+      return !(checks[key] ??= SPELL_RUNTIME.rollD20(this,true,false) >= 10);
+    });
     if (!rattled.length) return;
     if (rattled.length === active.length && !this.pending.length) {
       this.retreat("矿工看到同伴倒下，丢下活计撤走。", "retreat", rattled[0]);
@@ -4757,10 +4891,11 @@ class Dungeon {
           angle: Math.atan2(unit.y - from.y, unit.x - from.x)
         });
       }
-      const witness = stepping.find(unit => unit.hp > 0) ?? this.nearbyRaider(from);
+      const witness = stepping.find(unit => unit.hp > 0 && DATA.raiders[unit.type].lines?.[trap.type]) ??
+        stepping.find(unit => unit.hp > 0) ?? this.nearbyRaider(from);
       const allyShield = raiders.some(unit => unit.hp > 0 && DATA.raiders[unit.type].shield);
       if (witness && DATA.raiders[witness.type].lines?.pain) this.speak(witness,"trapPain",{priority:4});
-      if (DIALOGUE.pools[trap.type]) this.speak(witness, trap.type, { key: "trap." + trap.type, priority: 3,
+      if (DIALOGUE.pools[trap.type] || DATA.raiders[witness?.type]?.lines?.[trap.type]) this.speak(witness, trap.type, { key: "trap." + trap.type, priority: 3,
         allowed: trap.type === "arrows" && !allyShield ? [0, 1, 2] : undefined });
     }
   }
@@ -5092,6 +5227,7 @@ class Dungeon {
     if (!this.raid || this.campaign?.mainline.scenes.length) return;
     this.clock += dt;
     this.playDoorSpeech();
+    this.tickRegeneration();
     SPELL_RUNTIME.tick(this);
     MECHANISMS.tick(this,dt);
     this.effects = this.effects.filter(effect => effect.until > this.clock);

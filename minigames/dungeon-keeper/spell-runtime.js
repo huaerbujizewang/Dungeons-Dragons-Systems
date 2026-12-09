@@ -57,8 +57,9 @@ const SPELL_RUNTIME = (() => {
     const subtle = caster.type === "vera" && ["惑控","幻术"].includes(card.school) && !innate;
     return subtle || !card.components.includes("V") || !silence(d,caster);
   };
-  const damageDice = (d,base,extra,raise,critical,bonus=0) =>
-    d.dice([base[0],base[1],(base[2] ?? 0)+bonus],critical) + (extra && raise ? d.dice([extra[0]*raise,extra[1],0],critical) : 0);
+  const damageDice = (d,base,extra,raise,critical,bonus=0,minimum=1) =>
+    d.dice([base[0],base[1],(base[2] ?? 0)+bonus],critical,minimum) +
+    (extra && raise ? d.dice([extra[0]*raise,extra[1],0],critical,minimum) : 0);
 
   function inside(d,caster,aim,target,area) {
     if (!area) return true;
@@ -90,6 +91,7 @@ const SPELL_RUNTIME = (() => {
       DATA.monsters[t.type]?.role?.includes("类人") :
       profile.typeGate === "beast" ? t => DATA.monsters[t.type]?.role?.includes("野兽") : () => true;
     return candidates.filter(target => body(d,target) && relation(caster,target,profile.target) &&
+      !(profile.effect === "heal" && DATA.raiders[target.type]?.undead) &&
       (!profile.selective || chosen?.length || profile.effect === "heal" || target.faction !== caster.faction) &&
       types(target) && (d.canFight(target) || preCast && target === caster) && inside(d,caster,aim,target,profile.area) &&
       (profile.area ? d.trace(origin,target,cell=>WORLD.walkable(d.tiles[cell]) &&
@@ -217,6 +219,9 @@ const SPELL_RUNTIME = (() => {
       return result;
     }
     if (type && !profile.types?.includes(type)) return {ok:false,code:"invalid-damage-type"};
+    if (profile.effect === "absorb" && (!type || event.type !== type || !(event.damage > 0))) {
+      return {ok:false,code:"invalid-trigger"};
+    }
     const zone = profile.effect === "dispel" && d.raid.spellZones?.find(entry =>
       entry === event?.zone || entry.id === event?.zoneId);
     const doorCell = profile.effect === "dispel" && !zone ? resolveDispelDoor(d,request) : null;
@@ -261,7 +266,7 @@ const SPELL_RUNTIME = (() => {
     const modifier = request.abilityModifier ?? trained.spellModifier ?? Math.max(trained.int,trained.wis,trained.cha);
     const bonus = (trained.magicSpell ?? 0) + (trained.difficultyBonus ?? 0);
     const attack = request.attackBonus ?? modifier+trained.proficiency+bonus;
-    const dc = request.saveDC ?? 8+modifier+trained.proficiency+bonus+
+    const dc = request.saveDC ?? (trained.spellSaveDC ?? 8+modifier+trained.proficiency+bonus)+
       Number(Boolean(trained.innate && caster.innateUntil > d.clock));
     if (![modifier,attack,dc].every(Number.isFinite)) return {ok:false,code:"invalid-spell-stat"};
 
@@ -284,6 +289,8 @@ const SPELL_RUNTIME = (() => {
     const visualAim = {x:aim.x,y:aim.y};
     const visualTargets = [...selected,...objectTargets].map(unit => unit === caster ? unit : {x:unit.x,y:unit.y});
     apply(ctx);
+    const line = card.id === "shatter" && objectTargets.length ? "shatter" : card.level >= 3 ? "spell" : null;
+    if (line && trained.lines?.[line]) d.speak(caster,line,{key:line+":"+caster.id,priority:4});
     if (!preCast && !event?.deferred) {
       const teleported = caster.x !== from.x || caster.y !== from.y;
       visualizeCast(d,card,profile,{caster,from,aim:visualAim,targets:visualTargets,type,destination:teleported});
@@ -352,6 +359,12 @@ const SPELL_RUNTIME = (() => {
   function apply(ctx) {
     const {d,card,caster,profile,aim,targets,objectTargets,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo,doorCell} = ctx;
     switch (profile.effect) {
+      case "absorb": {
+        const nextTurn = caster.ready > d.clock ? caster.ready : d.clock+DATA.round;
+        attach(ctx,caster,"absorbedElement",{type,seconds:nextTurn-d.clock});
+        attach(ctx,caster,"elementalStrike",{type,slot,availableAt:nextTurn,seconds:nextTurn-d.clock+DATA.round});
+        return;
+      }
       case "damage":
       case "rider":
         inflict(ctx);
@@ -473,7 +486,10 @@ const SPELL_RUNTIME = (() => {
     const beams = profile.cantripBeams ? cantripScale : (profile.beams ?? 1) + (profile.upcastBeams ? raise : 0);
     const allTargets = targets.length ? targets : objectTargets;
     const assignments = beams > 1 ? Array.from({length:beams},(_,i)=>allTargets[i % allTargets.length]) : allTargets;
-    const areaDamage = profile.area && !profile.woundedSides ? damageDice(d,
+    const trained = d.unitStats(caster.faction,caster.type,caster.level);
+    const rollDamage = (base,extra,raise,critical) => damageDice(d,base,extra,raise,critical,0,
+      trained.elementalAdept === (type ?? profile.type) ? 2 : 1);
+    const areaDamage = profile.area && !profile.woundedSides ? rollDamage(
       [profile.dice[0]*(!ctx.card.level ? cantripScale : 1),profile.dice[1],profile.dice[2]],profile.extra,raise,false) : null;
     const areaSecondary = profile.area && profile.secondary ? damageDice(d,profile.secondary,null,0,false) : null;
     if (profile.projectile === "missile") {
@@ -539,12 +555,16 @@ const SPELL_RUNTIME = (() => {
           base += rolled;
           if (rolled === sides && budget > 0) { budget--; pending++; }
         }
-      } else base = areaDamage ?? damageDice(d,dice,profile.extra,raise,critical);
+      } else base = areaDamage ?? rollDamage(dice,profile.extra,raise,critical);
       if (!isObject && profile.fiendUndeadBonus && /邪魔|亡灵|不死/.test(DATA.monsters[target.type]?.role ?? "")) {
         base += d.dice([1,8,0],critical);
       }
-      const secondary = profile.secondary ?
+      let secondary = profile.secondary ?
         {amount:areaSecondary ?? damageDice(d,profile.secondary,null,0,critical),type:secondType} : undefined;
+      if (rollType === "attack" && ["chill-touch","shocking-grasp","thorn-whip","steel-wind-strike"].includes(ctx.card.id)) {
+        const rider = meleeRider(d,caster,critical);
+        if (rider) secondary = [secondary,rider].filter(Boolean);
+      }
       if (event?.deferred) {
         ctx.riderResult = {damage:base,damageType};
         return;
@@ -569,8 +589,9 @@ const SPELL_RUNTIME = (() => {
   function deal(d,target,amount,type,saved,critical,caster,secondary) {
     if (caster) clearInvisibility(d,caster);
     d.hurt(target,saved ? Math.floor(amount/2) : amount,{critical,save:saved,damageType:type,
-      secondary:secondary && {...secondary,amount:saved ? Math.floor(secondary.amount/2) : secondary.amount},
-      physical:["挥砍","穿刺","钝击"].includes(type),source:caster});
+      secondary:secondary && (Array.isArray(secondary) ? secondary : [secondary]).map(part =>
+        ({...part,amount:saved ? Math.floor(part.amount/2) : part.amount})),
+      physical:["挥砍","穿刺","钝击"].includes(type),source:caster,spellDamage:true});
   }
 
   function displace(d,caster,target,feet) {
@@ -767,7 +788,7 @@ const SPELL_RUNTIME = (() => {
     const ward = has(d,target,"bladeWard") ? d.roll(4) : 0;
     const bless = has(d,caster,"bless") ? d.roll(4) : 0;
     const bane = has(d,caster,"bane") ? d.roll(4) : 0;
-    return bless - bane - ward - sync;
+    return bless - bane - ward - sync + Number(Boolean(d.militarySupport(caster)));
   }
 
   function saveModifier(d,unit,ability,isConcentration=false) {
@@ -788,14 +809,25 @@ const SPELL_RUNTIME = (() => {
   }
 
   function resistance(d,unit,type) {
+    const stats = DATA.raiders[unit.type];
     const shield = effect(d,unit,"fireShield");
-    return (shield && (shield.type === "火焰" ? type === "寒冷" : type === "火焰")) ||
+    return (stats?.physicalResist && ["挥砍","穿刺","钝击","暗蚀","黯蚀"].includes(type)) ||
+      type === "火焰" && stats?.fireResist || type === "毒素" && stats?.poisonResist ||
+      effect(d,unit,"absorbedElement")?.type === type && Boolean(type) ||
+      (shield && (shield.type === "火焰" ? type === "寒冷" : type === "火焰")) ||
       (type === "毒素" && has(d,unit,"poisonProtection")) ||
       (["挥砍","穿刺","钝击"].includes(type) && has(d,unit,"stoneskin")) ||
       effect(d,unit,"energyProtection")?.type === type && Boolean(type);
   }
 
-  return {cast,has,effect,consume,tick,armor,attackModifier,saveModifier,resistance,reduceDamage,
+  function meleeRider(d,unit,critical) {
+    const charge = effect(d,unit,"elementalStrike");
+    if (!charge || d.clock < charge.availableAt) return null;
+    consume(unit,charge);
+    return {amount:d.dice([charge.slot,6,0],critical),type:charge.type};
+  }
+
+  return {cast,has,effect,consume,tick,armor,attackModifier,saveModifier,resistance,reduceDamage,meleeRider,
     unconscious,paralyzed,incapacitated,canReact,canUseComponents,rollD20,endConcentration,endSleep,
     clearInvisibility,concealed,cannotSee,silence,zoneAt,zoneActive,zoneContains,moveZone,wake,restraint,areaTargets};
 })();

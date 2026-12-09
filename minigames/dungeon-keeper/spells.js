@@ -14,7 +14,8 @@ const SPELLS = (() => {
       id,name,english,level,school,classes:Object.freeze(classes),castingTime,range,components,duration,ritual,
       concentration:duration.startsWith("专注"), seconds:seconds(duration),
       material:material && Object.freeze({gold:material[0],consumed:material[1]}),
-      source:encodeURI(root + levelPages[level] + ".htm") + "#" + encodeURIComponent(anchor),
+      source:id === "absorb-elements" ? "https://www.dndbeyond.com/spells/2368-absorb-elements" :
+        encodeURI(root + levelPages[level] + ".htm") + "#" + encodeURIComponent(anchor),
       support:Object.hasOwn(SPELL_EFFECTS,id) ? "encounter" : "adapter"
     })];
   }));

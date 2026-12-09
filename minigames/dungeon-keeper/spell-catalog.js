@@ -2,6 +2,7 @@
 
 // PHB 2024. ID, Chinese/English name, level, school, class list, casting time, range, components, duration, optional priced material.
 const SPELL_CATALOG = [
+  ["absorb-elements","吸收元素","Absorb Elements",1,"防护",["德鲁伊","游侠","术士","法师"],"反应","自身","S","1轮",false,null,"Absorb_Elements"],
   ["acid-splash", "酸液飞溅", "Acid Splash", 0, "塑能", ["术士", "法师"], "动作", "60尺", "VS", "立即", false, null, "Acid_Splash"],
   ["blade-ward", "剑刃防护", "Blade Ward", 0, "防护", ["吟游诗人", "术士", "魔契师", "法师"], "动作", "自身", "VS", "专注，至多1分钟", false, null, "Blade_Ward"],
   ["chill-touch", "颤栗之触", "Chill Touch", 0, "死灵", ["术士", "魔契师", "法师"], "动作", "触碰", "VS", "立即", false, null, "Chill_Touch"],

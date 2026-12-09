@@ -195,7 +195,7 @@ const DATA = (() => {
     const magicSpell = build.magicSpell ?? 0;
     const spellStats = stats.spell || build.prepared?.length ? {
       spellModifier, spellAttackBonus: spellModifier + proficiency + magicSpell,
-      spellSaveDC: 8 + spellModifier + proficiency + magicSpell
+      spellSaveDC: stats.spellSaveDC ?? 8 + spellModifier + proficiency + magicSpell
     } : {};
     const gear = build.magicGear && build.replacesGear ?
       stats.gear.replace(build.replacesGear, build.magicGear) : [stats.gear, build.magicGear].filter(Boolean).join("、");
@@ -221,6 +221,7 @@ const DATA = (() => {
       description: novice ? (type === "fighter" ? "摸到地牢入口的见习前卫，拿着一把旧短剑。" :
         "装备简陋的见习弓手，和战士一起来碰碰运气。") : stats.description,
       attack: novice && type === "fighter" ? "短剑（Shortsword）" :
+        stats.special && stats.biography ? ({sword:"细剑",axe:"巨斧",bolt:"火焰箭"})[stats.weapon] ?? stats.attack :
         magicHit ? stats.attack.replace("（", ` +${magicHit}（`) : stats.attack,
       gear: novice ? (type === "fighter" ? "皮甲、旧短剑" : "布衣、短弓、箭袋") :
         build.gearText ?? [gear,build.potions ? "治疗药水 ×" + build.potions : ""].filter(Boolean).join("、"),
