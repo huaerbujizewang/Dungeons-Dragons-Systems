@@ -1646,6 +1646,7 @@
     unitMechanismInspector(root,unit);
     mechanismInspector(root,cell,unit);
     if (!dungeon.raid && dungeon.tiles[cell] === 2) {
+      const doorKey = MECHANISMS.installed(dungeon, cell).type;
       const actions = document.createElement("div");
       actions.className = "inspect-actions";
       const rotate = document.createElement("button");
@@ -1656,7 +1657,23 @@
         audio.play("confirm");
         autoSave();
       };
-      actions.append(rotate);
+      const move = document.createElement("button");
+      move.type = "button";
+      move.textContent = "移动";
+      move.onclick = () => {
+        tool = { group: "buildings", key: doorKey, source: cell, moving: true };
+        message("请选择要移动到的空地板。");
+        refresh();
+      };
+      const sell = document.createElement("button");
+      sell.type = "button";
+      sell.textContent = "出售";
+      sell.onclick = () => {
+        const error = dungeon.change("sellDoor", cell);
+        if (error) message(error);
+        else { doorDirections.delete(cell); selection = null; tool = null; refresh(); }
+      };
+      actions.append(rotate, move, sell);
       root.append(actions);
     }
     if (!dungeon.raid && (group === "monsters" || group === "traps") && cell != null && dungeon.entryProtected(cell)) {
@@ -1683,19 +1700,22 @@
     }
     if (!dungeon.raid && placement && DATA.monsters[placement.type]) addGuardOrders(root, placement);
     if (!dungeon.raid && cell != null && (vault || placement)) {
+      const isNeedle = placement?.type === "needle";
+      const moveGroup = isNeedle ? "traps" : group;
+      const moveKey = isNeedle ? "needle" : key;
       const actions = document.createElement("div");
       actions.className = "inspect-actions";
       const move = document.createElement("button");
       move.type = "button";
-      move.textContent = vault ? "免费搬迁" : "移动";
+      move.textContent = vault ? "免费搬迁" : isNeedle ? "移动毒针" : "移动";
       move.onclick = () => {
-        tool = { group, key, source: cell, moving:true };
+        tool = { group: moveGroup, key: moveKey, source: cell, moving:true };
         message("可切换到已开放楼层，再选目标格。跨层搬动守军会清除原楼层指令和巡逻路线。");
         refresh();
       };
       const sell = document.createElement("button");
       sell.type = "button";
-      sell.textContent = placement?.gift ? "收回赠礼" : placement?.relief ? "拆除" : "出售";
+      sell.textContent = isNeedle ? "拆出毒针" : placement?.gift ? "收回赠礼" : placement?.relief ? "拆除" : "出售";
       sell.onclick = () => {
         const error = dungeon.change("sell", cell);
         if (error) message(error);
@@ -1824,8 +1844,15 @@
   }
 
   function purchase(key, cell, source = null) {
+    const hadDoorDir = source != null && MECHANISMS.doors[key] && doorDirections.has(source);
+    const oldDir = hadDoorDir ? doorDirections.get(source) : null;
     const error = dungeon.change(key, cell, source);
     if (error) { message(error); return false; }
+    if (hadDoorDir) {
+      doorDirections.set(cell, oldDir);
+      doorDirections.delete(source);
+    }
+    if ((key === "sell" || key === "sellDoor") && dungeon.tiles[cell] !== 2) doorDirections.delete(cell);
     audio.play(source == null || key === "room" ? "build" : "move");
     if (key === "hoard") message("该宝库价值 +" + DATA.buildings.hoard.value +
       (dungeon.attractionValue >= DATA.tiers.at(-1).min ? " · 已达最高来敌档位" : ""));
@@ -1835,8 +1862,10 @@
   function movable(cell) {
     if (dungeon.vaultAt(cell)) return { group: "buildings", key: "vault", cell };
     const spot = dungeon.occupant(cell);
-    if (!spot) return null;
-    return { group: placementGroup(spot), key: spot.type, cell:spot.cell };
+    if (spot && spot.type !== "needle") return { group: placementGroup(spot), key: spot.type, cell:spot.cell };
+    if (dungeon.tiles[cell] === 2) return { group: "buildings", key: MECHANISMS.installed(dungeon, cell).type, cell };
+    if (spot) return { group: placementGroup(spot), key: spot.type, cell:spot.cell };
+    return null;
   }
 
   function selectedGuard() {

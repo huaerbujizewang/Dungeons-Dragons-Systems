@@ -110,7 +110,10 @@ const MECHANISMS = (() => {
       return;
     }
     if (to==null) delete doors[from];
-    else if (devices[from]) devices[to]=devices[from];
+    else {
+      if (doors[from]) { doors[to]=doors[from]; delete doors[from]; }
+      if (devices[from]) devices[to]=devices[from];
+    }
     delete devices[from];
     for (const setup of Object.values(devices)) if (setup.guard===from) setup.guard=to;
     d.mechanisms.links = links.flatMap(link=>{
@@ -562,7 +565,8 @@ const MECHANISMS = (() => {
     if (!value || isOpen(d,c)) return true;
     if (!able(d,unit) || d.distance(unit,d.point(c))>1.1) return false;
     const raider=unit.faction==="raiders";
-    if (raider && isHidden(d,c) || !raider && (managed(d,c) || lock(d,c))) return false;
+    if (!raider) return true;
+    if (isHidden(d,c)) return false;
     if (profile(d,c).solid) {
       if (raider && d.advancedProfile(unit).prepared?.includes("knock")) d.doorSay(unit,"stone",c,{allowed:[3]});
       return false;
@@ -652,7 +656,7 @@ const MECHANISMS = (() => {
 
   function blocks(d,unit,c) {
     if (!door(d,c) || isOpen(d,c)) return false;
-    return unit.faction==="monsters" ? managed(d,c) || Boolean(lock(d,c)) :
+    return unit.faction==="monsters" ? false :
       isHidden(d,c) || profile(d,c).solid || Boolean(r(d).blocked[c]);
   }
 
@@ -713,7 +717,7 @@ const MECHANISMS = (() => {
   function cross(d,unit,c) {
     const state=r(d);
     if (!state) return true;
-    if (!d.footprint(c,d.unitSpan(DATA.groups[unit.faction][unit.type]))
+    if (unit.faction!=="monsters" && !d.footprint(c,d.unitSpan(DATA.groups[unit.faction][unit.type]))
       .every(cell=>!door(d,cell) || isOpen(d,cell) || approach(d,unit,cell))) return false;
     const plate=unit.faction==="raiders" && d.advancedRaid() && state.seenDevices[c] && trigger(d,c);
     if (plate?.type==="plate" && matches(unit,plate.faction) && !state.signals[c]?.disabled &&

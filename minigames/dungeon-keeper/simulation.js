@@ -433,7 +433,10 @@ class Dungeon {
   }
 
   doorOpen(cell) {
-    if (MECHANISMS.door(this,cell)) return MECHANISMS.isOpen(this,cell);
+    if (MECHANISMS.door(this,cell)) {
+      return MECHANISMS.isOpen(this,cell) || this.units.some(unit => unit.hp > 0 && unit.faction === "monsters" &&
+        this.footprint(this.cellAt(unit.x, unit.y), this.unitSpan(DATA.monsters[unit.type])).includes(cell));
+    }
     return Boolean(this.raid?.breachedDoors?.includes(cell)) || this.units.some(unit => unit.hp > 0 &&
       this.distance(unit, this.point(cell)) < 0.82);
   }
@@ -870,16 +873,17 @@ class Dungeon {
     if (this.campaign?.collection) return "请先处理当前账单。";
     if (this.raid) return "探险期间不可改建。";
     const { monsters, traps, buildings } = DATA;
-    const item = monsters[tool] || traps[tool] || buildings[tool];
+    const item = tool === "sellDoor" ? buildings.sell : monsters[tool] || traps[tool] || buildings[tool];
     if (!item) return "请选择建造项目。";
-    if (!this.availableTool(tool) && !(source != null && monsters[tool] &&
+    if (!this.availableTool(tool === "sellDoor" ? "sell" : tool) && !(source != null && monsters[tool] &&
         this.placements.some(entry => entry.cell === source && entry.type === tool))) return "请先购买对应组合包。";
     const crossFloor = source != null && WORLD.floorOf(source) !== WORLD.floorOf(cell);
     if (crossFloor && ["room","plan"].includes(tool)) return "请选择同一楼层上的目标。";
     const gift = source === null && this.giftRemaining(tool) > 0;
     if (source==null && MECHANISMS.devices[tool] && this.placements.filter(entry=>
         MECHANISMS.devices[entry.type]).length>=MECHANISMS.capacity(this)) return "联动机关容量已满。";
-    if (tool==="stoneGate" && Object.values(this.mechanisms.doors).filter(door=>door.type===tool).length>=
+    if (tool==="stoneGate" && source === null && Object.entries(this.mechanisms.doors)
+        .filter(([id,door])=>Number(id)!==cell && door.type===tool).length>=
         MECHANISMS.stoneLimit(this)) return "已达到全地牢厚重石门上限。";
     const rewardPending = gift && tool === CAMPAIGN.rewardMonster;
     if (source === null && (monsters[tool] || traps[tool] || tool === "relief")) {
@@ -920,6 +924,14 @@ class Dungeon {
         if (!excavated) return "选区里没有可开挖的岩层。";
         cost = excavated * item.cost;
         this.planCells(area);
+      } else if (tool === "sellDoor") {
+        if (this.tiles[cell] !== 2) return "这里没有可出售的门。";
+        const needle = this.placements.find(entry => entry.cell === cell && entry.type === "needle");
+        cost = -Math.floor(MECHANISMS.profile(this, cell).cost / 2) -
+          (needle ? Math.floor(traps.needle.cost / 2) : 0);
+        if (needle) this.placements = this.placements.filter(entry => entry !== needle);
+        MECHANISMS.relocate(this, cell);
+        this.tiles[cell] = 1;
       } else if (tool === "sell") {
         if (spot) {
           const price = monsters[spot.type] ? this.recruitmentPrice(spot.type) :
@@ -983,16 +995,36 @@ class Dungeon {
           }
         } else this.placements.push(tool === "relief" ? { cell, type: "arrows", relief: true } :
           gift ? { cell, type: tool, gift: true } : { cell, type: tool });
+      } else if (MECHANISMS.doors[tool]) {
+        if (vault || (spot && !(source === null && this.tiles[cell] === 2 && spot.type === "needle"))) {
+          return "先移动或出售格子里的布置。";
+        }
+        if (this.entryProtected(cell)) return "入口禁区内不能安装门。";
+        if (source !== null) {
+          if (this.tiles[source] !== 2 || MECHANISMS.installed(this, source).type !== tool) return "找不到要移动的门。";
+          if (cell === source) return "请选择其他地板。";
+          if (this.tiles[cell] !== 1) return "请选择空地板。";
+          this.tiles[source] = 1;
+          this.tiles[cell] = 2;
+          MECHANISMS.relocate(this, source, cell);
+          const needle = this.placements.find(entry => entry.cell === source && entry.type === "needle");
+          if (needle) needle.cell = cell;
+        } else if (this.tiles[cell] === 2) {
+          const current = MECHANISMS.installed(this, cell);
+          if (current.type === tool) return "这里已经安装了这种门。";
+          cost -= Math.floor(MECHANISMS.profile(this, cell).cost / 2);
+          this.mechanisms.doors[cell] = { ...current, type: tool };
+        } else {
+          if (this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
+          this.tiles[cell] = 2;
+          this.mechanisms.doors[cell] = { type: tool };
+        }
       } else {
-        const door = MECHANISMS.doors[tool];
-        const tile = door ? 2 : { floor: 1, wall: 0, water: 6 }[tool];
-        if (spot || vault) return "先移动或出售格子里的布置。";
+        const tile = { floor: 1, wall: 0, water: 6 }[tool];
+        if (spot || vault || this.tiles[cell] === 2) return "先移动或出售格子里的布置。";
         if (this.tiles[cell] === tile) return "这里已经是这种地形。";
-        if ((door || tool === "water") && this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
-        if (door && this.entryProtected(cell)) return "入口禁区内不能安装门。";
-        if (this.tiles[cell]===2) MECHANISMS.relocate(this,cell);
+        if (tool === "water" && this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
         this.tiles[cell] = tile;
-        if (door) this.mechanisms.doors[cell] = {type:tool};
       }
     }
 
@@ -1017,7 +1049,7 @@ class Dungeon {
         return "改建会切断巡逻路线，请先调整相关守军的巡逻点。";
       }
     }
-    if ((MECHANISMS.doors[tool] || ["plan","room","floor","wall","sell"].includes(tool)) &&
+    if ((MECHANISMS.doors[tool] || ["plan","room","floor","wall","sell","sellDoor"].includes(tool)) &&
         this.placements.some(entry=>DATA.monsters[entry.type])) {
       this.normalizeRooms();
       const examined = new Set();
@@ -3721,14 +3753,27 @@ class Dungeon {
     const point = this.point(focus.cell);
     if (this.clock >= (unit.ready ?? 0)) {
       if (this.facilityWeapon(unit,stats,point,false)) return false;
-      return here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
+      const step = here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
         Boolean(this.advancedSafeRoute(unit,focus.from)) && this.walk(unit,focus.from,dt);
+      if (!step) delete unit.deviceCover;
+      return step;
     }
-    if (!this.projectilePath(point,unit)) return false;
-    const cover = this.adjacent(here).find(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
-      !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
-      !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
-    return cover != null && this.walk(unit,cover,dt);
+    if (!this.projectilePath(point,unit)) {
+      unit.step = null;
+      return true;
+    }
+    const cover = (focus.cover != null && WORLD.walkable(this.raid.search.tiles[focus.cover]) &&
+      !this.projectilePath(point,this.point(focus.cover)) && !unit.knownTraps?.includes(focus.cover) ?
+      focus.cover : null) ??
+      this.adjacent(here).find(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
+        !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
+        !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
+    if (cover != null) {
+      focus.cover = cover;
+      return this.walk(unit,cover,dt);
+    }
+    unit.step = null;
+    return true;
   }
 
   noticeTraps(unit, stats) {
@@ -3773,19 +3818,63 @@ class Dungeon {
     return this.walk(unit, target, dt);
   }
 
-  facilityWeapon(unit, stats, point, allowMelee = false) {
+  facilityWeapon(unit, stats, point, allowMelee = false, origin = unit) {
     const canSpeak = weapon => !weapon.spellId || SPELL_RUNTIME.canUseComponents(this, unit, SPELLS.get(weapon.spellId), true);
     const ranged = stats.ranged ?? stats.range > 5;
-    if (allowMelee && !ranged && canSpeak(stats) && this.distance(unit, point) <= stats.range / DATA.feetPerTile + 0.06 &&
-        !this.closedGratingBetween(unit, point)) {
+    if (allowMelee && !ranged && canSpeak(stats) && this.distance(origin, point) <= stats.range / DATA.feetPerTile + 0.06 &&
+        !this.closedGratingBetween(origin, point)) {
       return stats;
     }
     const alt = ranged ? stats : (unit.ammo !== 0 && stats.altAttack ? { ...stats, ...stats.altAttack } : null);
     if (alt && (alt.ranged ?? alt.range > 5) && canSpeak(alt) &&
-        this.distance(unit, point) <= alt.range / DATA.feetPerTile && this.projectilePath(unit, point)) {
+        this.distance(origin, point) <= alt.range / DATA.feetPerTile && this.projectilePath(origin, point)) {
       return alt;
     }
     return null;
+  }
+
+  assistFacility(unit, stats, threats, dt) {
+    if (this.raid.retreat || unit.fleeing || unit.blindUntil > this.clock ||
+        SPELL_RUNTIME.has(this, unit, "blind") || threats.length > 0) return false;
+    const advanced = this.advancedRaid();
+    const ranged = stats.range > 5 ? stats : unit.ammo !== 0 && stats.altAttack ? { ...stats, ...stats.altAttack } : null;
+    const allies = this.livingRaiders();
+    const spotted = target => allies.some(ally =>
+      ally.deviceCover?.cell === target.cell ||
+      (this.sight(ally, target) && this.distance(ally, target) <= DATA.raiders[ally.type].sight + 1));
+    const facilities = [
+      ...this.trapStates.map(trap => this.turretTarget(trap.cell)).filter(t => t && this.canFight(t)),
+      ...((stats.sabotage || (advanced && ranged)) ?
+        this.placements.filter(entry => entry.type === "relay").map(entry => this.relayTarget(entry.cell)).filter(Boolean) : [])
+    ].filter(spotted).sort((a, b) => (a.kind === "turret" ? 0 : 1) - (b.kind === "turret" ? 0 : 1) ||
+      this.distance(unit, a) - this.distance(unit, b));
+    if (!facilities.length) return false;
+    const tiles = this.raid.search.tiles;
+    const here = this.cellAt(unit.x, unit.y);
+    const reachable = this.reachableCells(here, null, tiles, unit);
+    for (const target of facilities) {
+      let best = null;
+      let bestScore = Infinity;
+      for (const entry of reachable) {
+        if (entry.cost > 12) break;
+        const { cell, cost } = entry;
+        if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
+        if (cell !== here && allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) continue;
+        const point = this.point(cell);
+        const weapon = this.facilityWeapon(unit, stats, target, target.kind === "turret", point);
+        if (!weapon) continue;
+        const isRanged = weapon.ranged ?? weapon.range > 5;
+        const coverWait = allies.some(ally => ally !== unit && ally.deviceCover?.from === cell) ? 2 : 0;
+        const closePenalty = isRanged && this.distance(point, target) < 1.5 ? 1.5 : 0;
+        const score = cost + coverWait + closePenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          best = cell;
+        }
+      }
+      if (best != null && best !== here) return this.walk(unit, best, dt);
+    }
+    return false;
   }
 
   tryRelayShot(unit, stats, threats) {
@@ -3806,7 +3895,11 @@ class Dungeon {
     if (!candidate) return false;
     unit.ready ??= this.clock;
     if (!this.attackTurn(unit, candidate.target, candidate.weapon)) return false;
-    if (advanced) unit.deviceCover = {type:"relay",cell:candidate.target.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
+    if (advanced) {
+      const turret = this.trapStates.find(trap => !trap.disabled && this.trapStats(trap.type).turret &&
+        this.projectilePath(this.point(trap.cell), unit));
+      if (turret) unit.deviceCover = {type:"turret",cell:turret.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
+    }
     return true;
   }
 
@@ -3853,9 +3946,12 @@ class Dungeon {
       if (!scroll && ["knock","dispel-magic"].includes(id)) continue;
       const profile = SPELL_EFFECTS[id];
       if (!profile) continue;
-      const radius = profile.radius ?? profile.area?.size;
-      const factor = profile.area?.shape === "cube" || profile.shape === "cube" ? .5 : 1;
-      if (radius && this.livingRaiders().some(ally=>this.distance(ally,target)*DATA.feetPerTile <= radius*factor)) continue;
+      const area = profile.area || profile.zone || profile.effect === "thorns";
+      if (area) {
+        const affected = SPELL_RUNTIME.areaTargets(this,unit,target,profile);
+        if (affected.some(ally=>ally.faction===unit.faction) ||
+            !affected.some(enemy=>enemy.faction==="monsters")) continue;
+      }
       const innate = Boolean(scroll);
       const spellLevel = SPELLS.get(id)?.level ?? 0;
       const slot = innate ? spellLevel : this.lowestSpellSlot(unit,spellLevel);
@@ -4270,6 +4366,7 @@ class Dungeon {
       if (!this.walk(unit, DATA.entrance, dt) && this.raid.exitGoal!=null) this.walk(unit,this.raid.exitGoal,dt);
       return;
     }
+    if (raider && !contact && !usedRaiderAction && this.assistFacility(unit,stats,threats,dt)) return;
     if (raider && !contact && this.prioritizeLoot(unit,leader,threats,dt)) return;
     if (!raider && !order && !inReach && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
     if (inReach && (!focus || inReach.enemy === focus)) {

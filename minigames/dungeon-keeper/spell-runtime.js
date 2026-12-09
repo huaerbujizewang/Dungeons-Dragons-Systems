@@ -108,7 +108,7 @@ const SPELL_RUNTIME = (() => {
       {shape:profile.shape ?? "radius",size:profile.shape === "cube" ? profile.radius*2 : profile.radius} :
       profile.effect === "thorns" ? {shape:"radius",size:20} : null);
     if (!area) return [];
-    return selection(d,caster,{area,target:"any"},aim,null,Infinity,0);
+    return selection(d,caster,{area,target:profile.enemiesOnly ? "enemy" : "any",selective:profile.selective},aim,null,Infinity,0);
   }
 
   function visualizeCast(d,card,profile,{caster,from,aim,targets,type,power,destination}) {
@@ -334,6 +334,18 @@ const SPELL_RUNTIME = (() => {
     return entry;
   }
 
+  function protectAllies(ctx) {
+    const {d,caster,profile,targets} = ctx;
+    if (!(caster.sorceryPoints > 0) || !profile.area || !profile.roll || ["attack","direct"].includes(profile.roll)) {
+      return null;
+    }
+    const allies = targets.filter(target => target.faction === caster.faction && target !== caster && body(d,target));
+    if (!allies.length) return null;
+    caster.sorceryPoints--;
+    d.combatText(caster,"小心施法","#ffd89c");
+    return new Set(allies.slice(0,Math.max(1,ctx.modifier ?? 1)));
+  }
+
   function apply(ctx) {
     const {d,card,caster,profile,aim,targets,objectTargets,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo,doorCell} = ctx;
     switch (profile.effect) {
@@ -362,8 +374,10 @@ const SPELL_RUNTIME = (() => {
           if (restored > 0) d.combatText(target,`+${restored}`,"#9ce8a5");
         }
         return;
-      case "status":
+      case "status": {
+        const careful = profile.roll ? protectAllies(ctx) : null;
         for (const target of targets) {
+          if (careful?.has(target)) continue;
           if (profile.roll) d.warnGuards(target,caster,caster);
           if (!profile.roll || !d.savingThrow(target,profile.roll,dc,caster,{ignoreCover:profile.ignoreCover})) {
             const status = card.id === "blindness-deafness" && condition === "deaf" ? "deaf" : profile.status;
@@ -371,6 +385,7 @@ const SPELL_RUNTIME = (() => {
           }
         }
         return;
+      }
       case "temporary": {
         const value = (profile.fixed ?? d.dice(profile.dice))+(profile.extraFixed ?? 0)*raise;
         if (value >= (caster.tempHp ?? 0)) {
@@ -460,7 +475,9 @@ const SPELL_RUNTIME = (() => {
     const areaSecondary = profile.area && profile.secondary ? damageDice(d,profile.secondary,null,0,false) : null;
     if (profile.projectile === "missile") {
       const packets = new Map();
-      for (const [index,target] of assignments.entries()) {
+      const careful = protectAllies(ctx);
+    for (const [index,target] of assignments.entries()) {
+      if (careful?.has(target)) continue;
         if (!body(d,target)) continue;
         const packet = packets.get(target) ?? {total:0,indices:[]};
         packet.total += damageDice(d,profile.dice,null,0,false);
@@ -484,7 +501,9 @@ const SPELL_RUNTIME = (() => {
           secondary:areaSecondary ? {amount:areaSecondary,type:secondType} : undefined});
       }
     }
+    const careful = protectAllies(ctx);
     for (const [index,target] of assignments.entries()) {
+      if (careful?.has(target)) continue;
       const isObject = Boolean(target?.isObject);
       if (isObject && profile.hitsObjects) continue;
       if (!isObject && !body(d,target)) continue;
@@ -634,18 +653,49 @@ const SPELL_RUNTIME = (() => {
     for (const unit of d.units) {
       if ((unit.concentration != null || unit.markTarget != null) && incapacitated(d,unit)) endConcentration(unit);
     }
-    for (const zone of d.raid?.spellZones ?? []) {
-      if (zone.kind !== "web" || !zone.concentration || !zoneActive(d,zone)) continue;
-      const caster = d.units.find(unit => unit.id === zone.source);
-      if (caster?.faction !== "raiders") continue;
-      const occupants = d.units.filter(unit => body(d,unit) && d.canFight(unit) && zoneContains(d,zone,unit));
-      const alliesOnly = occupants.length && occupants.every(unit => unit.faction === caster.faction);
-      const blocksTravel = d.advancedRaid?.() && d.livingRaiders().some(unit=>
-        [d.raid.retreat ? DATA.entrance : d.raid.search.goal,unit.step].some(cell=>
-          Number.isInteger(cell) && zoneContains(d,zone,d.point(cell))));
-      if ((alliesOnly || blocksTravel) && occupants.every(unit=>unit.faction === caster.faction)) {
+    const livingEnemies = faction => d.units.filter(unit => unit.faction !== faction && body(d,unit) && d.canFight(unit));
+    const hasCombat = caster => caster.faction === "raiders" ?
+      d.livingRaiders().some(ally => d.visibleEnemies(ally,d.unitStats(ally.faction,ally.type,ally.level)).length > 0) :
+      livingEnemies(caster.faction).some(enemy => d.sight(caster,enemy));
+    const checkZoneDrop = (caster,occupants,enemiesOnly,harmful,insideFn,blocksDifficulty,label) => {
+      if (!caster || !livingEnemies(caster.faction).length) {
+        if (caster) {
+          endConcentration(caster);
+          d.combatText(caster,label);
+        }
+        return;
+      }
+      const alliesIn = enemiesOnly ? [] : occupants.filter(unit => unit.faction === caster.faction);
+      const enemiesIn = occupants.filter(unit => unit.faction !== caster.faction);
+      const blocksTravel = caster.faction === "raiders" && blocksDifficulty && d.advancedRaid?.() &&
+        d.livingRaiders().some(unit => [d.raid.retreat ? DATA.entrance : d.raid.search?.goal,unit.step]
+          .some(cell => Number.isInteger(cell) && insideFn(d.point(cell))));
+      if ((!hasCombat(caster) && !enemiesIn.length) ||
+          (harmful && !enemiesOnly && alliesIn.length > enemiesIn.length) ||
+          (blocksTravel && !enemiesIn.length)) {
         endConcentration(caster);
-        d.combatText(caster,"解除蛛网术");
+        d.combatText(caster,label);
+      }
+    };
+    for (const zone of d.raid?.spellZones ?? []) {
+      if (!zone.concentration || !zoneActive(d,zone)) continue;
+      const caster = d.units.find(unit => unit.id === zone.source);
+      if (!caster) continue;
+      const occupants = d.units.filter(unit => body(d,unit) && d.canFight(unit) && zoneContains(d,zone,unit));
+      checkZoneDrop(caster,occupants,Boolean(zone.enemiesOnly),Boolean(zone.dice || zone.restrain || zone.difficult),
+        point => zoneContains(d,zone,point),Boolean(zone.difficult),zone.kind === "web" ? "解除蛛网术" : "解除专注");
+    }
+    for (const area of d.raid?.thorns ?? []) {
+      if (area.until <= d.clock) continue;
+      const caster = d.units.find(unit => unit.id === area.source && unit.hp > 0 && unit.concentration === area.id);
+      if (!caster) continue;
+      const occupants = d.units.filter(unit => body(d,unit) && d.canFight(unit) && d.distance(area,unit) <= 4);
+      checkZoneDrop(caster,occupants,false,true,point => d.distance(area,point) <= 4,true,"解除专注");
+    }
+    for (const unit of d.units) {
+      if ((unit.concentration != null || unit.markTarget != null) && !livingEnemies(unit.faction).length &&
+          !d.units.some(other => effect(d,other,"haste")?.source === unit.id)) {
+        endConcentration(unit);
       }
     }
     for (const target of d.units) {
@@ -684,6 +734,10 @@ const SPELL_RUNTIME = (() => {
           if (d.savingThrow(target,entry.repeat,entry.dc)) consume(target,entry);
         }
       }
+    }
+    if (d.raid?.thorns) {
+      d.raid.thorns = d.raid.thorns.filter(area => area.until > d.clock &&
+        d.units.some(source => source.id === area.source && source.hp > 0 && source.concentration === area.id));
     }
     if (d.raid?.spellZones) {
       d.raid.spellZones = d.raid.spellZones.filter(zone=>zoneActive(d,zone));
