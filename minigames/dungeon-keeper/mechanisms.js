@@ -485,8 +485,9 @@ const MECHANISMS = (() => {
     return candidates.find(weapon=>{
       if (!weapon.dice || ["毒素","心灵"].includes(weapon.damageType)) return false;
       const ranged=weapon.ranged ?? weapon.range>5;
-      if (weapon.spellId==="fire-bolt") {
-        if (SPELL_RUNTIME.silence(d,unit)) return false;
+      if (weapon.spellId && SPELL_EFFECTS[weapon.spellId]?.roll==="attack") {
+        const card=SPELLS.get(weapon.spellId);
+        if (!card || !SPELL_RUNTIME.canUseComponents(d,unit,card,true)) return false;
       } else if (weapon.spell || weapon.spellId || ranged && unit.ammo===0) return false;
       return distance<=(ranged ? weapon.longRange ?? weapon.range : weapon.range)/DATA.feetPerTile+.06 &&
         (ranged ? d.projectilePath(unit,target,target.doorCell) :
@@ -521,21 +522,47 @@ const MECHANISMS = (() => {
         d.raid.search.planAt=0;
         continue;
       }
-      const shatterSlot=d.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shatter") ?
-        d.lowestSpellSlot(unit,2) : 0;
-      const shatterPoint=shatterSlot && [target,...d.adjacent(c).filter(cell=>WORLD.walkable(tiles[cell])).map(cell=>d.point(cell))]
-        .find(aim=>d.distance(aim,target)<=2 && d.distance(unit,aim)<=12 && d.sight(unit,aim,true) &&
-          !SPELL_RUNTIME.areaTargets(d,unit,aim,SPELL_EFFECTS["shatter"]).some(ally=>ally.faction==="raiders"));
-      if (shatterPoint) {
-        const res=d.castSpell("shatter",{caster:unit,point:shatterPoint,slot:shatterSlot});
-        if (res.ok) {
-          d.bossCue(unit.type,"special");
-          recordDoorAction(d,unit,c,"粉碎音波",isOpen(d,c) ? "门体已破坏" : "造成伤害");
-          unit.step=null;
-          return true;
+      const weapon=d.sight(unit,target,true) && doorWeapon(d,unit,target);
+      const prepared=(d.unitStats(unit.faction,unit.type,unit.level).prepared ?? [])
+        .map(id=>({id,spell:SPELLS.get(id),profile:SPELL_EFFECTS[id]}))
+        .filter(({id,spell,profile})=>spell && profile && !spell.concentration && !profile.trigger &&
+          profile.effect==="damage" && !["毒素","心灵"].includes(profile.type) && profile.roll!=="direct" &&
+          spell.level>=1 && spell.level<=3 && (id==="shatter" || target.hp>18 || !weapon))
+        .sort((a,b)=>(a.id==="shatter" ? 0 : 1)-(b.id==="shatter" ? 0 : 1) || a.spell.level-b.spell.level);
+      if (!unit.combo && (unit.ready ?? 0)<=d.clock && !(unit.slotUntil>d.clock)) {
+        for (const {id,spell,profile} of prepared) {
+          if (!SPELL_RUNTIME.canUseComponents(d,unit,spell)) continue;
+          const slot=d.lowestSpellSlot(unit,spell.level);
+          if (!slot) continue;
+          const range=spell.range==="触碰" ? 5 : spell.range.startsWith("自身") ?
+            (profile.area?.size ?? 15) : Number.parseInt(spell.range,10) || 60;
+          if (profile.area) {
+            const directional=["cone","line","forwardCube"].includes(profile.area.shape);
+            const candidates=directional ? [target] :
+              [target,...d.adjacent(c).filter(cell=>WORLD.walkable(tiles[cell])).map(cell=>d.point(cell))];
+            const aim=candidates.find(point=>d.distance(unit,point)*DATA.feetPerTile<=range+1e-8 &&
+              d.sight(unit,point,true) &&
+              SPELL_RUNTIME.areaTargets(d,unit,point,profile).every(ally=>ally.faction!=="raiders") &&
+              d.distance(point,target)*DATA.feetPerTile<=(profile.area.size ?? 10)+1e-8);
+            if (!aim) continue;
+            const res=d.castSpell(id,{caster:unit,point:aim,slot});
+            if (res.ok) {
+              if (id==="shatter") d.bossCue(unit.type,"special");
+              recordDoorAction(d,unit,c,spell.name,isOpen(d,c) ? "门体已破坏" : "造成伤害");
+              unit.step=null;
+              return true;
+            }
+          } else if (profile.roll==="attack" && d.distance(unit,target)*DATA.feetPerTile<=range+1e-8 &&
+              d.sight(unit,target,true)) {
+            const res=d.castSpell(id,{caster:unit,target,slot});
+            if (res.ok) {
+              recordDoorAction(d,unit,c,spell.name,isOpen(d,c) ? "门体已破坏" : "造成伤害");
+              unit.step=null;
+              return true;
+            }
+          }
         }
       }
-      const weapon=d.sight(unit,target,true) && doorWeapon(d,unit,target);
       if (!weapon) return d.walk(unit,c,dt);
       const party=d.activeRaiders().filter(ally=>ally!==unit && able(d,ally) && !state.tasks[ally.id]);
       const company=party.some(ally=>d.sight(ally,target,true) &&

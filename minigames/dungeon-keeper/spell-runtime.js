@@ -75,6 +75,9 @@ const SPELL_RUNTIME = (() => {
       area.shape === "line" ? lateral <= .5 : lateral <= front/2);
   }
 
+  const hitsObjects = profile => Boolean(profile?.hitsObjects ||
+    (profile?.effect === "damage" && profile.area && !profile.selective && !["毒素","心灵"].includes(profile.type)));
+
   function selection(d,caster,profile,aim,chosen,feet,raise,preCast=false) {
     if (profile.target === "point") return [];
     const max = (profile.count ?? Infinity) + (profile.extraTargets ?? 0)*raise;
@@ -231,7 +234,7 @@ const SPELL_RUNTIME = (() => {
         aim !== caster && cannotSee(d,aim,caster) && !profile.area))) return {ok:false,code:"out-of-reach"};
     const raise = slot-card.level;
     const selected = selection(d,caster,profile,aim,targets,feet,raise,preCast);
-    const objectTargets = profile.hitsObjects ? areaObjects(d,caster,aim,profile.area) :
+    const objectTargets = hitsObjects(profile) ? areaObjects(d,caster,aim,profile.area) :
       directObject ? [directObject] : [];
     if (profile.target !== "point" && !selected.length && !objectTargets.length && !zone && doorCell == null) {
       return {ok:false,code:"no-valid-target"};
@@ -495,7 +498,8 @@ const SPELL_RUNTIME = (() => {
     }
     const damageType = profile.secondaryChoice ? profile.type : type ?? profile.type;
     const secondType = profile.secondaryChoice ? type ?? profile.secondaryType : profile.secondaryType;
-    if (profile.hitsObjects && objectTargets.length) {
+    const canHitObjects = hitsObjects(profile);
+    if (canHitObjects && objectTargets.length) {
       for (const obj of objectTargets) {
         d.damageObject(caster,obj,{hit:true,damage:areaDamage,damageType,
           secondary:areaSecondary ? {amount:areaSecondary,type:secondType} : undefined});
@@ -505,7 +509,7 @@ const SPELL_RUNTIME = (() => {
     for (const [index,target] of assignments.entries()) {
       if (careful?.has(target)) continue;
       const isObject = Boolean(target?.isObject);
-      if (isObject && profile.hitsObjects) continue;
+      if (isObject && canHitObjects) continue;
       if (!isObject && !body(d,target)) continue;
       if (isObject && !d.objectTarget(target)) continue;
       let critical = profile.effect === "rider" && Boolean(event?.critical);

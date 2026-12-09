@@ -1148,7 +1148,8 @@
     role.className = "role";
     role.textContent = stats.role || DATA.groupNames[group];
     heading.append(title, role);
-    if (stats.hp && group !== "traps") {
+    const isUnit = group === "monsters" || group === "raiders";
+    if (stats.hp && isUnit) {
       const picture = document.createElement("div");
       const dot = document.createElement("span");
       picture.className = "portrait";
@@ -1161,11 +1162,11 @@
     header.append(heading);
     const description = document.createElement("p");
     description.className = "profile-description";
-    description.textContent = stats.description;
+    description.textContent = stats.description ?? "";
     const attributes = document.createElement("dl");
     attributes.className = "attributes";
     const values = [];
-    if (stats.hp && group !== "traps") {
+    if (stats.hp && isUnit) {
       if (stats.level != null) values.push(["等级", variant?.opening ? "1（初次探险）" : stats.level]);
       if (stats.buildRole) values.push(["构筑",stats.buildRole]);
       if (stats.potions) values.push(["治疗药水",unit?.potions ?? stats.potions]);
@@ -3420,52 +3421,56 @@
   let lastAutoSave = dungeon.clock;
   const step = 1 / 40;
   function frame(time) {
-    const elapsed = Math.min(0.075, (time - previousTime) / 1000);
-    previousTime = time;
-    if (time >= refreshAt && dungeon.campaign?.mainline.scenes.length && !anyDialogOpen()) {
-      showCampaignScene();
-    }
-    if (dungeon.raid && !paused && !anyDialogOpen()) {
-      accumulator = Math.min(accumulator + elapsed * speed, 6 * step);
-      const deadline = performance.now() + 7;
-      let steps = 0;
-      // Keep a live draw even when a burst of AI work cannot keep up at 4x.
-      while (accumulator >= step && dungeon.raid && !anyDialogOpen() &&
-          (steps===0 || performance.now()<deadline)) {
-        accumulator -= step;
-        steps++;
-        dungeon.step(step);
+    try {
+      const elapsed = Math.min(0.075, (time - previousTime) / 1000);
+      previousTime = time;
+      if (time >= refreshAt && dungeon.campaign?.mainline.scenes.length && !anyDialogOpen()) {
+        showCampaignScene();
       }
-      if (dungeon.clock < lastAutoSave) lastAutoSave = dungeon.clock;
-      if (dungeon.raid && (waveRefresh || dungeon.clock - lastAutoSave > 5)) {
-        lastAutoSave = dungeon.clock;
-        autoSave();
-      }
-    } else accumulator = 0;
-    if (waveRefresh) {
-      waveRefresh = false;
-      refresh();
-      logRefresh = false;
-    }
-    if (time >= refreshAt) {
-      if (logRefresh) {
-        refreshLog();
+      if (dungeon.raid && !paused && !anyDialogOpen()) {
+        accumulator = Math.min(accumulator + elapsed * speed, 6 * step);
+        const deadline = performance.now() + 7;
+        let steps = 0;
+        // Keep a live draw even when a burst of AI work cannot keep up at 4x.
+        while (accumulator >= step && dungeon.raid && !anyDialogOpen() &&
+            (steps===0 || performance.now()<deadline)) {
+          accumulator -= step;
+          steps++;
+          dungeon.step(step);
+        }
+        if (dungeon.clock < lastAutoSave) lastAutoSave = dungeon.clock;
+        if (dungeon.raid && (waveRefresh || dungeon.clock - lastAutoSave > 5)) {
+          lastAutoSave = dungeon.clock;
+          autoSave();
+        }
+      } else accumulator = 0;
+      if (waveRefresh) {
+        waveRefresh = false;
+        refresh();
         logRefresh = false;
       }
-      setText("timer", stamp(dungeon.clock));
-      if (dungeon.raid) {
-        setText("gold", sandbox ? "∞" : dungeon.gold);
-        setText("treasure", dungeon.treasure);
-        setText("phase", phaseLabel());
-        setText("party-detail", partyStatus(dungeon.raid));
-        if (selection?.key === "vault" || dungeon.tiles[selection?.cell]===2 ||
-            MECHANISMS.devices[selection?.key]) refreshInspector();
-        refreshStats();
-        if (selection?.id) refreshInspector();
+      if (time >= refreshAt) {
+        if (logRefresh) {
+          refreshLog();
+          logRefresh = false;
+        }
+        setText("timer", stamp(dungeon.clock));
+        if (dungeon.raid) {
+          setText("gold", sandbox ? "∞" : dungeon.gold);
+          setText("treasure", dungeon.treasure);
+          setText("phase", phaseLabel());
+          setText("party-detail", partyStatus(dungeon.raid));
+          if (selection?.key === "vault" || dungeon.tiles[selection?.cell]===2 ||
+              MECHANISMS.devices[selection?.key]) refreshInspector();
+          refreshStats();
+          if (selection?.id) refreshInspector();
+        }
+        refreshAt = time + 230;
       }
-      refreshAt = time + 230;
+      draw();
+    } catch (error) {
+      console.error(error);
     }
-    draw();
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
