@@ -1,11 +1,6 @@
 "use strict";
 
 const SPELL_RUNTIME = (() => {
-  const native = Object.freeze({
-    attack: ["fire-bolt","produce-flame","eldritch-blast","sorcerous-burst"],
-    hex: ["blindness-deafness","faerie-fire","grease"],
-    monster: ["shield-of-faith","destructive-wave","hold-monster","spike-growth"]
-  });
   const statusActive = (d,entry) => entry.until > d.clock && (!entry.concentration || d.units.some(source =>
     source.id === entry.source && source.hp > 0 && source.concentration === entry.concentration));
   const statusEffects = (d,unit) => (unit.spellEffects ?? []).filter(entry => statusActive(d,entry));
@@ -47,13 +42,21 @@ const SPELL_RUNTIME = (() => {
   const consume = (unit,entry) => {
     if (entry) unit.spellEffects = unit.spellEffects.filter(other => other !== entry);
   };
-  const pointFor = (d,point) => point && d.cellAt(point.x,point.y) >= 0;
+  const pointFor = (d,point) => {
+    if (!point) return false;
+    const cell = d.cellAt(point.x,point.y);
+    return cell >= 0 && WORLD.walkable(d.tiles[cell]);
+  };
   const body = (d,unit) => unit && d.units.includes(unit) && (unit.hp > 0 || d.downed(unit)) && !has(d,unit,"banished");
   const relation = (caster,target,value) => value === "any" || (value === "self" ? caster === target :
     value === "ally" ? caster.faction === target.faction : caster.faction !== target.faction);
-  const within = (d,from,to,feet) => d.distance(from,to) * DATA.feetPerTile <= feet + 1e-8;
+  const within = (d,from,to,feet) => d.combatDistance(from,to) * DATA.feetPerTile <= feet + 1e-8;
   const rangeOf = (card,profile) => profile.range ?? (card.range === "触碰" ? 5 :
     card.range.startsWith("自身") ? 0 : card.range.endsWith("尺") ? Number.parseInt(card.range,10) : Infinity);
+  const canUseComponents = (d,caster,card,innate=false) => {
+    const subtle = caster.type === "vera" && ["惑控","幻术"].includes(card.school) && !innate;
+    return subtle || !card.components.includes("V") || !silence(d,caster);
+  };
   const damageDice = (d,base,extra,raise,critical,bonus=0) =>
     d.dice([base[0],base[1],(base[2] ?? 0)+bonus],critical) + (extra && raise ? d.dice([extra[0]*raise,extra[1],0],critical) : 0);
 
@@ -72,7 +75,7 @@ const SPELL_RUNTIME = (() => {
       area.shape === "line" ? lateral <= .5 : lateral <= front/2);
   }
 
-  function selection(d,caster,profile,aim,chosen,feet,raise) {
+  function selection(d,caster,profile,aim,chosen,feet,raise,preCast=false) {
     if (profile.target === "point") return [];
     const max = (profile.count ?? Infinity) + (profile.extraTargets ?? 0)*raise;
     const candidates = profile.target === "self" ? [caster] :
@@ -83,12 +86,21 @@ const SPELL_RUNTIME = (() => {
     const types = profile.typeGate === "humanoid" ? t => t.faction === "raiders" ||
       DATA.monsters[t.type]?.role?.includes("类人") :
       profile.typeGate === "beast" ? t => DATA.monsters[t.type]?.role?.includes("野兽") : () => true;
-    return candidates.filter(target => body(d,target) && relation(caster,target,profile.target) && types(target) &&
-      d.canFight(target) && inside(d,caster,aim,target,profile.area) &&
+    return candidates.filter(target => body(d,target) && relation(caster,target,profile.target) &&
+      (!profile.selective || chosen?.length || profile.effect === "heal" || target.faction !== caster.faction) &&
+      types(target) && (d.canFight(target) || preCast && target === caster) && inside(d,caster,aim,target,profile.area) &&
       (profile.area ? d.trace(origin,target,cell=>WORLD.walkable(d.tiles[cell]) &&
         (d.tiles[cell] !== 2 || d.doorOpen(cell) || MECHANISMS.bars(d,cell))) :
         within(d,caster,target,feet) && d.sight(caster,target) && !concealed(d,caster,target)))
       .slice(0,max);
+  }
+
+  function areaObjects(d,caster,aim,area) {
+    if (!area) return [];
+    const origin = ["radius","cube"].includes(area.shape) ? aim : caster;
+    const clear = cell => WORLD.walkable(d.tiles[cell]) && (d.tiles[cell] !== 2 || d.doorOpen(cell) || MECHANISMS.bars(d,cell));
+    return d.attackableObjects().filter(obj => d.distance(origin,obj) !== Infinity &&
+      inside(d,caster,aim,obj,area) && d.trace(origin,obj,clear,true));
   }
 
   function areaTargets(d,caster,aim,profile) {
@@ -97,39 +109,6 @@ const SPELL_RUNTIME = (() => {
       profile.effect === "thorns" ? {shape:"radius",size:20} : null);
     if (!area) return [];
     return selection(d,caster,{area,target:"any"},aim,null,Infinity,0);
-  }
-
-  function resolveNative(d,card,request) {
-    const {caster,target,mode,stats,threats,power} = request;
-    if (mode === "attack") {
-      if (!native.attack.includes(card.id)) return false;
-      d.launchAttack(caster,target,stats,threats);
-      return true;
-    }
-    if (mode === "heal") {
-      if (card.id !== "healing-word") return false;
-      d.applyHealingWord(caster,target,stats,request.slotIndex);
-      return true;
-    }
-    if (mode === "hex") {
-      if (!native.hex.includes(card.id)) return false;
-      d.applyHexSpell(caster,target,request.hex,request.targets,request.dc);
-      return true;
-    }
-    if (mode === "decoy" && card.id === "minor-illusion") {
-      d.applyMinorIllusion(caster,request.cell,request.dc);
-      return true;
-    }
-    if (mode === "monster" && native.monster.includes(card.id)) {
-      if (card.id === "shield-of-faith") d.applyFaith(caster);
-      else d.applyMonsterPower(caster,power,request.origin,request.targets);
-      return true;
-    }
-    if (mode === "rider") {
-      if (card.id === "hunters-mark") { d.applyHunterMark(caster,target); return true; }
-      if (card.id === "divine-smite") return {damage:d.applyDivineSmite(caster,request.critical)};
-    }
-    return false;
   }
 
   function visualizeCast(d,card,profile,{caster,from,aim,targets,type,power,destination}) {
@@ -155,76 +134,108 @@ const SPELL_RUNTIME = (() => {
     }
   }
 
-  function cast(d,card,request,adapter) {
-    if (request.mode) {
-      if (!request.caster || !d.units.includes(request.caster) || incapacitated(d,request.caster)) {
-        return {ok:false,code:"invalid-encounter-cast"};
+  function commitCast(d,card,caster,slot,channel,request) {
+    clearInvisibility(d,caster);
+    if (!request.transfer) spend(caster,card,slot,request);
+    const trained = d.unitStats(caster.faction,caster.type,caster.level);
+    if (card.level && !request.innate && !request.transfer) {
+      if (!request.preCast && card.castingTime !== "反应") caster.slotUntil = d.clock+DATA.round;
+      if (trained.abjurer && card.school === "防护") {
+        const maxWard = 2*caster.level+trained.int;
+        caster.arcaneWard = caster.arcaneWard == null ? maxWard : Math.min(maxWard,caster.arcaneWard+2*slot);
       }
-      if (card.components.includes("V") && silence(d,request.caster)) return {ok:false,code:"component-unavailable"};
-      if (request.mode === "monster" && BOSS_COMBAT.counter(d,request.caster,card.id)) return {ok:false,code:"countered"};
-      if (request.caster) clearInvisibility(d,request.caster);
-      const applied = resolveNative(d,card,request);
-      if (applied && request.mode !== "attack") {
-        const {caster,target,targets,origin,power,cell} = request;
-        const from = {x:caster.x,y:caster.y};
-        visualizeCast(d,card,SPELL_EFFECTS[card.id],{caster,from,
-          aim:origin ?? target ?? (cell != null ? d.point(cell) : caster),targets:targets ?? (target ? [target] : []),power});
-      }
-      return applied ? {ok:true,...(applied === true ? {} : applied)} : {ok:false,code:"invalid-encounter-cast"};
     }
-    const {caster, target, point, targets, type, condition, passenger, event, teleportTo} = request;
+    if (!request.preCast && !request.replaceAttack) caster[channel] = d.clock + DATA.round;
+  }
+
+  function resolveDispelDoor(d,request) {
+    const cell = request.doorCell ?? request.target?.doorCell ??
+      (request.point ? d.cellAt(request.point.x,request.point.y) : null);
+    if (cell == null || !MECHANISMS.door(d,cell) || MECHANISMS.isOpen(d,cell)) return null;
+    return MECHANISMS.installed(d,cell)?.lock === "arcane" && !MECHANISMS.door(d,cell)?.unlocked ? cell : null;
+  }
+
+  function cast(d,card,request,adapter) {
+    const {caster, target, point, targets, type, condition, passenger, event, teleportTo, preCast, replaceAttack} = request;
     if (targets != null && !Array.isArray(targets)) return {ok:false,code:"invalid-targets"};
     const profile = SPELL_EFFECTS[card.id];
     if (!profile && !adapter) return {ok:false,code:"needs-scene-adapter",adapter:card.id};
     const slot = request.slot ?? card.level;
-    if (!Number.isInteger(slot) || slot < card.level || slot > 5 || (!card.level && slot !== 0)) return {ok:false,code:"invalid-slot"};
-    if (!caster || caster.hp <= 0 || (card.level && !request.innate && (caster.spellSlots?.[slot-1] ?? 0) < 1)) {
+    const maxSlot = request.innate ? 9 : 5;
+    if (!Number.isInteger(slot) || slot < card.level || slot > maxSlot || (!card.level && slot !== 0)) {
+      return {ok:false,code:"invalid-slot"};
+    }
+    if (!caster || caster.hp <= 0 ||
+        (card.level && !request.innate && !request.transfer && (caster.spellSlots?.[slot-1] ?? 0) < 1)) {
       return {ok:false,code:"caster-or-slot-unavailable"};
     }
-    if (card.level && !request.innate && DATA.raiders[caster.type]?.mainline && caster.slotUntil > d.clock) {
+    if (card.level && !request.innate && !request.transfer && !preCast && card.castingTime !== "反应" &&
+        caster.slotUntil > d.clock) {
       return {ok:false,code:"spell-slot-used"};
     }
-    if (card.material && !request.innate && (!(request.material?.gold >= card.material.gold) || request.material.spent)) {
+    if (card.material && !request.innate && !request.transfer &&
+        (!(request.material?.gold >= card.material.gold) || request.material.spent)) {
       return {ok:false,code:"missing-material"};
     }
-    if (!profile) {
-      if (!adapter.canCast(d,card,request)) return {ok:false,code:"scene-cast-blocked"};
-      const result = adapter.apply(d,card,request);
-      if (result?.ok) spend(caster,card,slot,request);
-      return result ?? {ok:false,code:"scene-cast-blocked"};
+    if (!d.raid || !d.units.includes(caster) || incapacitated(d,caster) ||
+        (!preCast && (!body(d,caster) || !d.canFight(caster)))) {
+      return {ok:false,code:"caster-unavailable"};
     }
-    if (!d.raid || !body(d,caster) || !d.canFight(caster) ||
-        incapacitated(d,caster)) return {ok:false,code:"caster-unavailable"};
-    if (profile.trigger && (event?.kind !== profile.trigger || event.used || !Number.isFinite(event.at) ||
+    if (profile?.trigger && (event?.kind !== profile.trigger || event.used || !Number.isFinite(event.at) ||
         event.at < d.clock - DATA.round || (event.caster != null && event.caster !== caster))) {
       return {ok:false,code:"missing-trigger"};
     }
     const channel = card.castingTime === "附赠动作" ? "bonusUntil" : card.castingTime === "反应" ? "reactionAt" : "ready";
-    if (caster[channel] > d.clock || (channel === "ready" && caster.combo) ||
-        (channel === "reactionAt" && (!canReact(d,caster) || has(d,caster,"noOpportunity") && event?.kind === "opportunity"))) {
+    if (!preCast && !replaceAttack && (caster[channel] > d.clock || (channel === "ready" && caster.combo) ||
+        (channel === "reactionAt" && (!canReact(d,caster) || has(d,caster,"noOpportunity") && event?.kind === "opportunity")))) {
       return {ok:false,code:"action-unavailable"};
     }
-    if (card.castingTime.endsWith("分钟") || card.castingTime.endsWith("小时")) return {ok:false,code:"needs-scene-adapter",adapter:card.id};
+    if (profile && (card.castingTime.endsWith("分钟") || card.castingTime.endsWith("小时"))) {
+      return {ok:false,code:"needs-scene-adapter",adapter:card.id};
+    }
     if (request.castEvent?.cancelled) {
-      caster[channel] = d.clock + DATA.round;
+      if (!preCast && !replaceAttack) caster[channel] = d.clock + DATA.round;
       return {ok:false,code:"countered"};
     }
-    const subtle = caster.type === "vera" && ["惑控","幻术"].includes(card.school) && !request.innate;
-    if (!subtle && card.components.includes("V") && silence(d,caster)) return {ok:false,code:"component-unavailable"};
+    if (!canUseComponents(d,caster,card,request.innate)) return {ok:false,code:"component-unavailable"};
+    if (!profile) {
+      if (!adapter.canCast(d,card,request)) return {ok:false,code:"scene-cast-blocked"};
+      if (card.level && !preCast && BOSS_COMBAT.counter(d,caster,card.id)) {
+        if (!replaceAttack) caster[channel] = d.clock + DATA.round;
+        return {ok:false,code:"countered"};
+      }
+      const result = adapter.apply(d,card,request);
+      if (!result?.ok) return result ?? {ok:false,code:"scene-cast-blocked"};
+      commitCast(d,card,caster,slot,channel,request);
+      if (!preCast) {
+        d.combatText(caster,card.name);
+        d.onEvent("sound","magic");
+      }
+      return result;
+    }
     if (type && !profile.types?.includes(type)) return {ok:false,code:"invalid-damage-type"};
     const zone = profile.effect === "dispel" && d.raid.spellZones?.find(entry =>
       entry === event?.zone || entry.id === event?.zoneId);
-    const aim = profile.target === "self" || profile.area?.self ? caster : zone || point || target || targets?.[0];
+    const doorCell = profile.effect === "dispel" && !zone ? resolveDispelDoor(d,request) : null;
+    const directObject = !profile.area && (profile.roll === "attack" || profile.effect === "dispel") &&
+      target?.isObject ? d.objectTarget(target) : null;
+    const aim = profile.target === "self" || profile.area?.self || profile.follows ? caster :
+      zone || (doorCell != null ? d.point(doorCell) : null) || directObject || point || target || targets?.[0];
     if (!pointFor(d,aim)) return {ok:false,code:"invalid-target"};
-    let feet = profile.trigger === "meleeHit" ? 5 : rangeOf(card,profile);
+    let feet = profile.trigger === "meleeHit" ? 5 + (0.06 + DATA.meleeLunge) * DATA.feetPerTile : rangeOf(card,profile);
     if (profile.scalingRange) feet *= (caster.level >= 17 ? 8 : caster.level >= 11 ? 4 : caster.level >= 5 ? 2 : 1);
     const directional = profile.area && ["line","cone","forwardCube"].includes(profile.area.shape);
+    const revealAim = profile.target === "point" || Boolean(profile.area || profile.zone || doorCell != null || directObject);
     if (d.distance(caster,aim) === Infinity || (!directional && !within(d,caster,aim,feet)) ||
-        (!profile.ignoreSight && !directional && (!d.sight(caster,aim,profile.target === "point") ||
+        (!profile.ignoreSight && !directional && (!d.sight(caster,aim,revealAim) ||
         aim !== caster && cannotSee(d,aim,caster) && !profile.area))) return {ok:false,code:"out-of-reach"};
     const raise = slot-card.level;
-    const selected = selection(d,caster,profile,aim,targets,feet,raise);
-    if (profile.target !== "point" && !selected.length && !zone) return {ok:false,code:"no-valid-target"};
+    const selected = selection(d,caster,profile,aim,targets,feet,raise,preCast);
+    const objectTargets = profile.hitsObjects ? areaObjects(d,caster,aim,profile.area) :
+      directObject ? [directObject] : [];
+    if (profile.target !== "point" && !selected.length && !objectTargets.length && !zone && doorCell == null) {
+      return {ok:false,code:"no-valid-target"};
+    }
     if (profile.effect === "stabilize" && !selected.some(unit=>d.downed(unit))) return {ok:false,code:"no-downed-target"};
     if (card.id === "minor-illusion" && caster.faction !== "monsters") return {ok:false,code:"needs-scene-adapter",adapter:card.id};
     if (["energyProtection","resistance","fireShield"].includes(profile.status) && !type) return {ok:false,code:"missing-damage-type"};
@@ -248,39 +259,38 @@ const SPELL_RUNTIME = (() => {
     const bonus = (trained.magicSpell ?? 0) + (trained.difficultyBonus ?? 0);
     const attack = request.attackBonus ?? modifier+trained.proficiency+bonus;
     const dc = request.saveDC ?? 8+modifier+trained.proficiency+bonus+
-      Number(Boolean(trained.mainline && trained.innate && caster.innateUntil > d.clock));
+      Number(Boolean(trained.innate && caster.innateUntil > d.clock));
     if (![modifier,attack,dc].every(Number.isFinite)) return {ok:false,code:"invalid-spell-stat"};
 
-    if (card.level && !profile.trigger && BOSS_COMBAT.counter(d,caster,card.id)) {
-      caster[channel] = d.clock + DATA.round;
+    if (card.level && !profile.trigger && !preCast && BOSS_COMBAT.counter(d,caster,card.id)) {
+      if (!replaceAttack) caster[channel] = d.clock + DATA.round;
       return {ok:false,code:"countered"};
     }
-    clearInvisibility(d,caster);
-    spend(caster,card,slot,request);
-    if (card.level && !request.innate && trained.mainline) {
-      caster.slotUntil = d.clock+DATA.round;
-      if (trained.abjurer && card.school === "防护") {
-        caster.arcaneWard = Math.min(2*caster.level+trained.int,(caster.arcaneWard ?? 0)+2*slot);
-      }
-    }
-    caster[channel] = d.clock + DATA.round;
+    commitCast(d,card,caster,slot,channel,request);
     if (event && profile.trigger) event.used = true;
-    const token = card.concentration ? `spell:${card.id}:${caster.id}:${d.clock}` : null;
+    const token = card.concentration ?
+      (request.transfer && caster.concentration?.startsWith(`spell:${card.id}:`) ? caster.concentration :
+        `spell:${card.id}:${caster.id}:${d.clock}`) : null;
     if (token) {
       delete caster.faithUntil;
       caster.concentration = token;
     }
-    const ctx = {d,card,caster,profile,aim,targets:selected,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo,zone};
+    const ctx = {d,card,caster,profile,aim,targets:selected,objectTargets,raise,modifier,attack,dc,slot,token,
+      type,condition,passenger,landing,event,teleportTo,zone,doorCell};
     const from = {x:caster.x,y:caster.y};
     const visualAim = {x:aim.x,y:aim.y};
-    const visualTargets = selected.map(unit => unit === caster ? unit : {x:unit.x,y:unit.y});
+    const visualTargets = [...selected,...objectTargets].map(unit => unit === caster ? unit : {x:unit.x,y:unit.y});
     apply(ctx);
-    const teleported = caster.x !== from.x || caster.y !== from.y;
-    visualizeCast(d,card,profile,{caster,from,aim:visualAim,targets:visualTargets,type,destination:teleported});
-    if (passenger && teleported) d.showSpellPulse(passenger,{motif:"travel",color:"#b7d8ff"});
-    d.combatText(caster,card.name);
-    d.onEvent("sound","magic");
-    return {ok:true,targets:selected.map(unit=>unit.id)};
+    if (!preCast && !event?.deferred) {
+      const teleported = caster.x !== from.x || caster.y !== from.y;
+      visualizeCast(d,card,profile,{caster,from,aim:visualAim,targets:visualTargets,type,destination:teleported});
+      if (passenger && teleported) d.showSpellPulse(passenger,{motif:"travel",color:"#b7d8ff"});
+      d.combatText(caster,card.name);
+      d.onEvent("sound","magic");
+    } else if (event?.deferred) {
+      d.combatText(caster,card.name,"#ffdc8c");
+    }
+    return {ok:true,targets:selected.map(unit=>unit.id),objects:objectTargets.map(obj=>obj.id),...(ctx.riderResult ?? {})};
   }
 
   function spend(caster,card,slot,request) {
@@ -324,7 +334,7 @@ const SPELL_RUNTIME = (() => {
   }
 
   function apply(ctx) {
-    const {d,card,caster,profile,aim,targets,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo} = ctx;
+    const {d,card,caster,profile,aim,targets,objectTargets,raise,modifier,attack,dc,slot,token,type,condition,passenger,landing,event,teleportTo,doorCell} = ctx;
     switch (profile.effect) {
       case "damage":
       case "rider":
@@ -344,15 +354,20 @@ const SPELL_RUNTIME = (() => {
           const healed = has(d,target,"beacon") ? profile.dice[0]*profile.dice[1]+bonus+
             (profile.extra ? raise*profile.extra[0]*profile.extra[1] : 0) :
             damageDice(d,profile.dice,profile.extra,raise,false,bonus);
-          const card = DATA.raiders[caster.type];
-          const extra = (card?.life ? 2+slot : 0) + (card?.land ? d.roll(4) : 0);
-          d.restoreHealth(target,healed+extra);
+          const cardInfo = DATA.raiders[caster.type];
+          const blessing = (caster.type === "cleric" || caster.type === "noviceCleric") && d.hasNews("blessing") ? 2 : 0;
+          const extra = (cardInfo?.life ? 2+slot : 0) + (cardInfo?.land ? d.roll(4) : 0) + blessing;
+          const restored = d.restoreHealth(target,healed+extra);
+          if (restored > 0) d.combatText(target,`+${restored}`,"#9ce8a5");
         }
         return;
       case "status":
-        for (const target of targets) if (!profile.roll || !d.savingThrow(target,profile.roll,dc)) {
-          const status = card.id === "blindness-deafness" && condition === "deaf" ? "deaf" : profile.status;
-          attach(ctx,target,status,status === "sleeping" ? {phase:1} : {});
+        for (const target of targets) {
+          if (profile.roll) d.warnGuards(target,caster,caster);
+          if (!profile.roll || !d.savingThrow(target,profile.roll,dc,caster,{ignoreCover:profile.ignoreCover})) {
+            const status = card.id === "blindness-deafness" && condition === "deaf" ? "deaf" : profile.status;
+            attach(ctx,target,status,status === "sleeping" ? {phase:1} : {});
+          }
         }
         return;
       case "temporary": {
@@ -404,6 +419,10 @@ const SPELL_RUNTIME = (() => {
             d.raid.spellZones = d.raid.spellZones.filter(entry => entry !== zone);
           }
         }
+        if (doorCell != null) {
+          const door = MECHANISMS.door(d,doorCell);
+          if (door && (2 <= slot || d.roll(20)+modifier >= 12)) door.unlocked = true;
+        }
         for (const target of targets) {
           target.spellEffects = (target.spellEffects ?? []).filter(entry =>
             entry.slot > slot && d.roll(20)+modifier < 10+entry.slot);
@@ -428,12 +447,13 @@ const SPELL_RUNTIME = (() => {
   }
 
   function inflict(ctx) {
-    const {d,caster,profile,aim,targets,raise,type,dc,attack,event} = ctx;
+    const {d,caster,profile,aim,targets,objectTargets=[],raise,type,dc,attack,event} = ctx;
     const origin = profile.area && ["radius","cube"].includes(profile.area.shape) ? aim : caster;
     const casterLevel = caster.level ?? 1;
     const cantripScale = casterLevel >= 17 ? 4 : casterLevel >= 11 ? 3 : casterLevel >= 5 ? 2 : 1;
     const beams = profile.cantripBeams ? cantripScale : (profile.beams ?? 1) + (profile.upcastBeams ? raise : 0);
-    const assignments = beams > 1 ? Array.from({length:beams},(_,i)=>targets[i % targets.length]) : targets;
+    const allTargets = targets.length ? targets : objectTargets;
+    const assignments = beams > 1 ? Array.from({length:beams},(_,i)=>allTargets[i % allTargets.length]) : allTargets;
     const areaDamage = profile.area && !profile.woundedSides ? damageDice(d,
       [profile.dice[0]*(!ctx.card.level ? cantripScale : 1),profile.dice[1],profile.dice[2]],profile.extra,raise,false) : null;
     const areaSecondary = profile.area && profile.secondary ? damageDice(d,profile.secondary,null,0,false) : null;
@@ -455,8 +475,19 @@ const SPELL_RUNTIME = (() => {
       }
       return;
     }
+    const damageType = profile.secondaryChoice ? profile.type : type ?? profile.type;
+    const secondType = profile.secondaryChoice ? type ?? profile.secondaryType : profile.secondaryType;
+    if (profile.hitsObjects && objectTargets.length) {
+      for (const obj of objectTargets) {
+        d.damageObject(caster,obj,{hit:true,damage:areaDamage,damageType,
+          secondary:areaSecondary ? {amount:areaSecondary,type:secondType} : undefined});
+      }
+    }
     for (const [index,target] of assignments.entries()) {
-      if (!body(d,target)) continue;
+      const isObject = Boolean(target?.isObject);
+      if (isObject && profile.hitsObjects) continue;
+      if (!isObject && !body(d,target)) continue;
+      if (isObject && !d.objectTarget(target)) continue;
       let critical = profile.effect === "rider" && Boolean(event?.critical);
       let saved = false;
       const rollType = profile.roll;
@@ -467,14 +498,13 @@ const SPELL_RUNTIME = (() => {
         if (!result.hit) continue;
         critical = result.critical;
       } else if (rollType && rollType !== "direct") {
-        saved = d.savingThrow(target,rollType,dc,origin);
+        const construct = profile.constructDisadvantage && /构装/.test(DATA.monsters[target.type]?.role ?? "");
+        saved = d.savingThrow(target,rollType,dc,origin,{ignoreCover:profile.ignoreCover,disadvantage:construct});
         if (saved && !profile.half) continue;
       }
       const [count,sides,bonus] = profile.dice;
       const dice = [count * (!ctx.card.level && !profile.cantripBeams ? cantripScale : 1),
-        profile.woundedSides && target.hp < target.maxHp ? profile.woundedSides : sides,bonus];
-      const damageType = profile.secondaryChoice ? profile.type : type ?? profile.type;
-      const secondType = profile.secondaryChoice ? type ?? profile.secondaryType : profile.secondaryType;
+        !isObject && profile.woundedSides && target.hp < target.maxHp ? profile.woundedSides : sides,bonus];
       let base;
       if (profile.burst) {
         base = 0;
@@ -486,16 +516,26 @@ const SPELL_RUNTIME = (() => {
           if (rolled === sides && budget > 0) { budget--; pending++; }
         }
       } else base = areaDamage ?? damageDice(d,dice,profile.extra,raise,critical);
-      if (profile.fiendUndeadBonus && /邪魔|亡灵/.test(DATA.monsters[target.type]?.role ?? "")) {
+      if (!isObject && profile.fiendUndeadBonus && /邪魔|亡灵|不死/.test(DATA.monsters[target.type]?.role ?? "")) {
         base += d.dice([1,8,0],critical);
       }
-      d.warnGuards(target,caster,caster);
       const secondary = profile.secondary ?
         {amount:areaSecondary ?? damageDice(d,profile.secondary,null,0,critical),type:secondType} : undefined;
+      if (event?.deferred) {
+        ctx.riderResult = {damage:base,damageType};
+        return;
+      }
+      if (isObject) {
+        d.damageObject(caster,target,{hit:true,critical,damage:base,damageType,secondary});
+        continue;
+      }
+      d.warnGuards(target,caster,caster);
       deal(d,target,base,damageType,saved,critical,caster,secondary);
       if (!saved && target.hp > 0) {
         if (profile.status && (!profile.conditionSave || !d.savingThrow(target,profile.conditionSave,dc))) attach(ctx,target,profile.status);
-        if (profile.push) displace(d,caster,target,profile.push);
+        if (profile.push && (!profile.maxPushSize || DATA.monsters[target.type]?.size !== "huge")) {
+          displace(d,caster,target,profile.push);
+        }
         if (profile.delay) attach(ctx,target,"delayedDamage",{seconds:12,dice:[...profile.delay,0],type:damageType});
         if (profile.banish && target.hp <= 50) attach(ctx,target,"banished",{seconds:60});
       }
@@ -526,27 +566,8 @@ const SPELL_RUNTIME = (() => {
   }
 
   function spellAttack(d,caster,target,bonus,spellId) {
-    const close = d.combatDistance(caster,target) <= 5 / DATA.feetPerTile + 1e-8;
     const ranged = !["chill-touch","shocking-grasp","thorn-whip","steel-wind-strike"].includes(spellId);
-    const guide = effect(d,target,"guided");
-    const mocked = effect(d,caster,"mocked");
-    const advantage = guide || unconscious(d,target) || d.glowing(target) || paralyzed(d,target) ||
-      has(d,target,"stunned") || d.prone(target) && close || has(d,caster,"invisible") ||
-      target.blindUntil > d.clock || has(d,target,"blind") || restraint(d,target) ||
-      target.holdMode !== "grappled" && target.restrainedUntil > d.clock;
-    const disadvantage = mocked || (d.prone(target) && !close) || d.prone(caster) || has(d,target,"blur") ||
-      has(d,caster,"blind") || has(d,caster,"poison") || caster.blindUntil > d.clock || caster.poisonUntil > d.clock ||
-      caster.sapUntil > d.clock || restraint(d,caster) || (ranged && d.rangedThreatened(caster));
-    caster.sapUntil = 0;
-    const rolled = rollD20(d,advantage,disadvantage);
-    const baseDefense = d.defenseAgainst(target,caster);
-    const total = rolled+bonus+attackModifier(d,caster,target);
-    const defense = rolled === 1 ? baseDefense : BOSS_COMBAT.shield(d,target,caster,total,baseDefense,rolled===20);
-    const hit = (rolled === 20 || rolled !== 1 && total >= defense) && !d.tryJinx(caster,target);
-    const blocked = rolled !== 1 && rolled !== 20 && total >= baseDefense && total < defense;
-    consume(target,guide);
-    consume(caster,mocked);
-    return {hit,blocked,critical:hit && (rolled === 20 || close && (unconscious(d,target) || paralyzed(d,target)))};
+    return d.resolveAttackRoll(caster,target,{bonus,isSpell:true,ranged,spellId});
   }
 
   function restraint(d,unit) {
@@ -690,10 +711,11 @@ const SPELL_RUNTIME = (() => {
     return bless - bane - ward - sync;
   }
 
-  function saveModifier(d,unit,ability) {
+  function saveModifier(d,unit,ability,isConcentration=false) {
     const mind = effect(d,unit,"mindSliver");
     consume(unit,mind);
-    return (has(d,unit,"bless") ? d.roll(4) : 0) - (has(d,unit,"bane") ? d.roll(4) : 0) - (mind ? d.roll(4) : 0);
+    const sync = isConcentration && has(d,unit,"synaptic") ? d.roll(6) : 0;
+    return (has(d,unit,"bless") ? d.roll(4) : 0) - (has(d,unit,"bane") ? d.roll(4) : 0) - (mind ? d.roll(4) : 0) - sync;
   }
 
   function reduceDamage(d,unit,amount,type) {
@@ -715,6 +737,6 @@ const SPELL_RUNTIME = (() => {
   }
 
   return {cast,has,effect,consume,tick,armor,attackModifier,saveModifier,resistance,reduceDamage,
-    unconscious,paralyzed,incapacitated,canReact,rollD20,endConcentration,endSleep,
+    unconscious,paralyzed,incapacitated,canReact,canUseComponents,rollD20,endConcentration,endSleep,
     clearInvisibility,concealed,cannotSee,silence,zoneAt,zoneActive,zoneContains,moveZone,wake,restraint,areaTargets};
 })();

@@ -423,7 +423,29 @@ const MECHANISMS = (() => {
   function attackTarget(d,c) {
     const value=door(d,c), spec=profile(d,c);
     if (!value || !spec || isOpen(d,c) || spec.solid || isHidden(d,c)) return null;
-    return {id:"door:"+c,doorCell:c,...d.point(c),hp:value.hp,ac:spec.ac};
+    return {kind:"door",isObject:true,id:"door:"+c,cell:c,doorCell:c,...d.point(c),hp:value.hp,ac:spec.ac};
+  }
+
+  function resolveDoorCell(d,request) {
+    const c=request.doorCell ?? request.target?.doorCell ??
+      (request.point ? d.cellAt(request.point.x,request.point.y) : null);
+    return c!=null && door(d,c) ? c : null;
+  }
+
+  function canKnock(d,caster,c) {
+    if (c==null || !door(d,c) || isOpen(d,c) || profile(d,c)?.solid || managed(d,c)) return false;
+    const p=d.point(c);
+    return d.distance(caster,p)*DATA.feetPerTile<=60+1e-8 && d.sight(caster,p,true);
+  }
+
+  function applyKnock(d,c) {
+    const value=door(d,c);
+    const locked=lock(d,c);
+    if (locked==="arcane") value.suppressUntil=d.clock+600;
+    else value.unlocked=true;
+    if (!managed(d,c) && !lock(d,c)) value.manual=value.open=true;
+    d.showSpellPulse(d.point(c),{motif:"cleanse",color:"#b8e5ff"},"impact",0,.45);
+    return {ok:true,doorCell:c,suppressed:locked==="arcane"};
   }
 
   function damageDoor(d,unit,c,result) {
@@ -495,6 +517,18 @@ const MECHANISMS = (() => {
         d.raid.search.planAt=0;
         continue;
       }
+      const shatterSlot=d.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shatter") ?
+        d.lowestSpellSlot(unit,2) : 0;
+      if (shatterSlot && d.distance(unit,target)<=12 && d.sight(unit,target,true) &&
+          !d.livingRaiders().some(ally=>d.distance(ally,target)<=2)) {
+        const res=d.castSpell("shatter",{caster:unit,point:target,slot:shatterSlot});
+        if (res.ok) {
+          d.bossCue(unit.type,"special");
+          recordDoorAction(d,unit,c,"粉碎音波",isOpen(d,c) ? "门体已破坏" : "造成伤害");
+          unit.step=null;
+          return true;
+        }
+      }
       const weapon=d.sight(unit,target,true) && doorWeapon(d,unit,target);
       if (!weapon) return d.walk(unit,c,dt);
       const party=d.activeRaiders().filter(ally=>ally!==unit && able(d,ally) && !state.tasks[ally.id]);
@@ -547,9 +581,11 @@ const MECHANISMS = (() => {
     const canForce=locked!=="arcane" && !tries.force && !managed(d,c);
     const power=ally=>{
       const p=d.advancedProfile(ally);
-      const mage=needsMagic && !SPELL_RUNTIME.silence(d,ally) &&
-        (p.prepared?.includes("knock") && ally.spellSlots?.[1]>0 ||
-         locked==="arcane" && p.prepared?.includes("dispel-magic") && ally.spellSlots?.[2]>0);
+      const mage=needsMagic && !(ally.slotUntil>d.clock) &&
+        (p.prepared?.includes("knock") && SPELL_RUNTIME.canUseComponents(d,ally,SPELLS.get("knock")) &&
+          d.lowestSpellSlot(ally,2)>0 ||
+         locked==="arcane" && p.prepared?.includes("dispel-magic") &&
+          SPELL_RUNTIME.canUseComponents(d,ally,SPELLS.get("dispel-magic")) && d.lowestSpellSlot(ally,3)>0);
       if (mage) return 30;
       const tools=d.advancedSkill(p,"tools");
       if (needsTools && tools.rank) return 20+tools.bonus;
@@ -572,22 +608,17 @@ const MECHANISMS = (() => {
         return false;
       }
     } else if (!d.raid.retreat && assigned && job.helper!==unit.id) return false;
-    if (locked && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) && stats.prepared?.includes("knock") &&
-        unit.spellSlots?.[1]>0) {
-      unit.spellSlots[1]--;
-      if (locked==="arcane") {
-        value.suppressUntil=d.clock+600;
-        d.doorSay(unit,"suppressed",c);
-      }
-      else value.unlocked=true;
+    const knockSlot=locked && !managed(d,c) && stats.prepared?.includes("knock") ? d.lowestSpellSlot(unit,2) : 0;
+    const dispelSlot=locked==="arcane" && !managed(d,c) && stats.prepared?.includes("dispel-magic") ?
+      d.lowestSpellSlot(unit,3) : 0;
+    const knockRes=knockSlot ? d.castSpell("knock",{caster:unit,point:d.point(c),doorCell:c,slot:knockSlot}) : null;
+    const dispelRes=!knockRes?.ok && dispelSlot ?
+      d.castSpell("dispel-magic",{caster:unit,point:d.point(c),doorCell:c,slot:dispelSlot}) : null;
+    if (knockRes?.ok) {
+      if (locked==="arcane") d.doorSay(unit,"suppressed",c);
       recordDoorAction(d,unit,c,"敲击术",locked==="arcane" ? "秘法锁已压制" : "门锁已开启");
-      d.combatText(unit,"敲击术");
-    } else if (locked==="arcane" && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) &&
-        stats.prepared?.includes("dispel-magic") && unit.spellSlots?.[2]>0) {
-      unit.spellSlots[2]--;
-      value.unlocked=true;
+    } else if (dispelRes?.ok) {
       recordDoorAction(d,unit,c,"解除魔法","秘法锁已解除");
-      d.combatText(unit,"解除魔法");
       d.doorSay(unit,"suppressed",c);
     } else if (locked==="mundane" && !managed(d,c) && !tries.lock && d.advancedSkill(stats,"tools").rank) {
       tries.lock=true;
@@ -911,6 +942,6 @@ const MECHANISMS = (() => {
 
   return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,doorActivity,
     available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
-    enabled,attackTarget,damageDoor,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
+    enabled,attackTarget,damageDoor,resolveDoorCell,canKnock,applyKnock,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
     retreatAction,escapeBreachStatus};
 })();

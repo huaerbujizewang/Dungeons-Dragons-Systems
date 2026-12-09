@@ -4,13 +4,13 @@ const BOSS_COMBAT = (() => {
   const has = (d,unit,id) => SPELL_RUNTIME.has(d,unit,id);
   const cast = (d,unit,id,request={}) => {
     const card = SPELLS.get(id);
-    if (!card || !SPELL_EFFECTS[id]) return false;
-    const slot = unit.type === "vera" && card.level ? 2 : card.level;
+    if (!card) return false;
+    const slot = request.slot ?? (card.level ? d.lowestSpellSlot(unit,card.level) : 0);
+    if (card.level && !slot) return false;
     return d.castSpell(id,{caster:unit,slot,...request}).ok;
   };
   const inReach = (d,from,to,feet) => d.distance(from,to) <= feet / DATA.feetPerTile + 1e-6 && d.sight(from,to);
   const available = (d,unit) => !(unit.ready > d.clock || unit.combo);
-  const unspentSlot = (d,unit) => !(unit.slotUntil > d.clock);
   const injured = (current,ally) => !current || ally.hp / ally.maxHp < current.hp / current.maxHp ? ally : current;
 
   function form(d,unit,stats) {
@@ -32,9 +32,7 @@ const BOSS_COMBAT = (() => {
     if (unit.type === "dominic") unit.diamonds = 1;
     if (unit.type === "green") unit.sorceryPoints = 4;
     if (stats.abjurer) {
-      unit.spellSlots[0]--;
-      unit.arcaneWard = 2 * stats.level + stats.int;
-      unit.spellEffects = [{spell:"mage-armor",status:"mageArmor",source:unit.id,slot:1,until:d.clock+28800}];
+      d.castSpell("mage-armor",{caster:unit,target:unit,slot:1,preCast:true});
     }
     if (stats.champion) unit.initiative = Math.max(unit.initiative,d.roll(20)+stats.initiative);
   }
@@ -161,15 +159,15 @@ const BOSS_COMBAT = (() => {
   }
 
   function shield(d,unit,source,total,defense,critical) {
-    if (!["audrey","green"].includes(unit.type) || critical || total < defense || total >= defense+5 ||
-        !inReach(d,unit,source,120)) return defense;
+    if (!d.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shield") ||
+        critical || total < defense || total >= defense+5) return defense;
     return cast(d,unit,"shield",{event:{kind:"wouldHit",at:d.clock,caster:unit}}) ? defense+5 : defense;
   }
 
   function counter(d,source,id) {
     if (source.faction !== "monsters" || SPELLS.get(id)?.level < 1) return false;
-    const wizard = d.livingRaiders().find(unit=>unit.type === "audrey" && unit.spellSlots[2]>0 &&
-      !(unit.reactionAt > d.clock) && unspentSlot(d,unit) && inReach(d,unit,source,60));
+    const wizard = d.livingRaiders().find(unit=>unit.type === "audrey" && d.lowestSpellSlot(unit,3) > 0 &&
+      !(unit.reactionAt > d.clock) && inReach(d,unit,source,60));
     if (!wizard) return false;
     const spell = {caster:source,spell:id};
     return cast(d,wizard,"counterspell",{target:source,event:{kind:"casting",at:d.clock,caster:wizard,cast:spell}}) &&

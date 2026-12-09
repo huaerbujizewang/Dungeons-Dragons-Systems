@@ -487,9 +487,9 @@ class Dungeon {
 
   combatDistance(a,b) {
     const ordinary = this.distance(a,b);
-    if (!Number.isFinite(ordinary) || !a.faction || !b.faction) return ordinary;
-    const spanA = this.unitSpan(DATA.groups[a.faction][a.type]);
-    const spanB = this.unitSpan(DATA.groups[b.faction][b.type]);
+    if (!Number.isFinite(ordinary)) return ordinary;
+    const spanA = a.faction && a.type ? this.unitSpan(DATA.groups[a.faction][a.type]) : 1;
+    const spanB = b.faction && b.type ? this.unitSpan(DATA.groups[b.faction][b.type]) : 1;
     if (spanA===1 && spanB===1) return ordinary;
     const gap = delta=>Math.max(0,Math.abs(delta)-(delta>=0 ? spanA-1 : spanB-1));
     return Math.hypot(gap(b.x-a.x),gap(b.y-a.y));
@@ -615,6 +615,118 @@ class Dungeon {
 
   castSpell(id, request) {
     return SPELLS.cast(this,id,request);
+  }
+
+  lowestSpellSlot(unit, minLevel = 1) {
+    if (!minLevel) return 0;
+    const slots = unit?.spellSlots ?? [];
+    const index = slots.findIndex((count, i) => i >= minLevel - 1 && count > 0);
+    return index >= 0 ? index + 1 : 0;
+  }
+
+  syncHealSlots(unit) {
+    if (unit?.healSlots?.length && unit.spellSlots?.length) {
+      unit.healSlots = [...unit.spellSlots];
+    }
+  }
+
+  relayHp(cell) {
+    return this.raid?.relayHp?.[cell] ?? 8;
+  }
+
+  turretTarget(cell) {
+    const trap = this.trapStates.find(entry => entry.cell === cell &&
+      DATA.traps[entry.type]?.turret && !entry.disabled && entry.hp > 0);
+    if (!trap) return null;
+    return { kind: "turret", isObject: true, id: "turret:" + cell, cell, turretCell: cell,
+      ...this.point(cell), hp: trap.hp, ac: DATA.traps[trap.type].ac, type: trap.type };
+  }
+
+  relayTarget(cell) {
+    const entry = this.placements.find(item => item.cell === cell && item.type === "relay");
+    if (!entry || this.raid?.disabledRelays?.includes(cell) || !MECHANISMS.enabled(this, cell)) return null;
+    return { kind: "relay", isObject: true, id: "relay:" + cell, cell, relayCell: cell,
+      ...this.point(cell), hp: this.relayHp(cell), ac: 12 };
+  }
+
+  objectTarget(ref) {
+    if (!ref) return null;
+    if (ref.doorCell != null || ref.kind === "door") return MECHANISMS.attackTarget(this, ref.doorCell ?? ref.cell);
+    if (ref.turretCell != null || ref.kind === "turret") return this.turretTarget(ref.turretCell ?? ref.cell);
+    if (ref.relayCell != null || ref.kind === "relay") return this.relayTarget(ref.relayCell ?? ref.cell);
+    return null;
+  }
+
+  attackableObjects() {
+    const objects = [];
+    for (const key of Object.keys(this.raid?.mechanisms?.doors ?? {})) {
+      const door = MECHANISMS.attackTarget(this, Number(key));
+      if (door) objects.push(door);
+    }
+    for (const trap of this.trapStates) {
+      const turret = this.turretTarget(trap.cell);
+      if (turret) objects.push(turret);
+    }
+    for (const entry of this.placements) {
+      if (entry.type === "relay") {
+        const relay = this.relayTarget(entry.cell);
+        if (relay) objects.push(relay);
+      }
+    }
+    return objects;
+  }
+
+  damageObject(unit, target, result) {
+    const live = this.objectTarget(target);
+    if (!live) return;
+    if (live.kind === "door") {
+      MECHANISMS.damageDoor(this, unit, live.cell, result);
+      return;
+    }
+    const validType = type => !["毒素", "心灵"].includes(type);
+    const primary = result.hit && validType(result.damageType) ? Math.max(0, result.damage) : 0;
+    const extra = result.hit && result.secondary && validType(result.secondary.type) ? Math.max(0, result.secondary.amount) : 0;
+    const total = primary + extra;
+    if (live.kind === "turret") {
+      if (!result.hit) {
+        this.combatText(live, "未命中");
+        return;
+      }
+      const trap = this.trapStates.find(entry => entry.cell === live.cell);
+      if (!trap) return;
+      const damage = Math.min(trap.hp, total);
+      trap.hp -= damage;
+      this.combatText(live, damage > 0 ? "炮台 −" + damage : "炮台未受损", damage > 0 ? "#ffb28b" : "#d1cbc1");
+      if (damage > 0) this.onEvent("sound", "impact");
+      if (!trap.hp) {
+        trap.disabled = true;
+        BATTLE_ANALYSIS.active(this).disarmed++;
+        this.writeLog(DATA.traps[trap.type].name + "被冒险者摧毁。", "loss");
+      }
+      return;
+    }
+    if (live.kind === "relay") {
+      if (!result.hit) {
+        this.combatText(live, "未命中");
+        return;
+      }
+      const health = this.raid.relayHp ??= {};
+      const current = health[live.cell] ?? 8;
+      const damage = Math.min(current, total);
+      health[live.cell] = current - damage;
+      this.combatText(live, damage > 0 ? "发报器 −" + damage : "发报器未受损", damage > 0 ? "#b8dcff" : "#d1cbc1");
+      if (damage > 0) this.onEvent("sound", "impact");
+      if (health[live.cell] <= 0) {
+        (this.raid.disabledRelays ??= []).push(live.cell);
+        const room = this.closedRoomAt(live.cell);
+        if (room && this.raid.relayAlarms && !this.relaySites().some(site => site.room === room)) {
+          delete this.raid.relayAlarms[room.id];
+        }
+        const name = unit ? this.unitStats(unit.faction, unit.type, unit.level).name : "魔法";
+        this.writeLog((unit && !this.advancedRaid() && !DATA.raiders[unit.type]?.special ? "魔契师" : name) + "打坏了发报器，本轮停止收发。", "loss");
+        if (unit) this.speak(unit, "warlockRelay", { key: "brokenRelay." + live.cell, priority: 3 });
+      }
+    }
   }
 
   recruitmentPrice(type) {
@@ -1104,9 +1216,10 @@ class Dungeon {
       if (stats.scrolls) unit.scrolls = stats.scrolls.slice(0,2 + (this.encounterSeed % 2));
       if (stats.prepared?.length) {
         unit.spellSlots = unit.level >= 5 ? [4,3,2] : [4,2];
+      } else if (unit.healSlots?.length) {
+        unit.spellSlots = [...unit.healSlots];
       }
-      if (stats.mainline) BOSS_COMBAT.setup(this,unit,stats);
-      else if (stats.special) this.specialRoster[type] = {state:"visiting"};
+      this.syncHealSlots(unit);
       if (stats.prepared?.includes("revivify") && unit.diamonds == null) unit.diamonds=1;
       if (this.advancedRaid()) {
         unit.plateWeights=1;
@@ -1118,12 +1231,16 @@ class Dungeon {
     if (stats.inspire) unit.inspirationUses = Math.max(1, stats.cha);
     if (stats.rage) unit.rageUses = level >= 3 ? 3 : 2;
     if (stats.innate) unit.innateUses = 2;
-    if (stats.mark) unit.markUses = 2 + (level >= 3 ? 3 : 2);
+    if (stats.mark) unit.markUses = stats.slots ? (level >= 5 ? 3 : 2) : 2 + (level >= 3 ? 3 : 2);
     if (stats.daggers) unit.daggers = stats.daggers;
     if (stats.ammo) unit.ammo = stats.ammo;
     if (stats.faith) unit.faithUses = stats.faith;
     if (stats.spellDC) unit.hexUsed = [];
     this.units.push(unit);
+    if (faction === "raiders") {
+      if (stats.mainline) BOSS_COMBAT.setup(this,unit,stats);
+      else if (stats.special) this.specialRoster[type] = {state:"visiting"};
+    }
     this.onEvent("discover", { faction, type, id: unit.id, level:unit.level,
       opening:this.openingDay && faction === "raiders" && ["fighter","archer"].includes(type) });
     return unit;
@@ -1350,7 +1467,7 @@ class Dungeon {
   rollDeathSave(unit) {
     const saves = unit.deathSaves;
     if (saves.nextAt == null || this.clock < saves.nextAt) return;
-    const roll = this.roll(20);
+    const roll = SPELL_RUNTIME.rollD20(this, SPELL_RUNTIME.has(this, unit, "beacon"), false);
     saves.nextAt += DATA.round;
     if (roll === 20) {
       this.restoreHealth(unit, 1, "natural20");
@@ -1396,7 +1513,7 @@ class Dungeon {
       const loss=Math.max(0,damage-(unit.arcaneWard ?? 0)-(unit.tempHp ?? 0));
       if ((loss>=unit.hp || loss*4>=unit.maxHp) &&
           this.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shield") &&
-          this.castSpell("shield",{caster:unit,event:{kind:"wouldHit",at:this.clock,caster:unit}}).ok) {
+          this.castSpell("shield",{caster:unit,slot:this.lowestSpellSlot(unit,1),event:{kind:"wouldHit",at:this.clock,caster:unit}}).ok) {
         if (resistanceWard) {
           if (wardUsed==null) delete resistanceWard.used;
           else resistanceWard.used=wardUsed;
@@ -1433,7 +1550,7 @@ class Dungeon {
     unit.hp = Math.max(0, unit.hp - (damage - absorbed));
     BATTLE_ANALYSIS.damage(this,unit,before-unit.hp+absorbed,reportSource,trap);
     if ((unit.markTarget != null || unit.concentration != null) && damage > 0 &&
-        (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2)))))) {
+        (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2))), null, { isConcentration: true }))) {
       SPELL_RUNTIME.endConcentration(unit);
     }
     if (!damage) {
@@ -1455,6 +1572,16 @@ class Dungeon {
     unit.flashUntil = this.clock + 0.16;
     this.onEvent("sound", critical ? "critical" : "impact");
     if (unit.hp > 0) {
+      if (damage > 0 && attacker?.faction && attacker.faction !== unit.faction && attacker.hp > 0 &&
+          this.unitStats(unit.faction, unit.type, unit.level).prepared?.includes("hellish-rebuke")) {
+        const slot = this.lowestSpellSlot(unit, 1);
+        if (slot > 0) {
+          this.castSpell("hellish-rebuke", {
+            caster: unit, target: attacker, slot,
+            event: { kind: "tookDamage", at: this.clock, caster: unit }
+          });
+        }
+      }
       if (unit.faction === "raiders" && before > unit.maxHp * 0.28 && unit.hp <= unit.maxHp * 0.28) {
         const greedy = (unit.type === "thug" || unit.type === "barbarian") && !this.raid.retreat &&
           !unit.fleeing && this.units.some(other => other.hp > 0 && other.faction === unit.faction && this.carried(other) > 0);
@@ -1543,47 +1670,55 @@ class Dungeon {
     this.writeLog(`${DATA.raiders[unit.type].name}死亡，回收 ${bounty} 金币。`, "gain");
   }
 
-  tryRevive(caster,stats,dt=0) {
-    if (!stats.prepared?.includes("revivify") || !caster.diamonds ||
-        !(caster.spellSlots?.[2]>0 || caster.spellSlots?.[4]>0) ||
-        caster.awaitingParty || caster.combo || caster.ready>this.clock || caster.slotUntil>this.clock ||
-        SPELL_RUNTIME.incapacitated(this,caster) || SPELL_RUNTIME.silence(this,caster)) return false;
-    const currentWave = ally=>ally.deathRaid==null || ally.deathRaid===this.raid.number;
-    const slotFor = ally=>currentWave(ally) ? 2 : 4;
-    const corpse=this.units.filter(ally=>ally.faction===caster.faction && ally.hp===0 && ally.corpseAt!=null &&
-      caster.spellSlots[slotFor(ally)]>0 &&
-      this.clock-ally.corpseAt<=60 && this.distance(caster,ally)<=6 && this.sight(caster,ally))
-      .sort((a,b)=>a.corpseAt-b.corpseAt)[0];
-    if (!corpse) return false;
-    if (this.distance(caster,corpse)>1.06) {
-      if (dt && this.advancedRaid() && !this.raid.retreat && this.localAidSafe(corpse,caster) &&
-          this.advancedSafeRoute(caster,this.cellAt(corpse.x,corpse.y))) return this.walk(caster,this.cellAt(corpse.x,corpse.y),dt);
-      return false;
-    }
-    caster.diamonds--;
-    caster.spellSlots[slotFor(corpse)]--;
-    caster.ready=caster.slotUntil=this.clock+DATA.round;
-    corpse.hp=1;
-    const bounty=corpse.killBounty ?? 0;
-    const current=currentWave(corpse);
-    const records=current ? [this.raid] : [this.total,...(this.lastAnalysis?.waves ?? []).filter(wave=>wave.number===corpse.deathRaid),
-      ...(this.lastRaid?.number===corpse.deathRaid ? [this.lastRaid] : [])];
+  onCorpseRevived(corpse, spellId = "revivify") {
+    const current = corpse.deathRaid == null || corpse.deathRaid === this.raid.number;
+    corpse.hp = 1;
+    delete corpse.deathSaves;
+    const bounty = corpse.killBounty ?? 0;
+    const records = current ? [this.raid] : [this.total, ...(this.lastAnalysis?.waves ?? []).filter(wave => wave.number === corpse.deathRaid),
+      ...(this.lastRaid?.number === corpse.deathRaid ? [this.lastRaid] : [])];
     for (const record of records) {
-      record.killed=Math.max(0,record.killed-1);
-      record.earned=Math.max(0,record.earned-bounty);
+      record.killed = Math.max(0, record.killed - 1);
+      record.earned = Math.max(0, record.earned - bounty);
     }
     const deaths = current ? this.raid.analysis?.deaths :
-      this.lastAnalysis?.waves.find(wave=>wave.number===corpse.deathRaid)?.deaths;
-    if (deaths?.[corpse.deathCell]>0 && !--deaths[corpse.deathCell]) delete deaths[corpse.deathCell];
-    this.gold=Math.max(0,this.gold-bounty);
-    for (const key of ["corpseAt","killBounty","deathRaid","deathCell","firstAidFailed"]) delete corpse[key];
-    if (!current && this.raid.boss==null) corpse.awaitingParty=true;
+      this.lastAnalysis?.waves.find(wave => wave.number === corpse.deathRaid)?.deaths;
+    if (deaths?.[corpse.deathCell] > 0 && !--deaths[corpse.deathCell]) delete deaths[corpse.deathCell];
+    this.gold = Math.max(0, this.gold - bounty);
+    for (const key of ["corpseAt", "killBounty", "deathRaid", "deathCell", "firstAidFailed"]) delete corpse[key];
+    if (!current && this.raid.boss == null) corpse.awaitingParty = true;
     if (ADVENTURERS.cards[corpse.type]) {
-      this.specialRoster[corpse.type]={state:"visiting"};
-      this.newsQueue=this.newsQueue.filter(entry=>entry.id!==corpse.type+"Dead" || entry.day!==this.raidDay+1);
+      this.specialRoster[corpse.type] = { state: "visiting" };
+      this.newsQueue = this.newsQueue.filter(entry => entry.id !== corpse.type + "Dead" || entry.day !== this.raidDay + 1);
     }
-    this.combatText(corpse,current ? SPELLS.get("revivify").name : "五环复活");
-    this.showSpellPulse(corpse,{motif:"heal",color:"#ffe4a4"},"impact",0,.78);
+    this.combatText(corpse, current ? SPELLS.get(spellId).name : "五环复活");
+    this.showSpellPulse(corpse, { motif: "heal", color: "#ffe4a4" }, "impact", 0, .78);
+  }
+
+  tryRevive(caster, stats, dt = 0) {
+    if ((!stats.prepared?.includes("revivify") && !stats.prepared?.includes("raise-dead")) || !caster.diamonds ||
+        caster.awaitingParty || caster.combo || caster.ready > this.clock || caster.slotUntil > this.clock ||
+        SPELL_RUNTIME.incapacitated(this, caster) || SPELL_RUNTIME.silence(this, caster)) return false;
+    const currentWave = ally => ally.deathRaid == null || ally.deathRaid === this.raid.number;
+    const spellFor = ally => currentWave(ally) ? "revivify" : "raise-dead";
+    const slotFor = ally => this.lowestSpellSlot(caster, currentWave(ally) ? 3 : 5);
+    const corpse = this.units.filter(ally => ally.faction === caster.faction && ally.hp === 0 && ally.corpseAt != null &&
+      slotFor(ally) > 0 && this.clock - ally.corpseAt <= 60 && this.distance(caster, ally) <= 6 && this.sight(caster, ally))
+      .sort((a, b) => a.corpseAt - b.corpseAt)[0];
+    if (!corpse) return false;
+    if (this.combatDistance(caster, corpse) > fiveFootReach) {
+      if (dt && this.advancedRaid() && !this.raid.retreat && this.localAidSafe(corpse, caster) &&
+          this.advancedSafeRoute(caster, this.cellAt(corpse.x, corpse.y))) {
+        return this.walk(caster, this.cellAt(corpse.x, corpse.y), dt);
+      }
+      return false;
+    }
+    const spellId = spellFor(corpse);
+    const material = { gold: currentWave(corpse) ? 300 : 500 };
+    const result = this.castSpell(spellId, { caster, target: corpse, slot: slotFor(corpse), material });
+    if (!result.ok) return false;
+    if (material.spent) caster.diamonds--;
+    this.syncHealSlots(caster);
     return true;
   }
 
@@ -2335,20 +2470,21 @@ class Dungeon {
     Object.assign(unit, { restrainedUntil:this.clock + 600, escapeDC:dc, escapeAt:this.clock, restrainedBy:source, holdMode:mode });
   }
 
-  savingThrow(unit, ability, dc, origin = null) {
+  savingThrow(unit, ability, dc, origin = null, { ignoreCover = false, disadvantage: extraDisadv = false, isConcentration = false } = {}) {
     const held = SPELL_RUNTIME.paralyzed(this,unit) || SPELL_RUNTIME.unconscious(this,unit) ||
       SPELL_RUNTIME.has(this,unit,"stunned");
     if (held && (ability === "str" || ability === "dex")) return false;
-    const disadvantage = ability === "dex" && (this.squeezing(unit) || SPELL_RUNTIME.restraint(this,unit) || (unit.holdMode !== "grappled" &&
-      unit.restrainedUntil > this.clock));
+    const disadvantage = extraDisadv || (ability === "dex" && (this.squeezing(unit) || SPELL_RUNTIME.restraint(this,unit) ||
+      (unit.holdMode !== "grappled" && unit.restrainedUntil > this.clock)));
     const advantage = ability === "con" && (unit.type === "ben" || unit.type === "dominic" || unit.type === "vera") &&
       Boolean(unit.concentration) || ability === "dex" && SPELL_RUNTIME.has(this,unit,"haste") ||
-      (ability === "wis" || ability === "cha") && SPELL_RUNTIME.has(this,unit,"beacon");
+      ability === "wis" && SPELL_RUNTIME.has(this,unit,"beacon");
     const roll = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
     const aura = unit.faction === "raiders" && this.units.some(other=>other.faction==="raiders" &&
       other.hp>0 && DATA.raiders[other.type].aura && this.distance(unit,other)<=2);
     const bonus = (aura ? 2 : 0) + this.unitStats(unit.faction,unit.type,unit.level).savingThrows[ability] +
-      SPELL_RUNTIME.saveModifier(this,unit) + (ability === "dex" && origin ? this.coverBonus(origin,unit) : 0);
+      SPELL_RUNTIME.saveModifier(this,unit,ability,isConcentration) +
+      (ability === "dex" && origin && !ignoreCover ? this.coverBonus(origin,unit) : 0);
     if (roll+bonus >= dc) return true;
     if (!unit.inspiration || unit.hp <= 0) return false;
     unit.inspiration = false;
@@ -2425,8 +2561,8 @@ class Dungeon {
         unit.swing || unit.combo || (unit.ready ?? 0) > this.clock) return false;
     const ordered = unit.battleOrder?.kind === "focus" && threats.find(({enemy})=>enemy.id === unit.battleOrder.target);
     const closest = ordered || [...threats].sort((a,b)=>a.distance-b.distance)[0];
-    if (stats.faith && unit.faithUses > 0 && !(unit.faithUntil > this.clock)) {
-      this.castSpell("shield-of-faith",{mode:"monster",caster:unit});
+    if (stats.faith && unit.faithUses > 0 && !SPELL_RUNTIME.has(this,unit,"faith") && !(unit.faithUntil > this.clock)) {
+      if (this.castSpell("shield-of-faith",{caster:unit,target:unit,innate:true}).ok) unit.faithUses--;
     }
     if (!unit.battleOrder && stats.charge && closest.distance > 1.06 && closest.distance <= stats.speed / DATA.feetPerTile &&
         this.clearStep(unit,closest.enemy,this.guardTerrain(),true) && (unit.chargeAt ?? 0) <= this.clock) {
@@ -2473,18 +2609,18 @@ class Dungeon {
             Math.cos(Math.atan2(target.y-unit.y,target.x-unit.x)-angle) >= .866));
       if (!targets.length || (power.shape !== "pulse" && targets.some(target => target.faction === unit.faction))) continue;
       if (power.spellId) {
-        if (!this.castSpell(power.spellId,{mode:"monster",caster:unit,power,origin,targets}).ok) continue;
+        const spellRequest = power.spellId === "destructive-wave" ?
+          {caster:unit,point:unit,targets:targets.filter(target=>target.faction!==unit.faction),saveDC:power.dc,type:"暗蚀",innate:true} :
+          power.spellId === "hold-monster" ?
+          {caster:unit,target:targets[0],targets,slot:targets.length>1 ? 6 : 5,saveDC:power.dc,innate:true} :
+          {caster:unit,point:origin,innate:true};
+        if (!this.castSpell(power.spellId,spellRequest).ok) continue;
+        unit.powerReady[power.name] = power.once ? -1 : this.clock + DATA.round;
+        this.raid.engaged = true;
       } else this.applyMonsterPower(unit,power,origin,targets,angle);
       return true;
     }
     return false;
-  }
-
-  applyFaith(unit) {
-    unit.faithUses--;
-    unit.faithUntil = this.clock + 600;
-    unit.concentration = "faith";
-    this.combatText(unit,SPELLS.get("shield-of-faith").name);
   }
 
   applyMonsterPower(unit,power,origin,targets,angle) {
@@ -2580,29 +2716,31 @@ class Dungeon {
       unit.bonusUntil = this.clock + DATA.round;
       this.combatText(unit, "先天术法", "#ffb7da");
     }
-    if (enemy.doorCell!=null || !stats.mark || (unit.markUntil > this.clock && unit.markTarget &&
-        this.units.some(other => other.id === unit.markTarget && other.hp > 0))) return;
-    this.castSpell("hunters-mark",{mode:"rider",caster:unit,target:enemy});
-  }
-
-  applyHunterMark(unit,enemy) {
-    if (!(unit.markUntil > this.clock)) {
-      if (!(unit.markUses > 0)) return;
-      unit.markUses--;
-      unit.markUntil = this.clock + 3600;
+    if (enemy.isObject || !stats.mark) return;
+    const markedLiving = unit.markTarget && this.units.some(other => other.id === unit.markTarget && other.hp > 0);
+    if (markedLiving) return;
+    if (unit.concentration?.startsWith("spell:hunters-mark:")) {
+      if (this.castSpell("hunters-mark",{caster:unit,target:enemy,innate:true,transfer:true}).ok) {
+        unit.markTarget = enemy.id;
+      }
+      return;
     }
-    unit.markTarget = enemy.id;
-    unit.bonusUntil = this.clock + DATA.round;
-    this.combatText(enemy, SPELLS.get("hunters-mark").name, "#b8efff");
+    const innate = unit.markUses > 0;
+    const slot = innate ? 1 : this.lowestSpellSlot(unit,1);
+    if (!slot) return;
+    if (this.castSpell("hunters-mark",{caster:unit,target:enemy,slot,innate}).ok) {
+      if (innate) unit.markUses--;
+      unit.markTarget = enemy.id;
+    }
   }
 
   classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction) {
     let extra = 0;
+    const secondary = [];
     if (stats.rage && unit.ragingUntil > this.clock) extra += 2;
-    if (enemy.doorCell!=null) return extra;
-    if ((stats.mark && unit.markTarget === enemy.id && unit.markUntil > this.clock) ||
-        SPELL_RUNTIME.effect(this,enemy,"hunterMark")?.source === unit.id) {
-      extra += this.dice([1, 6, 0], critical);
+    if (enemy.isObject) return {extra,secondary};
+    if (SPELL_RUNTIME.effect(this,enemy,"hunterMark")?.source === unit.id) {
+      secondary.push({amount:this.dice([1,6,0],critical),type:"力场"});
     }
     if (stats.hunter && enemy.hp < enemy.maxHp && !(unit.hunterExtraAt > this.clock)) {
       unit.hunterExtraAt = this.clock+DATA.round;
@@ -2621,38 +2759,32 @@ class Dungeon {
         this.combatText(unit, "偷袭", "#ddc0fb");
       }
     }
-    if (!reaction && stats.glory && !(unit.bonusUntil > this.clock) && (unit.smiteUses > 0 || unit.spellSlots[0] > 0 &&
-        !(unit.slotUntil > this.clock))) {
-      if (unit.smiteUses > 0) unit.smiteUses--;
-      else {
-        unit.spellSlots[0]--;
-        unit.slotUntil = this.clock+DATA.round;
-      }
-      unit.bonusUntil = this.clock+DATA.round;
-      extra += this.dice([DATA.monsters[enemy.type]?.role?.match(/邪魔|不死/) ? 3 : 2,8,0],critical);
-      this.combatText(unit,"至圣斩");
-      if (unit.channelDivinity > 0) {
-        unit.channelDivinity--;
-        let boost = this.dice([2,8,unit.level]);
-        for (const ally of this.livingRaiders().filter(ally=>this.distance(unit,ally)<=6)
-          .sort((a,b)=>a.hp/a.maxHp-b.hp/b.maxHp)) {
-          const value = Math.min(boost,Math.ceil(boost/2));
-          ally.tempHp = Math.max(ally.tempHp ?? 0,value);
-          boost -= value;
+    if (!reaction && (stats.glory || stats.smite) && !(unit.bonusUntil > this.clock)) {
+      const innate = unit.smiteUses > 0;
+      const slot = innate ? 1 : this.lowestSpellSlot(unit,1);
+      if (slot > 0) {
+        const smite = this.castSpell("divine-smite",{
+          caster:unit,target:enemy,slot,innate,
+          event:{kind:"meleeHit",at:this.clock,caster:unit,critical,deferred:true}
+        });
+        if (smite.ok) {
+          if (innate) unit.smiteUses--;
+          if (smite.damage > 0) secondary.push({amount:smite.damage,type:smite.damageType});
+          if (stats.glory && unit.channelDivinity > 0) {
+            unit.channelDivinity--;
+            let boost = this.dice([2,8,unit.level]);
+            for (const ally of this.livingRaiders().filter(ally=>this.distance(unit,ally)<=6)
+              .sort((a,b)=>a.hp/a.maxHp-b.hp/b.maxHp)) {
+              const value = Math.min(boost,Math.ceil(boost/2));
+              ally.tempHp = Math.max(ally.tempHp ?? 0,value);
+              boost -= value;
+            }
+            this.combatText(unit,"激励斩");
+          }
         }
-        this.combatText(unit,"激励斩");
       }
-    } else if (!reaction && !stats.glory && stats.smite && unit.smiteUses > 0 && !(unit.bonusUntil > this.clock)) {
-      extra += this.castSpell("divine-smite",{mode:"rider",caster:unit,target:enemy,critical}).damage;
     }
-    return extra;
-  }
-
-  applyDivineSmite(unit,critical) {
-    unit.smiteUses--;
-    unit.bonusUntil = this.clock + DATA.round;
-    this.combatText(unit,SPELLS.get("divine-smite").name,"#ffdc8c");
-    return this.dice([2,8,0],critical);
+    return {extra,secondary};
   }
 
   burstDamage(stats, critical) {
@@ -2670,94 +2802,123 @@ class Dungeon {
     return damage + stats.dice[2];
   }
 
+  resolveAttackRoll(attacker, target, { bonus = 0, isSpell = false, ranged = false, maxRangeFeet = 0,
+    champion = false, battleMaster = false, origin = attacker, allowBuffs = !attacker.isFacility } = {}) {
+    const object = Boolean(target.isObject);
+    const targetStats = object ? target : this.unitStats(target.faction,target.type,target.level);
+    const distance = this.combatDistance(origin,target);
+    const close = distance <= fiveFootReach;
+    const unconscious = !object && SPELL_RUNTIME.unconscious(this,target);
+    const prone = !object && this.prone(target);
+    const mocked = allowBuffs && SPELL_RUNTIME.effect(this,attacker,"mocked");
+    const frightened = allowBuffs && SPELL_RUNTIME.effect(this,attacker,"frightened");
+    const feared = frightened && this.units.find(other=>other.id===frightened.source && this.sight(attacker,other));
+    const disadvantage = Boolean(mocked || feared ||
+      (allowBuffs && (SPELL_RUNTIME.restraint(this,attacker) || SPELL_RUNTIME.has(this,attacker,"blind") ||
+        SPELL_RUNTIME.has(this,attacker,"poison") || this.squeezing(attacker) || attacker.sapUntil > this.clock ||
+        attacker.blindUntil > this.clock || attacker.poisonUntil > this.clock ||
+        (attacker.restrainedUntil > this.clock && (attacker.holdMode !== "grappled" || attacker.restrainedBy !== target.id)) ||
+        this.prone(attacker) || (ranged && this.rangedThreatened(attacker)))) ||
+      (!object && (SPELL_RUNTIME.has(this,target,"blur") || (prone && !close))) ||
+      (ranged && maxRangeFeet && distance > maxRangeFeet / DATA.feetPerTile));
+    if (allowBuffs) {
+      attacker.vex ??= {};
+      for (const id of Object.keys(attacker.vex)) if (attacker.vex[id] <= this.clock) delete attacker.vex[id];
+    }
+    const guide = !object && SPELL_RUNTIME.effect(this,target,"guided");
+    const paralyzed = !object && SPELL_RUNTIME.paralyzed(this,target);
+    const advantage = Boolean((allowBuffs && isSpell && attacker.innateUntil > this.clock) || !object &&
+      (guide || paralyzed || SPELL_RUNTIME.restraint(this,target) || SPELL_RUNTIME.has(this,target,"stunned") ||
+      (allowBuffs && SPELL_RUNTIME.has(this,attacker,"invisible")) || this.squeezing(target) || unconscious ||
+      (target.restrainedUntil > this.clock && target.holdMode !== "grappled") ||
+      (allowBuffs && attacker.vex[target.id]) || target.blindUntil > this.clock || SPELL_RUNTIME.has(this,target,"blind") ||
+      this.glowing(target) || (prone && close) ||
+      (allowBuffs && attacker.hidden != null && attacker.hidden > targetStats.passive) ||
+      (allowBuffs && attacker.wolfUntil > this.clock && this.units.some(ally=>ally!==attacker && ally.faction===attacker.faction &&
+        ally.hp>0 && this.combatDistance(ally,target)<=fiveFootReach && !SPELL_RUNTIME.has(this,ally,"stunned") &&
+        !SPELL_RUNTIME.has(this,ally,"paralyzed")))));
+    if (allowBuffs) {
+      delete attacker.hidden;
+      attacker.sapUntil = 0;
+      delete attacker.vex[target.id];
+    }
+    const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
+    const naturalCritical = rolled === 20 || champion && rolled === 19;
+    let total = rolled + bonus + (allowBuffs ? SPELL_RUNTIME.attackModifier(this,attacker,target) :
+      -(SPELL_RUNTIME.has(this,target,"bladeWard") ? this.roll(4) : 0));
+    if (allowBuffs) {
+      SPELL_RUNTIME.consume(attacker,mocked);
+      SPELL_RUNTIME.consume(target,guide);
+    } else if (guide) {
+      SPELL_RUNTIME.consume(target,guide);
+    }
+    let baseDefense = object ? target.ac : this.defenseAgainst(target,origin,targetStats);
+    if (allowBuffs && rolled > 1 && !naturalCritical && total < baseDefense && attacker.inspiredUntil > this.clock) {
+      delete attacker.inspiredUntil;
+      total += this.roll(6);
+      this.combatText(attacker, "吟游激励", "#efb5e1");
+    }
+    const maneuverSpent = allowBuffs && battleMaster && rolled > 1 && total < baseDefense && attacker.superiority > 0;
+    if (maneuverSpent) {
+      attacker.superiority--;
+      total += this.roll(8);
+      this.combatText(attacker,"精准攻击");
+    }
+    const defense = !object && rolled !== 1 ? BOSS_COMBAT.shield(this,target,origin,total,baseDefense,naturalCritical) : baseDefense;
+    const jinxed = allowBuffs && !object && (naturalCritical || (rolled !== 1 && total >= defense)) && this.tryJinx(attacker,target);
+    const hit = !jinxed && (naturalCritical || (rolled !== 1 && total >= defense));
+    const blocked = !jinxed && rolled !== 1 && !naturalCritical && total >= baseDefense && total < defense;
+    const critical = hit && (naturalCritical || (!object && (unconscious || paralyzed) && close));
+    const shield = !hit && !jinxed && rolled > 1 && !object && targetStats?.shield && total >= defense - 2;
+    return {rolled,total,defense,baseDefense,hit,blocked,critical,shield,advantage,disadvantage,maneuverSpent};
+  }
+
   rollAttack(unit, enemy, stats, threats, reaction = false) {
     if (!reaction) this.prepareStrike(unit, enemy, stats);
-    const object = enemy.doorCell!=null;
-    const targetStats = object ? enemy : this.unitStats(enemy.faction,enemy.type,enemy.level);
-    const distance = this.combatDistance(unit,enemy);
-    let defense = object ? enemy.ac : this.defenseAgainst(enemy,unit,targetStats);
-    const close = distance <= fiveFootReach;
+    const object = Boolean(enemy.isObject);
     const ranged = stats.ranged ?? stats.range > 5;
-    const unconscious = !object && SPELL_RUNTIME.unconscious(this,enemy);
-    const prone = !object && this.prone(enemy);
-    const mocked = SPELL_RUNTIME.effect(this,unit,"mocked");
-    const frightened = SPELL_RUNTIME.effect(this,unit,"frightened");
-    const feared = frightened && this.units.find(other=>other.id===frightened.source && this.sight(unit,other));
-    const disadvantage = Boolean(mocked || feared || SPELL_RUNTIME.restraint(this,unit) || SPELL_RUNTIME.has(this,unit,"blind") || SPELL_RUNTIME.has(this,unit,"poison") ||
-      SPELL_RUNTIME.has(this,enemy,"blur") || this.squeezing(unit) || unit.sapUntil > this.clock || unit.blindUntil > this.clock || unit.poisonUntil > this.clock ||
-      (unit.restrainedUntil > this.clock && (unit.holdMode !== "grappled" || unit.restrainedBy !== enemy.id)) ||
-      this.prone(unit) || (prone && !close) ||
-      (ranged && (this.rangedThreatened(unit) ||
-        distance > stats.range / DATA.feetPerTile)));
-    unit.vex ??= {};
-    for (const id of Object.keys(unit.vex)) if (unit.vex[id] <= this.clock) delete unit.vex[id];
-    const guide = SPELL_RUNTIME.effect(this,enemy,"guided");
-    const paralyzed = SPELL_RUNTIME.paralyzed(this,enemy);
-    const advantage = Boolean((stats.spell && unit.innateUntil > this.clock) || !object &&
-      (guide || paralyzed || SPELL_RUNTIME.restraint(this,enemy) || SPELL_RUNTIME.has(this,enemy,"stunned") ||
-      SPELL_RUNTIME.has(this,unit,"invisible") || this.squeezing(enemy) || unconscious || (enemy.restrainedUntil > this.clock && enemy.holdMode !== "grappled") ||
-      unit.vex[enemy.id] || enemy.blindUntil > this.clock || SPELL_RUNTIME.has(this,enemy,"blind") || this.glowing(enemy) ||
-      (prone && close) || (unit.hidden != null && unit.hidden > targetStats.passive) ||
-      unit.wolfUntil > this.clock && this.units.some(ally=>ally!==unit && ally.faction===unit.faction &&
-        ally.hp>0 && this.combatDistance(ally,enemy)<=fiveFootReach && !SPELL_RUNTIME.has(this,ally,"stunned") &&
-        !SPELL_RUNTIME.has(this,ally,"paralyzed"))));
-    delete unit.hidden;
-    const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
-    unit.sapUntil = 0;
-    delete unit.vex[enemy.id];
-    const naturalCritical = rolled === 20 || stats.champion && rolled === 19;
-    let total = rolled + stats.toHit + SPELL_RUNTIME.attackModifier(this,unit,enemy);
-    SPELL_RUNTIME.consume(unit,mocked);
-    SPELL_RUNTIME.consume(enemy,guide);
-    if (rolled > 1 && !naturalCritical && total < defense && unit.inspiredUntil > this.clock) {
-      delete unit.inspiredUntil;
-      total += this.roll(6);
-      this.combatText(unit, "吟游激励", "#efb5e1");
-    }
-    const maneuverSpent = stats.battleMaster && rolled > 1 && total < defense && unit.superiority > 0;
-    if (maneuverSpent) {
-      unit.superiority--;
-      total += this.roll(8);
-      this.combatText(unit,"精准攻击");
-    }
-    if (!object && rolled !== 1) defense = BOSS_COMBAT.shield(this,enemy,unit,total,defense,naturalCritical);
-    const hit = naturalCritical || (rolled !== 1 && total >= defense);
-    const critical = naturalCritical || (hit && (unconscious || paralyzed) && close);
-    if (hit && this.tryJinx(unit,enemy)) return {damage:0,critical:false,shield:false,hit:false};
-    const bonusDice = hit && advantage && !disadvantage ? stats.advantageDice : null;
+    const roll = this.resolveAttackRoll(unit,enemy,{
+      bonus:stats.toHit,isSpell:Boolean(stats.spell),ranged,maxRangeFeet:stats.range,
+      champion:Boolean(stats.champion),battleMaster:Boolean(stats.battleMaster)
+    });
+    const {hit,critical,shield,advantage,disadvantage,maneuverSpent} = roll;
+    if (!hit) return {damage:0,critical:false,shield,hit:false};
+    const bonusDice = advantage && !disadvantage ? stats.advantageDice : null;
     const bonus = bonusDice ? this.dice(bonusDice, critical) : 0;
-    const base = hit ? (stats.burst ? this.burstDamage(stats, critical) : this.dice(stats.dice, critical)) : 0;
-    const extra = hit ? this.classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction) : 0;
+    const base = stats.burst ? this.burstDamage(stats, critical) : this.dice(stats.dice, critical);
+    const {extra,secondary:classSecondary} = this.classDamage(unit, enemy, stats, critical, advantage, disadvantage, reaction);
     let tripDamage = 0;
-    if (hit && stats.battleMaster && !maneuverSpent && unit.superiority>0 && DATA.monsters[enemy.type]?.size === "large" &&
+    if (!object && stats.battleMaster && !maneuverSpent && unit.superiority>0 && DATA.monsters[enemy.type]?.size === "large" &&
         !this.prone(enemy)) {
       unit.superiority--;
       tripDamage = this.dice([1,8,0],critical);
       if (!this.savingThrow(enemy,"str",15+(stats.difficultyBonus ?? 0))) enemy.proneUntil = this.clock+DATA.round;
       this.combatText(unit,"绊摔攻击");
     }
-    if (hit && unit.wolfUntil > this.clock && this.unitSpan(DATA.monsters[enemy.type]) === 1) {
+    if (!object && unit.wolfUntil > this.clock && this.unitSpan(DATA.monsters[enemy.type]) === 1) {
       enemy.proneUntil = this.clock+DATA.round;
     }
-    const secondary = hit && stats.extraDice && !(stats.extraType === "火焰" && DATA.monsters[enemy.type]?.fireImmune) ?
+    const extraDice = !object && stats.extraDice && !(stats.extraType === "火焰" && DATA.monsters[enemy.type]?.fireImmune) ?
       this.dice(stats.extraDice, critical) : 0;
-    const shield = !hit && rolled > 1 && targetStats.shield && total >= defense - 2;
     const physical = stats.damageType ? ["穿刺", "挥砍", "钝击", "挥砍 / 穿刺"].includes(stats.damageType) :
       !stats.spell && stats.weapon !== "bolt" && stats.weapon !== "hexStick";
-    const charisma = hit && unit.type === "vera" && stats.spell ? stats.cha : 0;
+    const charisma = unit.type === "vera" && stats.spell ? stats.cha : 0;
+    const secondary = [...classSecondary,...(extraDice ? [{amount:extraDice,type:stats.extraType}] : [])];
     const result = { damage: base + bonus + extra + tripDamage + charisma,
-      critical, shield, hit, mastery: stats.mastery, physical,
+      critical, shield:false, hit:true, mastery: stats.mastery, physical,
       damageType: stats.damageType, onHit: stats.onHit,
-      secondary:secondary ? {amount:secondary,type:stats.extraType} : undefined,
-      poisonArrow:stats.poisonArrow ? (unit.level>=4 ? 14 : 12)+(stats.difficultyBonus ?? 0) : 0 };
+      secondary: secondary.length ? secondary : undefined,
+      poisonArrow: !object && stats.poisonArrow ? (unit.level>=4 ? 14 : 12)+(stats.difficultyBonus ?? 0) : 0 };
     if (unit.faction === "monsters" && ranged && bonusDice && !critical) result.advantageDamage = true;
     return result;
   }
 
   attack(unit, enemy, stats, threats) {
-    if (stats.spellId) {
-      if (!this.castSpell(stats.spellId,{mode:"attack",caster:unit,target:enemy,stats,threats}).ok) this.finishStrike(unit);
-    } else this.launchAttack(unit,enemy,stats,threats);
+    if (stats.spellId && !SPELL_RUNTIME.canUseComponents(this,unit,SPELLS.get(stats.spellId),true)) {
+      this.finishStrike(unit);
+      return;
+    }
+    this.launchAttack(unit,enemy,stats,threats);
   }
 
   unarmedStrike(stats) {
@@ -2774,7 +2935,7 @@ class Dungeon {
     if (!this.attackReady(unit)) return false;
     if (!unit.combo) {
       const extraAttack = !stats.spell && SPELL_RUNTIME.has(this,unit,"haste") ? 1 : 0;
-      const surge = target.doorCell==null && unit.surge && target.hp>stats.dice[2]+stats.dice[1];
+      const surge = !target.isObject && unit.surge && target.hp>stats.dice[2]+stats.dice[1];
       if (surge) {
         unit.surge=false;
         this.combatText(unit,"动作如潮");
@@ -2783,7 +2944,7 @@ class Dungeon {
       unit.ready=this.clock+DATA.round;
     }
     unit.combo.remaining--;
-    if (target.doorCell==null && !finishing && stats.spellDC && !unit.combo.spellUsed &&
+    if (!target.isObject && !finishing && stats.spellDC && !unit.combo.spellUsed &&
         this.tryHexSpell(unit,target,stats.spellDC)) {
       unit.combo.spellUsed=true;
       this.finishStrike(unit);
@@ -2792,7 +2953,7 @@ class Dungeon {
   }
 
   weaponCanTarget(unit,target) {
-    return target.doorCell!=null ? unit.hp>0 && target.hp>0 && this.canFight(unit) && this.canFight(target) :
+    return target.isObject ? unit.hp>0 && target.hp>0 && this.canFight(unit) && this.canFight(target) :
       this.canThreaten(unit,target,unit.faction==="monsters");
   }
 
@@ -2803,11 +2964,12 @@ class Dungeon {
     unit.facing = angle;
     Object.assign(unit,{attackFacing:angle,attackFacingUntil:this.clock+.20});
     if (unit.combo) unit.combo.waiting = true;
+    const objectRef = enemy.isObject ? {kind:enemy.kind,cell:enemy.cell,doorCell:enemy.doorCell} : null;
     if (!(stats.ranged ?? stats.range > 5)) {
       const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
       const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
       unit.swing = { target: enemy.id, angle, second, range:stats.range, start: this.clock, impactAt: this.clock + windup };
-      if (enemy.doorCell!=null) Object.assign(unit.swing,{doorCell:enemy.doorCell,attack:stats});
+      if (objectRef) Object.assign(unit.swing,{objectRef,doorCell:enemy.doorCell,attack:stats});
       this.showSwing(unit);
       this.onEvent("sound", "swing");
       return;
@@ -2815,7 +2977,7 @@ class Dungeon {
 
     if (stats.weapon === "dagger") unit.daggers--;
     if (unit.ammo != null) unit.ammo--;
-    enemy = this.redirectAttack(unit, enemy);
+    if (!enemy.isObject) enemy = this.redirectAttack(unit, enemy);
     const result = this.rollAttack(unit, enemy, stats, threats);
     const weapon = !stats.spell && stats.attack?.includes("弩") ? "quarrel" : stats.weapon;
     const visual = COMBAT_VISUALS.projectile(weapon,stats.damageType,stats.spell);
@@ -2826,7 +2988,7 @@ class Dungeon {
       ...result, x: unit.x, y: unit.y,
       toX: enemy.x - Math.sin(angle) * offset, toY: enemy.y + Math.cos(angle) * offset,
       source: unit.id, target: enemy.id, weapon: stats.weapon,
-      doorCell:enemy.doorCell,
+      objectRef, doorCell:enemy.doorCell,
       ...visual,
       start: this.clock, lastAt: this.clock, until: this.clock + flight
     });
@@ -2850,8 +3012,8 @@ class Dungeon {
   }
 
   impact(unit, enemy, result, angle, projectile = null) {
-    if (enemy.doorCell!=null) {
-      MECHANISMS.damageDoor(this,unit,enemy.doorCell,result);
+    if (enemy.isObject) {
+      this.damageObject(unit,enemy,result);
       return;
     }
     const origin = projectile ?? unit;
@@ -2895,7 +3057,8 @@ class Dungeon {
       !this.savingThrow(enemy,"con",result.poisonArrow) ? {amount:this.dice([1,4,0]),type:"毒素"} : undefined;
     this.hurt(enemy, result.damage, { critical: result.critical, shield: result.shield, physical: result.physical, angle,
       damageType: result.damageType, source: origin,attacker:unit,
-      secondary:[result.secondary,venom].filter(Boolean) });
+      secondary:[...(Array.isArray(result.secondary) ? result.secondary : result.secondary ? [result.secondary] : []),
+        venom].filter(Boolean) });
     if (frost && unit?.hp > 0) this.hurt(unit,frost.amount,{damageType:"寒冷",source:enemy});
     const fire = result.hit && !projectile && unit?.hp > 0 && this.distance(unit,enemy) <= fiveFootReach &&
       SPELL_RUNTIME.effect(this,enemy,"fireShield");
@@ -2911,12 +3074,13 @@ class Dungeon {
     delete unit.swing;
     stats = swing.attack ?? stats;
     stats = { ...stats, ...(swing.second ? stats.secondStrike : null), range:swing.range ?? stats.range };
-    const enemy = swing.doorCell!=null ? MECHANISMS.attackTarget(this,swing.doorCell) :
+    const objectRef = swing.objectRef ?? (swing.doorCell != null ? {kind:"door",cell:swing.doorCell} : null);
+    const enemy = objectRef ? this.objectTarget(objectRef) :
       this.units.find(other=>other.id===swing.target);
-    if (enemy && this.weaponCanTarget(unit,enemy) && this.sight(unit,enemy,swing.doorCell!=null) &&
+    if (enemy && this.weaponCanTarget(unit,enemy) && this.sight(unit,enemy,Boolean(enemy.doorCell!=null)) &&
         this.combatDistance(unit,enemy) <= stats.range / DATA.feetPerTile +
           (this.downed(enemy) ? 1e-8 : 0.06 + DATA.meleeLunge)) {
-      const target = this.redirectAttack(unit, enemy);
+      const target = enemy.isObject ? enemy : this.redirectAttack(unit, enemy);
       const angle = Math.atan2(target.y-unit.y,target.x-unit.x);
       const effect = this.effects.findLast(entry=>entry.kind === "swing" && entry.source === unit.id && entry.start === swing.start);
       if (effect) Object.assign(effect,{x:unit.x,y:unit.y,angle});
@@ -3057,7 +3221,8 @@ class Dungeon {
   resolveShots() {
     this.shots = this.shots.filter(shot => {
       const source = this.units.find(unit => unit.id === shot.source);
-      const enemy = shot.doorCell!=null ? MECHANISMS.attackTarget(this,shot.doorCell) :
+      const objectRef = shot.objectRef ?? (shot.doorCell != null ? {kind:"door",cell:shot.doorCell} : null);
+      const enemy = objectRef ? this.objectTarget(objectRef) :
         this.units.find(unit=>unit.id===shot.target);
       const from = this.shotPoint(shot, shot.lastAt ?? shot.start);
       const to = this.shotPoint(shot, this.clock);
@@ -3074,7 +3239,7 @@ class Dungeon {
         else if (this.clock < shot.until) {
           shot.lastAt = this.clock;
           return true;
-        } else if (enemy?.doorCell!=null) this.impact(source,enemy,shot,angle,shot);
+        } else if (enemy?.isObject) this.impact(source,enemy,shot,angle,shot);
         else {
           this.combatText(to, "未命中");
           this.onEvent("sound", "miss");
@@ -3129,7 +3294,7 @@ class Dungeon {
     const stats = this.advancedProfile(unit);
     const {bonus,rank} = this.advancedSkill(stats,kind);
     const reliable = rank > 0 && unit.level >= 7 && (stats.reliableTalent ?? Boolean(stats.sneak));
-    const roll = SPELL_RUNTIME.rollD20(this,help,unit.poisonUntil > this.clock);
+    const roll = SPELL_RUNTIME.rollD20(this,help,unit.poisonUntil > this.clock || SPELL_RUNTIME.has(this,unit,"poison"));
     return Math.max(roll,reliable ? 10 : 1) + bonus;
   }
 
@@ -3423,7 +3588,11 @@ class Dungeon {
       this.sight(unit,ally)).sort((a,b)=>this.advancedHealOrder(a,b));
     for (const target of patients) {
       for (const id of prepared.filter(id=>SPELL_EFFECTS[id]?.effect === "heal")) {
-        if (this.castSpell(id,{caster:unit,target,point:target}).ok) return true;
+        const slot = this.lowestSpellSlot(unit,SPELLS.get(id).level);
+        if (slot && this.castSpell(id,{caster:unit,target,point:target,slot}).ok) {
+          this.syncHealSlots(unit);
+          return true;
+        }
       }
     }
     const selected = this.chooseTarget(unit,threats,true);
@@ -3459,8 +3628,10 @@ class Dungeon {
       }
       for (const {point} of aims.sort((a,b)=>b.count-a.count)) {
         const innate = scroll === id && expensive;
-        if (this.castSpell(id,{caster:unit,target,point,innate}).ok) {
+        const slot = innate ? spell.level : this.lowestSpellSlot(unit,spell.level);
+        if ((!spell.level || innate || slot > 0) && this.castSpell(id,{caster:unit,target,point,slot,innate}).ok) {
           if (innate) unit.scrolls.shift();
+          this.syncHealSlots(unit);
           return true;
         }
       }
@@ -3566,45 +3737,40 @@ class Dungeon {
     return this.walk(unit, target, dt);
   }
 
+  facilityWeapon(unit, stats, point, allowMelee = false) {
+    const canSpeak = weapon => !weapon.spellId || SPELL_RUNTIME.canUseComponents(this, unit, SPELLS.get(weapon.spellId), true);
+    const ranged = stats.ranged ?? stats.range > 5;
+    if (allowMelee && !ranged && canSpeak(stats) && this.distance(unit, point) <= stats.range / DATA.feetPerTile + 0.06 &&
+        !this.closedGratingBetween(unit, point)) {
+      return stats;
+    }
+    const alt = ranged ? stats : (unit.ammo !== 0 && stats.altAttack ? { ...stats, ...stats.altAttack } : null);
+    if (alt && (alt.ranged ?? alt.range > 5) && canSpeak(alt) &&
+        this.distance(unit, point) <= alt.range / DATA.feetPerTile && this.projectilePath(unit, point)) {
+      return alt;
+    }
+    return null;
+  }
+
   tryRelayShot(unit, stats, threats) {
     const advanced = unit.faction === "raiders" && this.advancedRaid();
     const ranged = stats.range > 5 ? stats : unit.ammo !== 0 && stats.altAttack ? {...stats,...stats.altAttack} : null;
-    if ((!stats.sabotage && !(advanced && ranged)) || unit.blindUntil > this.clock || unit.combo ||
-        (unit.ready ?? 0) > this.clock || threats.some(threat => threat.distance < 2)) return false;
-    const relay = this.placements.find(entry => {
-      if (entry.type !== "relay" || this.raid.disabledRelays?.includes(entry.cell) || !MECHANISMS.enabled(this,entry.cell)) return false;
-      const point = this.point(entry.cell);
-      return this.distance(unit, point) <= (advanced && ranged ? Math.min(stats.sight,ranged.range/DATA.feetPerTile) : stats.sight) &&
-        this.projectilePath(unit, point) && (!advanced || this.sight(unit,point)) &&
-        (unit.type !== "vera" || this.sight(unit,point));
-    });
-    if (!relay) return false;
-    unit.ready = this.clock + DATA.round;
-    if (advanced) unit.deviceCover = {type:"relay",cell:relay.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
-    const point = this.point(relay.cell);
-    unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
-    const d20 = this.roll(20);
-    const attack = unit.type === "vera" ? stats.spellAttackBonus : advanced ? ranged?.toHit ?? stats.toHit : stats.toHit;
-    const hit = d20 === 20 || (d20 !== 1 && d20 + attack >= 12);
-    const mundane = advanced && ranged && !ranged.spell;
-    this.showProjectile(unit,point,mundane ? "quarrel" : "orb",
-      {hit,damageType:mundane ? ranged.damageType : unit.type === "vera" ? "火焰" : "力场"});
-    this.onEvent("sound", mundane ? "bow" : "magic");
-    if (hit && unit.type === "vera") {
-      const health = this.raid.relayHp ??= {};
-      health[relay.cell] = (health[relay.cell] ?? 8) - Math.round(this.dice([1,10,0],d20===20)*stats.damagePercent/100);
-      this.combatText(point,"火焰箭");
-      if (health[relay.cell] > 0) return true;
-    }
-    if (hit) {
-      (this.raid.disabledRelays ??= []).push(relay.cell);
-      const room = this.closedRoomAt(relay.cell);
-      if (room && this.raid.relayAlarms && !this.relaySites().some(site => site.room === room)) {
-        delete this.raid.relayAlarms[room.id];
-      }
-      this.writeLog((advanced ? stats.name : "魔契师") + "打坏了发报器，本轮停止收发。", "loss");
-      this.speak(unit, "warlockRelay", { key: "brokenRelay." + relay.cell, priority: 3 });
-    } else this.combatText(point, "未命中");
+    if ((!stats.sabotage && !(advanced && ranged)) || unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind") ||
+        unit.swing || unit.combo || (unit.ready ?? 0) > this.clock || threats.some(threat => threat.distance < 2)) return false;
+    const maxDist = advanced && ranged ? Math.min(stats.sight, ranged.range / DATA.feetPerTile) : stats.sight;
+    const candidate = this.placements
+      .map(entry => {
+        if (entry.type !== "relay") return null;
+        const target = this.relayTarget(entry.cell);
+        if (!target || this.distance(unit, target) > maxDist || !this.sight(unit, target)) return null;
+        const weapon = this.facilityWeapon(unit, stats, target, false);
+        return weapon ? { target, weapon } : null;
+      })
+      .find(Boolean);
+    if (!candidate) return false;
+    unit.ready ??= this.clock;
+    if (!this.attackTurn(unit, candidate.target, candidate.weapon)) return false;
+    if (advanced) unit.deviceCover = {type:"relay",cell:candidate.target.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
     return true;
   }
 
@@ -3654,8 +3820,13 @@ class Dungeon {
       const radius = profile.radius ?? profile.area?.size;
       const factor = profile.area?.shape === "cube" || profile.shape === "cube" ? .5 : 1;
       if (radius && this.livingRaiders().some(ally=>this.distance(ally,target)*DATA.feetPerTile <= radius*factor)) continue;
-      const result = this.castSpell(id,{caster:unit,target,point:target,innate:Boolean(scroll)});
+      const innate = Boolean(scroll);
+      const spellLevel = SPELLS.get(id)?.level ?? 0;
+      const slot = innate ? spellLevel : this.lowestSpellSlot(unit,spellLevel);
+      if (spellLevel && !innate && !slot) continue;
+      const result = this.castSpell(id,{caster:unit,target,point:target,slot,innate});
       if (!result.ok) continue;
+      this.syncHealSlots(unit);
       if (scroll) {
         unit.scrolls.shift();
         this.speak(unit,"scroll",{key:"scroll."+unit.id+"."+unit.scrolls.length,priority:5});
@@ -3696,9 +3867,9 @@ class Dungeon {
   }
 
   tryHeal(unit, stats) {
-    const slot = unit.healSlots.findIndex(count => count > 0);
-    if (!stats.heal || slot < 0 || this.clock < unit.healReady || unit.bonusUntil > this.clock ||
-        unit.blindUntil > this.clock) return;
+    const slot = this.lowestSpellSlot(unit, 1);
+    if (!stats.heal || !slot || unit.bonusUntil > this.clock || unit.slotUntil > this.clock ||
+        unit.blindUntil > this.clock || SPELL_RUNTIME.has(this, unit, "blind")) return;
     const ally = this.units.filter(candidate => candidate.faction === "raiders" &&
       (this.downed(candidate) || (candidate.hp > 0 && candidate.maxHp - candidate.hp >= 5)) &&
       (!this.advancedRaid() || this.downed(candidate) || candidate.hp*2 <= candidate.maxHp) &&
@@ -3706,26 +3877,13 @@ class Dungeon {
       this.sight(unit, candidate))
       .sort((a, b) => this.advancedRaid() ? this.advancedHealOrder(a,b) : a.hp / a.maxHp - b.hp / b.maxHp)[0];
     if (!ally) return;
-    this.castSpell("healing-word",{mode:"heal",caster:unit,target:ally,stats,slotIndex:slot});
-  }
-
-  applyHealingWord(unit,ally,stats,slot) {
-    const priest = unit.type === "cleric" || unit.type === "noviceCleric";
-    const count = stats.heal[0] + slot*2;
-    const rolled = SPELL_RUNTIME.has(this,ally,"beacon") ? count*stats.heal[1]+stats.heal[2] :
-      this.dice([count,stats.heal[1],stats.heal[2]]);
-    const amount = rolled +
-      (priest && this.hasNews("blessing") ? 2 : 0);
-    const healed = this.restoreHealth(ally, amount);
-    unit.healSlots[slot]--;
-    unit.healReady = this.clock + DATA.round;
-    unit.bonusUntil = this.clock + DATA.round;
-    if (priest) {
-      const limited = unit.healSlots.reduce((total, count) => total + count, 0) <= 2;
+    const result = this.castSpell("healing-word", { caster: unit, target: ally, slot });
+    if (!result.ok) return;
+    this.syncHealSlots(unit);
+    if (unit.type === "cleric" || unit.type === "noviceCleric") {
+      const limited = (unit.spellSlots ?? []).reduce((total, count) => total + count, 0) <= 2;
       this.speak(unit, "healing", { priority: 3, allowed: limited ? undefined : [0, 1, 2] });
     }
-    this.combatText(ally, `+${healed}`, "#9ce8a5");
-    this.onEvent("sound", "heal");
   }
 
   spellTargets(center, halfSize) {
@@ -3735,7 +3893,7 @@ class Dungeon {
   }
 
   tryHexSpell(caster, target, dc) {
-    if (caster.blindUntil > this.clock) return false;
+    if (caster.blindUntil > this.clock || SPELL_RUNTIME.has(this, caster, "blind")) return false;
     const used = caster.hexUsed ??= [];
     const { fire, grease } = SPELLS.hex;
     const enemiesOnly = spell => {
@@ -3749,32 +3907,19 @@ class Dungeon {
     else if (!used.includes("blindness")) kind = "blindness";
     else if (greaseTargets.length) kind = "grease";
     else return false;
-    return this.castSpell(SPELLS.hex[kind].id,{mode:"hex",caster,target,hex:kind,dc,
-      targets:kind === "fire" ? fireTargets : greaseTargets}).ok;
-  }
-
-  applyHexSpell(caster,target,kind,targets,dc) {
-    const spell = SPELLS.hex[kind];
-    if (kind === "fire") {
-      const id = this.clock;
-      caster.concentration = id;
-      for (const unit of targets) {
-        if (!this.savingThrow(unit,spell.save,dc)) unit.faerie = {id,source:caster.id,until:this.clock+60};
-      }
-    } else if (kind === "blindness") {
-      if (!this.savingThrow(target,spell.save,dc)) {
-        Object.assign(target,{blindUntil:this.clock+60,blindSaveAt:this.clock+DATA.round,blindDC:dc});
-      }
-    } else {
-      const id = `${caster.id}:${this.clock}`;
-      const area = {id,x:target.x,y:target.y,dc,until:this.clock+60};
-      (this.raid.hexGrease ??= []).push(area);
-      for (const unit of targets) this.checkGrease(unit,area);
-    }
-    (caster.hexUsed ??= []).push(kind);
+    const res = this.castSpell(SPELLS.hex[kind].id, {
+      caster,
+      target: kind === "blindness" ? target : undefined,
+      point: target,
+      targets: kind === "fire" ? fireTargets : undefined,
+      saveDC: dc,
+      innate: true,
+      replaceAttack: true
+    });
+    if (!res.ok) return false;
+    used.push(kind);
     delete caster.hidden;
-    this.combatText(caster,kind === "blindness" ? "目盲术" : spell.name,spell.color);
-    this.onEvent("sound","magic");
+    return true;
   }
 
   greaseAt(unit) {
@@ -3813,7 +3958,7 @@ class Dungeon {
         this.route(from, cell, null, tiles) !== null;
     }).sort((a, b) => this.distance(this.point(a), leader) - this.distance(this.point(b), leader))[0];
     if (spot == null) return;
-    this.castSpell("minor-illusion",{mode:"decoy",caster,cell:spot,dc});
+    this.castSpell("minor-illusion",{caster,point:this.point(spot),saveDC:dc,innate:true});
   }
 
   applyMinorIllusion(caster,spot,dc) {
@@ -4215,46 +4360,24 @@ class Dungeon {
   }
 
   tryAttackTurret(unit, stats) {
-    if (unit.blindUntil > this.clock || unit.combo || (unit.ready ?? 0) > this.clock) return false;
-    const ranged = stats.ranged ?? stats.range > 5;
-    const attack = ranged ? stats : (!this.advancedRaid() || unit.ammo !== 0) && stats.altAttack && {...stats,...stats.altAttack};
-    const candidates = this.trapStates.filter(trap => DATA.traps[trap.type].turret && !trap.disabled && trap.hp > 0)
+    if (unit.blindUntil > this.clock || SPELL_RUNTIME.has(this, unit, "blind") ||
+        unit.swing || unit.combo || (unit.ready ?? 0) > this.clock) return false;
+    const candidates = this.trapStates
       .map(trap => {
-        const point = this.point(trap.cell);
-        const distance = this.distance(unit,point);
-        const profile = !ranged && distance <= stats.range / DATA.feetPerTile + .06 ? stats :
-          attack && distance <= attack.range / DATA.feetPerTile && this.projectilePath(unit,point) ? attack : null;
-        return { trap, point, profile };
+        const target = this.turretTarget(trap.cell);
+        if (!target || !this.canFight(target) || this.distance(unit, target) > stats.sight || !this.sight(unit, target)) return null;
+        const weapon = this.facilityWeapon(unit, stats, target, true);
+        return weapon ? { target, weapon } : null;
       })
-      .filter(({point,profile}) => profile && this.canFight(point) && this.distance(unit,point) <= stats.sight &&
-        this.sight(unit,point));
-    candidates.sort((a,b)=>this.distance(unit,a.point)-this.distance(unit,b.point));
+      .filter(Boolean)
+      .sort((a, b) => this.distance(unit, a.target) - this.distance(unit, b.target));
     const entry = candidates[0];
     if (!entry) return false;
-    unit.ready = this.clock + DATA.round;
-    if (this.advancedRaid() && entry.profile.range > 5) {
-      unit.deviceCover = {type:"turret",cell:entry.trap.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
+    unit.ready ??= this.clock;
+    if (!this.attackTurn(unit, entry.target, entry.weapon)) return false;
+    if (this.advancedRaid() && entry.weapon.range > 5) {
+      unit.deviceCover = {type:"turret",cell:entry.target.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
     }
-    const { profile } = entry;
-    const picked = this.roll(20);
-    const attackRoll = this.prone(unit) || unit.poisonUntil > this.clock ? Math.min(picked,this.roll(20)) : picked;
-    const hit = attackRoll === 20 || (attackRoll > 1 && attackRoll + profile.toHit >= DATA.traps[entry.trap.type].ac);
-    if (profile.ranged ?? profile.range > 5) {
-      const shape = profile.spell || profile.weapon === "bolt" ? "orb" : profile.weapon === "dagger" ? "dart" : "quarrel";
-      this.showProjectile(unit,entry.point,shape,{hit,damageType:profile.damageType});
-      Object.assign(unit,{attackFacing:Math.atan2(entry.point.y-unit.y,entry.point.x-unit.x),attackFacingUntil:this.clock+.24});
-    }
-    if (hit) {
-      const damage = this.dice(profile.dice,attackRoll===20);
-      entry.trap.hp = Math.max(0,entry.trap.hp-damage);
-      this.combatText(entry.point,"炮台 −"+damage,"#ffb28b");
-      if (!entry.trap.hp) {
-        entry.trap.disabled = true;
-        BATTLE_ANALYSIS.active(this).disarmed++;
-        this.writeLog(DATA.traps[entry.trap.type].name+"被冒险者摧毁。","loss");
-      }
-    } else this.combatText(entry.point,"未命中");
-    this.onEvent("sound",profile.range > 5 ? "bow" : "swing");
     return true;
   }
 
@@ -4280,23 +4403,11 @@ class Dungeon {
       }
       this.effects.push({kind:"ring",x:target.x,y:target.y,radius:stats.radius,color,until:this.clock+.5});
     } else {
-      const unconscious = SPELL_RUNTIME.unconscious(this,target);
-      const paralyzed = SPELL_RUNTIME.paralyzed(this,target);
-      const close = this.distance(from,target) <= fiveFootReach;
-      const prone = this.prone(target);
-      const advantage = unconscious || paralyzed || SPELL_RUNTIME.has(this,target,"stunned") ||
-        Boolean(SPELL_RUNTIME.restraint(this,target)) ||
-        (target.holdMode !== "grappled" && target.restrainedUntil > this.clock) || (prone && close);
-      const disadvantage = prone && !close;
-      const rolled = SPELL_RUNTIME.rollD20(this,advantage,disadvantage);
-      const total = rolled + stats.toHit;
-      let defense = this.defenseAgainst(target,from);
-      if (rolled !== 1) defense = BOSS_COMBAT.shield(this,target,from,total,defense,rolled===20);
-      const hit = rolled === 20 || (rolled > 1 && total >= defense);
-      const critical = rolled === 20 || (hit && (unconscious || paralyzed) && close);
+      const turretOrigin = {id:"turret:"+trap.cell,x:from.x,y:from.y,faction:"monsters",isFacility:true};
+      const roll = this.resolveAttackRoll(turretOrigin,target,{bonus:stats.toHit,ranged:true,origin:from,allowBuffs:false});
       this.showProjectile(from,target,trap.type === "ballista" ? "quarrel" : "orb",
-        {hit,color:trap.type === "ballista" ? "#f2d59f" : "#d6c4ff"});
-      this.hurt(target,hit ? this.dice(stats.dice,critical) : 0,{critical,
+        {hit:roll.hit,color:trap.type === "ballista" ? "#f2d59f" : "#d6c4ff"});
+      this.hurt(target,roll.hit ? this.dice(stats.dice,roll.critical) : 0,{critical:roll.critical,shield:roll.shield,
         physical:trap.type === "ballista",damageType:trap.type === "ballista" ? "穿刺" : "力场",trap:trap.type});
     }
   }
@@ -4680,10 +4791,10 @@ class Dungeon {
         const bonus = !(unit.bonusUntil > this.clock);
         if (unit.layPool>0 && bonus && distance<=1.06) return true;
         if (distance > 60 / DATA.feetPerTile || SPELL_RUNTIME.silence(this,unit)) return false;
-        if (unit.healSlots?.some(count=>count>0) && bonus && !(unit.healReady > this.clock)) return true;
+        const slotAvailable = bonus && !(unit.slotUntil > this.clock) && unit.spellSlots?.some(count=>count>0);
+        if (unit.healSlots?.some(count=>count>0) && slotAvailable) return true;
         const stats = DATA.raiders[unit.type];
-        return !this.raid.retreat && (stats?.life || stats?.land) && bonus &&
-          unit.spellSlots?.some(count=>count>0);
+        return !this.raid.retreat && (stats?.life || stats?.land) && slotAvailable;
       })) continue;
       const spot = this.cellAt(target.x,target.y);
       const advanced = this.advancedRaid();
@@ -5112,3 +5223,43 @@ class Dungeon {
     return snapshot;
   }
 }
+
+SPELLS.register("knock", {
+  canCast(d, card, request) {
+    const cell = MECHANISMS.resolveDoorCell(d, request);
+    return MECHANISMS.canKnock(d, request.caster, cell);
+  },
+  apply(d, card, request) {
+    const cell = MECHANISMS.resolveDoorCell(d, request);
+    return MECHANISMS.applyKnock(d, cell);
+  }
+});
+
+SPELLS.register("revivify", {
+  canCast(d, card, request) {
+    const { caster, target } = request;
+    return Boolean(target && d.units.includes(target) && target.faction === caster.faction &&
+      target.hp === 0 && target.corpseAt != null &&
+      (target.deathRaid == null || target.deathRaid === d.raid.number) &&
+      d.clock - target.corpseAt <= 60 && d.combatDistance(caster, target) <= fiveFootReach &&
+      d.sight(caster, target));
+  },
+  apply(d, card, request) {
+    d.onCorpseRevived(request.target, card.id);
+    return { ok: true, targets: [request.target.id] };
+  }
+});
+
+SPELLS.register("raise-dead", {
+  canCast(d, card, request) {
+    const { caster, target } = request;
+    return Boolean(target && d.units.includes(target) && target.faction === caster.faction &&
+      target.hp === 0 && target.corpseAt != null &&
+      d.clock - target.corpseAt <= 10 * 86400 && d.combatDistance(caster, target) <= fiveFootReach &&
+      d.sight(caster, target));
+  },
+  apply(d, card, request) {
+    d.onCorpseRevived(request.target, card.id);
+    return { ok: true, targets: [request.target.id] };
+  }
+});

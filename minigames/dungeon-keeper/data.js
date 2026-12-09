@@ -214,8 +214,10 @@ const DATA = (() => {
       mastery: novice ? null : stats.mastery,
       toHit: stat + proficiency + (novice ? 0 : stats.styleHit || 0) + magicHit + (stats.spell ? magicSpell : 0),
       dice: novice ? [1, 6, stat] :
-        [stats.spell && level >= 5 ? 2 : 1, stats.dice[1], stats.spell ? 0 : stat + (stats.styleDamage || 0) + magicHit],
-      attacks: stats.martialArts || (level >= 5 && (["fighter","archer","ranger","paladin","barbarian"].includes(stats.base ?? type))) ? 2 : 1,
+        [stats.spell && stats.spellId !== "eldritch-blast" ? (level >= 17 ? 4 : level >= 11 ? 3 : level >= 5 ? 2 : 1) : 1,
+          stats.dice[1], stats.spell ? 0 : stat + (stats.styleDamage || 0) + magicHit],
+      attacks: stats.spellId === "eldritch-blast" ? (level >= 17 ? 4 : level >= 11 ? 3 : level >= 5 ? 2 : 1) :
+        stats.martialArts || (level >= 5 && (["fighter","archer","ranger","paladin","barbarian"].includes(stats.base ?? type))) ? 2 : 1,
       description: novice ? (type === "fighter" ? "摸到地牢入口的见习前卫，拿着一把旧短剑。" :
         "装备简陋的见习弓手，和战士一起来碰碰运气。") : stats.description,
       attack: novice && type === "fighter" ? "短剑（Shortsword）" :
