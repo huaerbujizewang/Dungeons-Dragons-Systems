@@ -602,9 +602,13 @@ const SPELL_RUNTIME = (() => {
     for (const zone of d.raid?.spellZones ?? []) {
       if (zone.kind !== "web" || !zone.concentration || !zoneActive(d,zone)) continue;
       const caster = d.units.find(unit => unit.id === zone.source);
-      if (caster.faction !== "raiders") continue;
+      if (caster?.faction !== "raiders") continue;
       const occupants = d.units.filter(unit => body(d,unit) && d.canFight(unit) && zoneContains(d,zone,unit));
-      if (occupants.length && occupants.every(unit => unit.faction === caster.faction)) {
+      const alliesOnly = occupants.length && occupants.every(unit => unit.faction === caster.faction);
+      const blocksTravel = d.advancedRaid?.() && d.livingRaiders().some(unit=>
+        [d.raid.retreat ? DATA.entrance : d.raid.search.goal,unit.step].some(cell=>
+          Number.isInteger(cell) && zoneContains(d,zone,d.point(cell))));
+      if ((alliesOnly || blocksTravel) && occupants.every(unit=>unit.faction === caster.faction)) {
         endConcentration(caster);
         d.combatText(caster,"解除蛛网术");
       }
@@ -699,5 +703,5 @@ const SPELL_RUNTIME = (() => {
 
   return {cast,has,effect,consume,tick,armor,attackModifier,saveModifier,resistance,reduceDamage,
     unconscious,paralyzed,incapacitated,canReact,rollD20,endConcentration,endSleep,
-    clearInvisibility,concealed,cannotSee,silence,zoneAt,moveZone,wake,restraint,areaTargets};
+    clearInvisibility,concealed,cannotSee,silence,zoneAt,zoneActive,zoneContains,moveZone,wake,restraint,areaTargets};
 })();
