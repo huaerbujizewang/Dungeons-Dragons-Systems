@@ -127,6 +127,7 @@ const MECHANISMS = (() => {
         d.raid.mechanisms = previous.mechanisms;
         Object.assign(r(d),{seenDoors:{},seenDevices:{},searched:{},known:{},tasks:{},tried:{},blocked:{}});
         delete r(d).doorJob;
+        delete r(d).doorActions;
         delete r(d).breachJobs;
         delete r(d).escapeBreaches;
         delete r(d).planAt;
@@ -398,17 +399,39 @@ const MECHANISMS = (() => {
     return null;
   }
 
+  function recordDoorAction(d,unit,cell,action,result) {
+    const note={cell,action,result,actor:unit.id,at:d.clock,wave:d.raid.number};
+    unit.doorAction=note;
+    (r(d).doorActions ??= {})[cell]=note;
+  }
+
+  function doorActivity(d,c) {
+    const state=r(d);
+    if (!state || !door(d,c) || isHidden(d,c)) return null;
+    const last=state.doorActions?.[c];
+    const recent=last && d.clock-last.at<=DATA.round;
+    let status;
+    if (door(d,c).broken) status="门体已破坏";
+    else if (!isOpen(d,c) && (state.blocked[c] || state.escapeBreaches?.[c]?.failed)) status="破门失败";
+    else if (!isOpen(d,c) && state.breachJobs?.[c]) {
+      status=recent && last.action==="攻击门体" ? "正在破门" : "集合破门";
+    } else if (state.doorJob?.cell===c && state.doorJob.until>d.clock) status="队友前往处理";
+    else if (recent) status=last.action;
+    return status ? {status,last:recent ? last : null} : null;
+  }
+
   function hit(d,unit,c,stats,atRange = false) {
     const value=door(d,c), spec=profile(d,c);
     if (!value || value.broken || spec.solid || !ready(d,unit)) return false;
     const before=value.hp;
+    let spell=false;
     const escape=d.raid.retreat && escapePlan(d,unit)?.gate===c;
     if (escape) updateBreachWindow(d,c);
     if (stats.prepared?.includes("shatter") && unit.spellSlots?.[1]>0 && !SPELL_RUNTIME.silence(d,unit) &&
         !SPELL_RUNTIME.areaTargets(d,unit,d.point(c),SPELL_EFFECTS.shatter).some(ally=>ally.faction==="raiders")) {
       value.hp-=d.dice([3,8,0]);
       unit.spellSlots[1]--;
-      d.combatText(d.point(c),"粉碎音波");
+      spell=true;
     } else {
       const suitable=stats.dice && !["毒素","心灵"].includes(stats.damageType) &&
         (!stats.spell || stats.spellId==="fire-bolt");
@@ -422,8 +445,11 @@ const MECHANISMS = (() => {
       (r(d).escapeBreaches ??= {})[c] ??= {started:d.clock,hp:before};
     }
     value.hp=Math.max(0,value.hp);
+    const damage=before-value.hp;
+    const result=damage>0 ? (spell ? "粉碎音波" : "命中")+" · "+damage+" 伤害" : "未命中";
+    recordDoorAction(d,unit,c,"攻击门体",result);
+    d.combatText(unit,damage>0 ? "破门 −"+damage : "破门未命中",damage>0 ? "#ffc68b" : "#d1cbc1");
     if (!value.hp) { value.broken=value.open=true; d.breachDoor(unit,c); }
-    else d.combatText(d.point(c),`门体 ${value.hp}/${spec.hp}`);
     return true;
   }
 
@@ -561,23 +587,27 @@ const MECHANISMS = (() => {
         d.doorSay(unit,"suppressed",c);
       }
       else value.unlocked=true;
+      recordDoorAction(d,unit,c,"敲击术",locked==="arcane" ? "秘法锁已压制" : "门锁已开启");
       d.combatText(unit,"敲击术");
     } else if (locked==="arcane" && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) &&
         stats.prepared?.includes("dispel-magic") && unit.spellSlots?.[2]>0) {
       unit.spellSlots[2]--;
       value.unlocked=true;
+      recordDoorAction(d,unit,c,"解除魔法","秘法锁已解除");
       d.combatText(unit,"解除魔法");
       d.doorSay(unit,"suppressed",c);
     } else if (locked==="mundane" && !managed(d,c) && !tries.lock && d.advancedSkill(stats,"tools").rank) {
       tries.lock=true;
       d.tryNeedle(unit,c);
       if (able(d,unit)) value.unlocked=d.advancedCheck(unit,"tools")>=15;
+      recordDoorAction(d,unit,c,"开锁",value.unlocked ? "成功" : "失败");
       d.combatText(unit,value.unlocked ? "开锁成功" : "开锁失败");
       if (able(d,unit)) d.doorSay(unit,value.unlocked ? "unlocked" : "lockFailed",c);
     } else if (!managed(d,c) && locked!=="arcane" && !tries.force && stats.str>=1) {
       tries.force=true;
       if (d.roll(20)+stats.str>=profile(d,c).dc) value.unlocked=value.manual=value.open=true;
       else tries.forceFailed=true;
+      recordDoorAction(d,unit,c,"强行开门",value.open ? "成功" : "失败");
     } else {
       if (requestBreach(d,c) && tries.forceFailed) d.doorSay(unit,"forceFailed",c);
       return isOpen(d,c);
@@ -850,7 +880,7 @@ const MECHANISMS = (() => {
       Object.entries(live.signals).every(([c,value])=>cell(Number(c)) && Array.isArray(value?.homes));
   }
 
-  return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,
+  return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,doorActivity,
     available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
     enabled,hit,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
     retreatAction,escapeBreachStatus};

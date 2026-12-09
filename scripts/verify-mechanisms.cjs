@@ -50,6 +50,58 @@ function scene(level=7) {
 }
 
 {
+  const {d,at,gate,device,begin}=scene(3);
+  const iron=gate(11,'ironDoor');
+  const lever=device(8,'holdLever');
+  const game=fs.readFileSync(path.join(root,'game.js'),'utf8');
+  const extract=(first,last)=>game.slice(game.indexOf('  function '+first),game.indexOf(last,game.indexOf('  function '+first)));
+  function node() {
+    return {children:[],style:{setProperty(){}},textContent:'',
+      append(...items){this.children.push(...items)},
+      replaceChildren(...items){this.children=items}};
+  }
+  const flatten=part=>typeof part==='string' ? part : [part.textContent,...part.children.map(flatten)].join(' ');
+  const panels=new Map();
+  const el=id=>panels.get(id) ?? panels.set(id,node()).get(id);
+  const ui=vm.runInNewContext([
+    extract('refreshUpgrade(', '\n  el("upgrade-open")'),
+    extract('fillAttributes(', '\n  function profile('),
+    extract('mechanismButton(', '\n  function openLink('),
+    extract('mechanismInspector(', '\n  function familiarInspector('),
+    extract('familiarInspector(', '\n  function unitMechanismInspector('),
+    '({refreshUpgrade,mechanismInspector,familiarInspector})'
+  ].join('\n'),{dungeon:d,MECHANISMS,DATA,WORLD:vm.runInContext('WORLD',context),
+    sandbox:true,document:{createElement:node},el,setText:(id,text)=>{el(id).textContent=text}});
+  ui.refreshUpgrade();
+  const summary=flatten(el('upgrade-content'));
+  assert.match(summary,/机械机关组合包.*铁门（55 GP）.*铁闸门（50 GP）.*持续拉杆.*购买 · 90 GP/);
+  assert.match(summary,/魔法机关组合包.*区域感应器.*秘法锁.*隐藏门/);
+  begin();
+  const mage=d.spawn('mage','raiders',at(9));
+  mage.familiar={hp:1,...d.point(lever),job:{cell:lever,kind:'hold',gate:iron}};
+  const pet=node();
+  ui.familiarInspector(pet,mage);
+  assert.match(flatten(pet),/魔宠.*生命 1\/1.*持续拉住机关.*当前目标 持续拉杆.*联动目标 铁门/);
+  mage.familiar.hp=0;
+  ui.familiarInspector(pet,mage);
+  assert.match(flatten(pet),/生命 0\/1.*已失去/);
+  const fighter=d.spawn('fighter','raiders',at(12));
+  d.raid.mechanisms.breachJobs={[iron]:{started:d.clock}};
+  assert.equal(MECHANISMS.doorActivity(d,iron).status,'集合破门');
+  d.dice=()=>10;
+  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  const panel=node();
+  ui.mechanismInspector(panel,iron,null);
+  assert.match(flatten(panel),/交互状态 正在破门.*攻击门体.*10 伤害.*门体 62\/72/);
+  d.clock+=DATA.round+.01;
+  d.roll=()=>1;
+  assert(MECHANISMS.hit(d,fighter,iron,d.advancedProfile(fighter)));
+  assert.equal(MECHANISMS.doorActivity(d,iron).last.result,'未命中');
+  d.raid.mechanisms.blocked[iron]=true;
+  assert.equal(MECHANISMS.doorActivity(d,iron).status,'破门失败');
+}
+
+{
   const {d,gate,device,wire}=scene();
   const gateA=gate(10);
   wire(device(12,'lever'),gateA);

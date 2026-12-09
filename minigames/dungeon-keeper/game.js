@@ -739,16 +739,23 @@
     }
     const traps = section("陷阱组合包");
     const mechanisms = section("门与联动机关");
+    row(mechanisms,"建筑位置","布防 → 联动 · 木门与普通锁开局可用");
     row(mechanisms,"联动机关容量",
       `${dungeon.placements.filter(entry=>MECHANISMS.devices[entry.type]).length} / ${MECHANISMS.capacity(dungeon)} · 随人口容量等级提升`);
     row(mechanisms,"厚重石门",
-      `${Object.values(dungeon.mechanisms.doors).filter(door=>door.type==="stoneGate").length} / ${MECHANISMS.stoneLimit(dungeon)} · Ⅳ级 1 座，Ⅶ级 2 座`);
+      `${Object.values(dungeon.mechanisms.doors).filter(door=>door.type==="stoneGate").length} / ${MECHANISMS.stoneLimit(dungeon)} · 人口与陷阱容量 Ⅳ级 1 座，Ⅶ级 2 座`);
     for (const [id, pack] of Object.entries(WORLD.trapPacks)) {
       const owned = id === "basic" || dungeon.progress.owned.includes(id);
       const rank = dungeon.progress.trapRanks[id] ?? 1;
-      row(traps, pack.name, (owned ? ["Ⅰ","Ⅱ","Ⅲ"][rank-1] + "级 · " : "") +
-        pack.members.map(type => DATA.traps[type].name).join("、") +
-        (id === "mechanical" ? " · 毒针仅在撬锁失败时触发" : ""), owned ? "trapRank" : "trapPack", id, owned ? "升级" : "购买");
+      const doors=Object.values(MECHANISMS.doors).filter(spec=>spec.pack===id)
+        .map(spec=>`${spec.name}（${spec.cost} GP）`);
+      const devices=Object.values(MECHANISMS.devices).filter(spec=>spec.pack===id).map(spec=>spec.name);
+      const unlocks=[...doors,...devices,...(id==="magic" ? ["秘法锁","隐藏门"] : [])];
+      const note=(owned ? ["Ⅰ","Ⅱ","Ⅲ"][rank-1]+"级 · " : "")+
+        pack.members.map(type=>DATA.traps[type].name).join("、")+
+        (unlocks.length ? "；布防 → 联动："+unlocks.join("、") : "")+
+        (id==="mechanical" ? "；毒针仅在撬锁失败时触发" : "");
+      row(traps,pack.name,note,owned ? "trapRank" : "trapPack",id,owned ? "升级" : "购买");
     }
   }
 
@@ -1455,9 +1462,19 @@
     if (specs) {
       const stats=document.createElement("dl");
       stats.className="attributes";
-      fillAttributes(stats,[["状态",MECHANISMS.condition(dungeon,cell)],["护甲等级",specs.ac ?? "—"],
+      const values=[["门状态",MECHANISMS.condition(dungeon,cell)],["护甲等级",specs.ac ?? "—"],
         ["门体",specs.solid ? "不可破坏" : (MECHANISMS.door(dungeon,cell)?.hp ?? specs.hp)+"/"+specs.hp],
-        ["强行打开",specs.dc ? "DC "+specs.dc : "不可强开"]]);
+        ["强行打开",specs.dc ? "DC "+specs.dc : "不可强开"]];
+      const activity=MECHANISMS.doorActivity(dungeon,cell);
+      if (activity) {
+        values.unshift(["交互状态",activity.status]);
+        if (activity.last) {
+          const actor=dungeon.units.find(unit=>unit.id===activity.last.actor);
+          const name=actor ? DATA.groups[actor.faction][actor.type].name+" · " : "";
+          values.splice(1,0,["上次动作",name+activity.last.action+" · "+activity.last.result]);
+        }
+      }
+      fillAttributes(stats,values);
       root.append(stats);
     }
     if (device && dungeon.raid) {
@@ -1545,6 +1562,61 @@
     }
   }
 
+  function familiarInspector(root,owner) {
+    const pet=owner.familiar;
+    const body=document.createElement("div");
+    body.className="inspect-body";
+    body.style.setProperty("--item","#cdb8e8");
+    const title=document.createElement("h3");
+    title.textContent="魔宠";
+    const stats=document.createElement("dl");
+    stats.className="attributes";
+    const job=pet.hp>0 && owner.hp>0 ? pet.job : null;
+    const status=pet.hp<=0 ? "已失去" : owner.hp<=0 ? "主人无法指挥" : owner.awaitingParty ? "待命" :
+      ({trap:"前往触发机关",lever:"前往操作拉杆",hold:"持续拉住机关"})[job?.kind] ?? "跟随主人";
+    const values=[["生命",Math.max(0,pet.hp)+"/1"],["主人",DATA.raiders[owner.type].name],["状态",status]];
+    const cell=dungeon.cellAt(pet.x,pet.y);
+    if (pet.hp>0 && cell>=0) values.push(["位置",MECHANISMS.label(dungeon,cell)]);
+    if (job?.cell!=null) values.push(["当前目标",MECHANISMS.label(dungeon,job.cell)]);
+    if (job?.gate!=null) values.push(["联动目标",MECHANISMS.label(dungeon,job.gate)]);
+    fillAttributes(stats,values);
+    const actions=document.createElement("div");
+    actions.className="inspect-actions";
+    mechanismButton(actions,"查看主人",()=>{
+      selection={group:"raiders",key:owner.type,id:owner.id};
+      refreshInspector();
+    });
+    body.append(title,stats,actions);
+    root.replaceChildren(body);
+  }
+
+  function unitMechanismInspector(root,unit) {
+    if (!unit || !dungeon.raid) return;
+    const actions=document.createElement("div");
+    actions.className="inspect-actions";
+    if (unit.familiar) mechanismButton(actions,"查看魔宠",()=>{
+      selection={group:"familiar",id:unit.id};
+      refreshInspector();
+    });
+    const recent=unit.doorAction;
+    const action=recent?.wave===dungeon.raid.number && dungeon.clock-recent.at<=DATA.round ? recent : null;
+    if (action) {
+      const stats=document.createElement("dl");
+      stats.className="attributes";
+      fillAttributes(stats,[["最近机关动作",action.action+" · "+action.result]]);
+      root.prepend(stats);
+    }
+    const cell=action?.cell ?? dungeon.cellAt(unit.x,unit.y);
+    if (dungeon.tiles[cell]===2 && !MECHANISMS.isHidden(dungeon,cell)) {
+      const door=MECHANISMS.installed(dungeon,cell);
+      mechanismButton(actions,"查看"+MECHANISMS.doors[door.type].name,()=>{
+        selection={group:"buildings",key:door.type,cell};
+        refreshInspector();
+      });
+    }
+    if (actions.childElementCount) root.prepend(actions);
+  }
+
   function refreshInspector() {
     refreshPatrolControls();
     refreshBattleOrders();
@@ -1564,8 +1636,14 @@
     const { group, key, id, cell } = selection;
     const placement = dungeon.placements.find(entry => entry.cell === cell);
     const unit = id ? dungeon.units.find(unit => unit.id === id) : null;
+    if (group==="familiar") {
+      if (unit?.familiar) familiarInspector(root,unit);
+      else { selection=null; refreshInspector(); }
+      return;
+    }
     root.replaceChildren(profile(group, key, unit));
     if (patrolEdit) return;
+    unitMechanismInspector(root,unit);
     mechanismInspector(root,cell,unit);
     if (!dungeon.raid && dungeon.tiles[cell] === 2) {
       const actions = document.createElement("div");
@@ -1862,8 +1940,11 @@
       }
       return;
     }
-    const clicked = unitAtPointer(cell,worldPoint);
-    if (clicked) selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
+    const petOwner=dungeon.units.find(unit=>unit.hp>0 && unit.familiar?.hp>0 &&
+      unit.familiar.job && dungeon.distance(unit.familiar,worldPoint)<.2);
+    const clicked = petOwner ? null : unitAtPointer(cell,worldPoint);
+    if (petOwner) selection={group:"familiar",id:petOwner.id};
+    else if (clicked) selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
     else if (dungeon.tiles[cell] === 2 && !MECHANISMS.isHidden(dungeon,cell)) {
       selection = {group:"buildings",key:MECHANISMS.installed(dungeon,cell).type,cell};
     } else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay" || MECHANISMS.devices[entry.type])) {
@@ -2274,7 +2355,8 @@
       if (dungeon.downed(unit)) {
         const stable = unit.deathSaves.nextAt == null;
         const color = stable ? "#9ec8c4" : "#ff998b";
-        circle(unit.x, unit.y, 0.22, "#26302d", color, selection?.id === unit.id ? 0.085 : 0.045);
+        circle(unit.x, unit.y, 0.22, "#26302d", color,
+          selection?.group!=="familiar" && selection?.id===unit.id ? .085 : .045);
         tileLabel(unit.x, unit.y, "×", color);
         if (!stable && unit.deathSaves.failures) tileLabel(unit.x, unit.y + 0.35, `${unit.deathSaves.failures}/3`, color);
         continue;
@@ -2288,7 +2370,8 @@
       if (unit.hp<=0) continue;
       const pet=unit.familiar;
       if (pet?.hp>0 && pet.job && WORLD.rowFloor(pet.y)===floorView) {
-        circle(pet.x,pet.y,.135,"#413551","#cdb8e8",.04);
+        circle(pet.x,pet.y,.135,"#413551",
+          selection?.group==="familiar" && selection.id===unit.id ? "#fff0bf" : "#cdb8e8",.04);
         tileLabel(pet.x,pet.y,"✦","#ead8ff");
       }
       const base = DATA.groups[unit.faction][unit.type];
@@ -2325,7 +2408,8 @@
         ctx.restore();
       }
       if (dungeon.carried(unit)) tileLabel(x, y - 0.68, "◆", "#ffca82");
-      if (selection?.id === unit.id) circle(x+offset, y+offset, (span>1 ? .31*span : radius) + 0.14, null, "#fff0bf", 0.055);
+      if (selection?.group!=="familiar" && selection?.id===unit.id)
+        circle(x+offset, y+offset, (span>1 ? .31*span : radius) + 0.14, null, "#fff0bf", 0.055);
     }
   }
 
@@ -2682,6 +2766,20 @@
     }
   }
 
+  function drawDoorActivity() {
+    const state=dungeon.raid?.mechanisms;
+    if (!state?.breachJobs && !state?.doorActions) return;
+    const cells=new Set([...Object.keys(state.breachJobs ?? {}),...Object.keys(state.doorActions ?? {})]);
+    for (const key of cells) {
+      const cell=Number(key);
+      if (WORLD.floorOf(cell)!==floorView) continue;
+      const activity=MECHANISMS.doorActivity(dungeon,cell);
+      if (!activity || !activity.last && activity.status!=="集合破门") continue;
+      const {x,y}=dungeon.point(cell);
+      tileLabel(x+.26,y-.27,"⚒","#ffd09c");
+    }
+  }
+
   function draw() {
     if (!view || view.tile <= 0) return;
     const { ratio, width, height, tile, left, top } = view;
@@ -2708,6 +2806,7 @@
     drawGuardOrders();
     drawLinkTargets();
     drawBattleOrder();
+    drawDoorActivity();
     drawUnits();
     drawProjectiles();
     drawEffects();
@@ -3330,7 +3429,8 @@
         setText("treasure", dungeon.treasure);
         setText("phase", phaseLabel());
         setText("party-detail", partyStatus(dungeon.raid));
-        if (selection?.key === "vault") refreshInspector();
+        if (selection?.key === "vault" || dungeon.tiles[selection?.cell]===2 ||
+            MECHANISMS.devices[selection?.key]) refreshInspector();
         refreshStats();
         if (selection?.id) refreshInspector();
       }
