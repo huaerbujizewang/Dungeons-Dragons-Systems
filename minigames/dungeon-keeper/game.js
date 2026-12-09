@@ -2025,10 +2025,10 @@
       if (!error) ok++;
       else lastError = error;
     }
-    if (!ok) { message(lastError); return; }
     battleOrderPick = null;
     boxAttackPick = false;
     refreshBattleOrders();
+    if (!ok) { message(lastError); return; }
     refreshInspector();
     autoSave();
     audio.play("confirm");
@@ -2044,10 +2044,10 @@
       if (!error) ok++;
       else lastError = error;
     }
-    if (!ok) { message(lastError); return; }
     battleOrderPick = null;
     boxAttackPick = false;
     refreshBattleOrders();
+    if (!ok) { message(lastError); return; }
     refreshInspector();
     autoSave();
     audio.play("confirm");
@@ -3218,7 +3218,7 @@
   canvas.addEventListener("pointermove", event => {
     if (!view) return;
     const point = pointerWorld(event);
-    if (press && !press.drag && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 9) {
+    if (press && !press.drag && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 14) {
       clearTimeout(press.timer);
       if (press.boxStart) {
         press.boxing = true;
@@ -3246,12 +3246,13 @@
       const selected = selectedGuards();
       if (battleOrderPick === "focus" && selected.length && raidersInBox.length) {
         issueBoxFocus(selected, raidersInBox);
-      } else if (guardsInBox.length && battleOrderPick !== "focus") {
+      } else if (guardsInBox.length) {
         selection = guardsInBox.length === 1 ?
           { group: "monsters", key: guardsInBox[0].type, id: guardsInBox[0].id } :
           { group: "monsters", ids: guardsInBox.map(unit => unit.id) };
-        if (boxAttackPick) {
+        if (boxAttackPick || battleOrderPick === "focus") {
           battleOrderPick = "focus";
+          boxAttackPick = false;
           message(`已框选 ${guardsInBox.length} 名守军，请点击或拖框要攻击的冒险者。`);
         } else {
           battleOrderPick = null;
@@ -3259,10 +3260,18 @@
         refreshInspector();
         el("inspect-clear").hidden = !selection;
         audio.play("confirm");
-      } else if (selected.length && raidersInBox.length) {
-        issueBoxFocus(selected, raidersInBox);
       } else if (raidersInBox.length) {
-        message("请先左键拖框选中己方守军，再拖框或右键目标冒险者。");
+        if (battleOrderPick === "focus") {
+          battleOrderPick = null;
+          boxAttackPick = false;
+          refreshBattleOrders();
+          message("请先左键拖框选中己方守军。");
+        } else {
+          selection = { group: "raiders", key: raidersInBox[0].type, id: raidersInBox[0].id };
+          refreshInspector();
+          el("inspect-clear").hidden = !selection;
+          if (selected.length) message("已查看冒险者；若要攻击请点「集火 / 框选攻击」或右键目标。");
+        }
       }
       return;
     }

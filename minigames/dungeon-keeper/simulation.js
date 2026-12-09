@@ -2047,8 +2047,12 @@ class Dungeon {
           const stats = DATA.monsters[guard.type];
           if ((stats.ranged ?? stats.range > 5) && !stats.meleeFallback) continue;
           const distance = this.combatDistance(guard,target);
+          const span = this.unitSpan(stats);
           const path = distance <= fiveFootReach && this.sight(guard,target) ? [] :
-            this.adjacent(targetCell).map(cell=>this.route(this.cellAt(guard.x,guard.y),cell,null,tiles,guard))
+            this.adjacent(targetCell)
+              .filter(cell => this.fitsAt(cell, span, tiles) &&
+                !guards.some(other => other !== guard && this.footprint(this.cellAt(other.x, other.y), this.unitSpan(DATA.monsters[other.type])).includes(cell)))
+              .map(cell=>this.route(this.cellAt(guard.x,guard.y),cell,null,tiles,guard))
               .filter(Boolean).sort((a,b)=>a.length-b.length)[0];
           if (!path) continue;
           reachable = true;
@@ -2167,10 +2171,11 @@ class Dungeon {
           .flatMap(other => this.footprint(this.cellAt(other.x,other.y),this.unitSpan(DATA.groups[other.faction][other.type])));
         const blocked = new Set([...occupied, ...tilesToAvoid, ...allies]);
         const detour = this.route(here, target, blocked, tiles, unit);
-        if (detour && detour.length <= path.length + 1) {
+        if (detour && detour.length <= path.length + 1 &&
+            ((move.detourUntil ?? 0) > this.clock || this.clock - (unit.blockedSince ?? this.clock) >= 0.35)) {
           path = detour;
           tilesToAvoid = new Set([...tilesToAvoid, ...allies]);
-          if (move.waitingForTraffic) move.detourUntil = this.clock + 0.4;
+          if (move.waitingForTraffic) move.detourUntil = this.clock + 0.9;
         }
       }
       let next = path[0] ?? here;
@@ -2497,7 +2502,18 @@ class Dungeon {
     if (memory && enemy && this.canThreaten(unit, enemy) && memory.until > this.clock &&
         this.distance(unit, memory) > 0.48) return memory;
     const warning = unit.guardAlarm;
-    if (!warning || warning.until <= this.clock || this.distance(unit, warning) <= 0.48) return null;
+    if (!warning || warning.until <= this.clock) {
+      delete unit.guardAlarm;
+      return null;
+    }
+    const alarmEnemy = warning.id != null ? this.units.find(other => other.id === warning.id) : null;
+    const nearbyActive = unit.faction === "monsters" &&
+      this.activeRaiders().some(raider => this.distance(raider, warning) <= 4);
+    if ((alarmEnemy && alarmEnemy.hp <= 0 && !this.downed(alarmEnemy) && !nearbyActive) ||
+        (this.distance(unit, warning) <= (nearbyActive ? 0.48 : 0.95) && this.sight(unit, warning))) {
+      if (!nearbyActive || this.distance(unit, warning) <= 0.48) delete unit.guardAlarm;
+      return null;
+    }
     return warning;
   }
 
@@ -4051,11 +4067,11 @@ class Dungeon {
           return false;
         }
       }
-      const step = here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
-        Boolean(this.advancedSafeRoute(unit,focus.from)) && !this.allyCellClaimed(unit, focus.from, allies) &&
-        this.walk(unit,focus.from,dt);
-      if (!step) delete unit.deviceCover;
-      return step;
+      const moving = here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
+        Boolean(this.advancedSafeRoute(unit,focus.from)) && !this.allyCellClaimed(unit, focus.from, allies);
+      const step = moving && this.walk(unit,focus.from,dt);
+      if (!step && (!moving || !this.stateFor(unit).waitingForTraffic)) delete unit.deviceCover;
+      return step || (moving && Boolean(this.stateFor(unit).waitingForTraffic));
     }
     if (!this.projectilePath(point,unit)) {
       if (allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === here)) {
@@ -4192,8 +4208,11 @@ class Dungeon {
       return true;
     }
     const holdingScore = holding ? facilityCellScore(here, 0, holding, holdingRanged, allyPoints) : Infinity;
+    const motion = this.stateFor(unit);
     const reachable = this.reachableCells(here, null, tiles, unit);
+    let sawFacility = Boolean(holding);
     for (const target of facilities) {
+      if (this.sight(unit, target) && this.distance(unit, target) <= stats.sight + 2) sawFacility = true;
       let best = null;
       let bestScore = Infinity;
       for (const entry of reachable) {
@@ -4211,14 +4230,23 @@ class Dungeon {
           best = cell;
         }
       }
-      if (best != null && (!holding || sharingTile || bestScore + 1.0 < holdingScore) &&
-          (best !== here || this.distance(unit, this.point(best)) > 0.02)) {
+      if (best != null && best !== here && (!holding || sharingTile ||
+          ((motion.spreadAt ?? 0) <= this.clock && bestScore + 1.2 < holdingScore))) {
+        motion.spreadAt = this.clock + 0.75;
+        return this.walk(unit, best, dt);
+      }
+      if (best === here && !holding && this.distance(unit, this.point(best)) > 0.02) {
         return this.walk(unit, best, dt);
       }
     }
     if (holding) {
       unit.step = null;
       unit.facing = Math.atan2(holding.y - unit.y, holding.x - unit.x);
+      return true;
+    }
+    if (sawFacility && allies.length > 1) {
+      unit.step = null;
+      unit.facing = Math.atan2(facilities[0].y - unit.y, facilities[0].x - unit.x);
       return true;
     }
     return false;
@@ -4597,6 +4625,12 @@ class Dungeon {
       const back = this.combatPosition(unit,stats,source,threats,"back");
       if (Number.isInteger(back) && this.walk(unit,back,dt)) return;
     }
+    if (!raider && this.finishTargets.has(unit) && !this.downed(this.finishTargets.get(unit))) {
+      this.finishTargets.delete(unit);
+      const motion = this.stateFor(unit);
+      delete motion.tactic;
+      delete motion.unreachableGoal;
+    }
     if (!raider && !order && unit.orders) {
       const orders = unit.orders;
       if (orders.ambush != null && !unit.ambushTriggered) {
@@ -4794,8 +4828,12 @@ class Dungeon {
         return;
       }
       if (unit.patrol?.length && this.followPatrol(unit, dt)) return;
-      if (this.distance(unit, this.point(unit.home)) > 0.15) this.walk(unit, unit.home, dt);
-      else unit.step = null;
+      if (this.distance(unit, this.point(unit.home)) > 0.15) {
+        if (!this.walk(unit, unit.home, dt) && this.distance(unit, this.point(unit.home)) <= 1.25 &&
+            this.stateFor(unit).waitingForTraffic) {
+          unit.step = null;
+        }
+      } else unit.step = null;
     } else if (leader && unit !== leader) {
       if (advanced && this.advancedFormationMove(unit,leader,dt)) return;
       const spacing = support || ranged ? 2.1 : 1.12;
