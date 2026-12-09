@@ -2,10 +2,10 @@
 
 const DATA = (() => {
   const difficulties = {
-    easy: {name:"简单",price:100,bonus:0,hp:100,damage:100},
-    normal: {name:"普通",price:115,bonus:1,hp:110,damage:110},
-    hard: {name:"困难",price:130,bonus:2,hp:130,damage:130},
-    extreme: {name:"极难",price:150,bonus:3,hp:150,damage:150}
+    easy: {name:"简单",price:100,bonus:0,hp:100,damage:100,bossStep:5},
+    normal: {name:"普通",price:115,bonus:1,hp:110,damage:110,bossStep:10},
+    hard: {name:"困难",price:130,bonus:2,hp:130,damage:130,bossStep:20},
+    extreme: {name:"极难",price:150,bonus:3,hp:150,damage:150,bossStep:40}
   };
   const buildings = {
     water: {name:"浅水区域", icon:"≈", color:"#8bbbc5", cost:8, description:"铺设在已挖开的地板上。不会游泳的单位在此减速，会游泳的单位使用其游泳速度。"},

@@ -756,10 +756,12 @@ class Dungeon {
     return Math.ceil(DATA.monsters[type].cost * DATA.difficulties[this.difficulty].price / 100);
   }
 
-  raiderTierBonus(level = 1, boss = null) {
+  raiderTierBonus(level = 1, boss = null, difficulty = this.difficulty) {
     if (boss === 0) return 0;
     const lvl = Math.max(1, Math.min(5, Number(level) || 1));
-    return (lvl - 1) * 5 + (boss === 1 ? 5 : boss === 2 ? 10 : 0);
+    const bossStep = DATA.difficulties[difficulty]?.bossStep ?? 0;
+    const bossBonus = Number.isInteger(boss) && boss > 0 ? boss * bossStep : 0;
+    return (lvl - 1) * 5 + bossBonus;
   }
 
   raiderDifficulty(type, opening = this.openingDay, level = null, boss = undefined) {
@@ -771,7 +773,7 @@ class Dungeon {
     const resolvedBoss = bossIndex >= 0 ? bossIndex : null;
     const resolvedLevel = level ?? this.raid?.level ??
       (resolvedBoss != null ? MAINLINE.chapters[resolvedBoss].level : DATA.raiders[type]?.level ?? this.attraction().level);
-    const extra = this.raiderTierBonus(resolvedLevel, resolvedBoss);
+    const extra = this.raiderTierBonus(resolvedLevel, resolvedBoss, this.difficulty);
     if (!extra) return diff;
     return { ...diff, hp: diff.hp + extra, damage: diff.damage + extra };
   }
