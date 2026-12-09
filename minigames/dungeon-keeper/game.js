@@ -1794,10 +1794,11 @@
   }
 
   function unitAtPointer(cell, point) {
-    return dungeon.units.filter(unit => (unit.hp > 0 || dungeon.downed(unit)) && (
-      dungeon.distance(unit, point)<.46 ||
+    const closest = (a,b)=>dungeon.distance(a,point)-dungeon.distance(b,point);
+    return dungeon.units.filter(unit=>unit.hp>0 && (dungeon.distance(unit,point)<.46 ||
       dungeon.footprint(dungeon.cellAt(unit.x,unit.y),dungeon.unitSpan(DATA.groups[unit.faction][unit.type])).includes(cell)))
-      .sort((a,b)=>dungeon.distance(a,point)-dungeon.distance(b,point))[0];
+      .sort(closest)[0] ??
+      dungeon.units.filter(unit=>dungeon.downed(unit) && dungeon.distance(unit,point)<.46).sort(closest)[0];
   }
 
   function selectCell(cell, worldPoint = dungeon.point(cell)) {
@@ -2269,11 +2270,7 @@
     const swings = new Map(dungeon.effects.filter(effect => effect.kind === "swing")
       .map(effect => [effect.source, effect]));
     for (const unit of dungeon.units) {
-      const pet=unit.familiar;
-      if (unit.hp>0 && pet?.hp>0 && pet.job && WORLD.rowFloor(pet.y)===floorView) {
-        circle(pet.x,pet.y,.135,"#413551","#cdb8e8",.04);
-        tileLabel(pet.x,pet.y,"✦","#ead8ff");
-      }
+      if (unit.hp>0 || WORLD.rowFloor(unit.y)!==floorView) continue;
       if (dungeon.downed(unit)) {
         const stable = unit.deathSaves.nextAt == null;
         const color = stable ? "#9ec8c4" : "#ff998b";
@@ -2282,12 +2279,17 @@
         if (!stable && unit.deathSaves.failures) tileLabel(unit.x, unit.y + 0.35, `${unit.deathSaves.failures}/3`, color);
         continue;
       }
-      if (unit.hp <= 0) {
-        if (unit.corpseAt!=null && dungeon.clock-unit.corpseAt<=60 && WORLD.rowFloor(unit.y)===floorView) {
-          circle(unit.x,unit.y,.2,"#262825","#80736d",.04);
-          tileLabel(unit.x,unit.y,"×","#b09990");
-        }
-        continue;
+      if (unit.corpseAt!=null && dungeon.clock-unit.corpseAt<=60) {
+        circle(unit.x,unit.y,.2,"#262825","#80736d",.04);
+        tileLabel(unit.x,unit.y,"×","#b09990");
+      }
+    }
+    for (const unit of dungeon.units) {
+      if (unit.hp<=0) continue;
+      const pet=unit.familiar;
+      if (pet?.hp>0 && pet.job && WORLD.rowFloor(pet.y)===floorView) {
+        circle(pet.x,pet.y,.135,"#413551","#cdb8e8",.04);
+        tileLabel(pet.x,pet.y,"✦","#ead8ff");
       }
       const base = DATA.groups[unit.faction][unit.type];
       const far = base.altAttack && unit.altWeapon && !unit.swing;

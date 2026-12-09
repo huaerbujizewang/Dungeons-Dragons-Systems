@@ -101,6 +101,45 @@ function scene(level=7) {
   assert(!resumed.doorOpen(slab));
   assert.equal(resumed.mechanisms.links.length,2);
 }
+for (const downed of [true,false]) {
+  const {d,gate,device,wire,at,begin}=scene(3);
+  const wood=gate(11,'door',true);
+  const plate=device(9,'plate');
+  wire(plate,wood,'close');
+  begin();
+  const body=d.spawn('fighter','raiders',wood);
+  const mover=d.spawn('ranger','raiders',at(10));
+  const weight=d.spawn('fighter','raiders',plate);
+  MECHANISMS.tick(d);
+  assert(d.doorOpen(wood),'a standing unit still holds the doorway open');
+  body.hp=0;
+  if (downed) body.deathSaves={nextAt:d.clock+1,successes:0,failures:0};
+  else body.corpseAt=d.clock;
+  MECHANISMS.tick(d);
+  assert(!d.doorOpen(wood),'a downed unit or corpse cannot jam a door');
+  Object.assign(weight,d.point(at(8)));
+  MECHANISMS.tick(d);
+  for (let i=0;i<160 && d.cellAt(mover.x,mover.y)!==at(13);i++) {
+    d.clock+=.05;
+    d.walk(mover,at(13),.05);
+  }
+  assert.equal(d.cellAt(mover.x,mover.y),at(13),'walk through the occupied-looking doorway');
+  assert(d.units.includes(body),'non-blocking body can still remain in the scene');
+}
+{
+  const {d,at,begin}=scene();
+  begin();
+  const shooter=d.spawn('ranger','raiders',at(8));
+  const bystander=d.spawn('fighter','raiders',at(10));
+  const target=d.spawn('goblin','monsters',at(12));
+  assert.equal(d.coverBonus(shooter,target),2);
+  bystander.hp=0;
+  bystander.deathSaves={nextAt:d.clock+1,successes:0,failures:0};
+  assert.equal(d.coverBonus(shooter,target),0,'downed units do not block attacks');
+  delete bystander.deathSaves;
+  bystander.corpseAt=d.clock;
+  assert.equal(d.coverBonus(shooter,target),0,'corpses do not block attacks');
+}
 {
   const {d,gate,device,wire,at,begin}=scene();
   const slab=gate(10);
@@ -380,6 +419,39 @@ for (const [damage,expected] of [[14,'failed'],[15,'working']]) {
   assert.equal(d.raid.killed,0);
   assert.equal(d.gold,before);
   assert.equal(priest.diamonds,0);
+  assert.equal(priest.spellSlots[2],1);
+}
+{
+  const {d,at,begin}=scene(5);
+  begin();
+  const old=d.spawn('fighter','raiders',at(8));
+  d.hurt(old,999);
+  d.raid.queuedWaves=[5];
+  const first=d.raid.number;
+  d.endRaid();
+  assert.equal(d.raid.wave,2);
+  assert.equal(old.deathRaid,first);
+  assert(d.units.includes(old));
+  const priest=d.spawn('cleric','raiders',at(9));
+  priest.diamonds=2;
+  assert.equal(d.tryRevive(priest,d.advancedProfile(priest)),false,'third-level slot cannot revive a previous-wave casualty');
+  assert.equal(priest.spellSlots[2],2);
+  assert.equal(priest.diamonds,2);
+  assert.equal(old.hp,0);
+  const recent=d.spawn('rogue','raiders',at(10));
+  d.hurt(recent,999);
+  assert(d.tryRevive(priest,d.advancedProfile(priest)),'skip the ineligible old corpse and revive a current-wave casualty');
+  assert.equal(recent.hp,1);
+  assert.equal(old.hp,0);
+  assert.equal(priest.spellSlots[2],1);
+  d.clock+=DATA.round+.01;
+  priest.spellSlots[4]=1;
+  assert(d.tryRevive(priest,d.advancedProfile(priest)),'spend a fifth-level slot to revive a previous-wave casualty');
+  assert.equal(old.hp,1);
+  assert.equal(priest.spellSlots[4],0);
+  assert.equal(priest.spellSlots[2],1);
+  assert.equal(priest.diamonds,0);
+  assert.equal(d.lastRaid.killed,0);
 }
 {
   const {d,gate,device,wire,at,begin}=scene(3);

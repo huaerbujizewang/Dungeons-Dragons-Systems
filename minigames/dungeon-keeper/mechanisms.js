@@ -294,7 +294,7 @@ const MECHANISMS = (() => {
       }
     }
     state.effects=Object.fromEntries(Object.entries(effects).map(([c,value])=>[c,value.action]));
-    const bodies = d.units.filter(unit=>unit.hp>0 || d.downed(unit));
+    const occupants = d.units.filter(unit=>unit.hp>0);
     for (const [text,value] of Object.entries(state.doors)) {
       const c=Number(text);
       if (value.broken) continue;
@@ -303,7 +303,7 @@ const MECHANISMS = (() => {
       const p=d.point(c);
       if (!want && value.open && profile(d,c).solid &&
           d.livingRaiders().some(unit=>escapeCut(d,unit,c,true))) continue;
-      if (want || !bodies.some(unit=>{
+      if (want || !occupants.some(unit=>{
         const span=d.unitSpan(DATA.groups[unit.faction][unit.type]);
         return WORLD.rowFloor(unit.y)===WORLD.rowFloor(p.y) && unit.x+.22+span-1>p.x-.5 &&
           unit.x-.22<p.x+.5 && unit.y+.22+span-1>p.y-.5 && unit.y-.22<p.y+.5;

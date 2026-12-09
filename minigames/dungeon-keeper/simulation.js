@@ -1526,10 +1526,14 @@ class Dungeon {
   }
 
   tryRevive(caster,stats,dt=0) {
-    if (!stats.prepared?.includes("revivify") || !caster.diamonds || !caster.spellSlots?.[2] ||
+    if (!stats.prepared?.includes("revivify") || !caster.diamonds ||
+        !(caster.spellSlots?.[2]>0 || caster.spellSlots?.[4]>0) ||
         caster.awaitingParty || caster.combo || caster.ready>this.clock || caster.slotUntil>this.clock ||
         SPELL_RUNTIME.incapacitated(this,caster) || SPELL_RUNTIME.silence(this,caster)) return false;
+    const currentWave = ally=>ally.deathRaid==null || ally.deathRaid===this.raid.number;
+    const slotFor = ally=>currentWave(ally) ? 2 : 4;
     const corpse=this.units.filter(ally=>ally.faction===caster.faction && ally.hp===0 && ally.corpseAt!=null &&
+      caster.spellSlots[slotFor(ally)]>0 &&
       this.clock-ally.corpseAt<=60 && this.distance(caster,ally)<=6 && this.sight(caster,ally))
       .sort((a,b)=>a.corpseAt-b.corpseAt)[0];
     if (!corpse) return false;
@@ -1539,11 +1543,11 @@ class Dungeon {
       return false;
     }
     caster.diamonds--;
-    caster.spellSlots[2]--;
+    caster.spellSlots[slotFor(corpse)]--;
     caster.ready=caster.slotUntil=this.clock+DATA.round;
     corpse.hp=1;
     const bounty=corpse.killBounty ?? 0;
-    const current=corpse.deathRaid==null || corpse.deathRaid===this.raid.number;
+    const current=currentWave(corpse);
     const records=current ? [this.raid] : [this.total,...(this.lastAnalysis?.waves ?? []).filter(wave=>wave.number===corpse.deathRaid),
       ...(this.lastRaid?.number===corpse.deathRaid ? [this.lastRaid] : [])];
     for (const record of records) {
@@ -1560,7 +1564,7 @@ class Dungeon {
       this.specialRoster[corpse.type]={state:"visiting"};
       this.newsQueue=this.newsQueue.filter(entry=>entry.id!==corpse.type+"Dead" || entry.day!==this.raidDay+1);
     }
-    this.combatText(corpse,SPELLS.get("revivify").name);
+    this.combatText(corpse,current ? SPELLS.get("revivify").name : "五环复活");
     this.showSpellPulse(corpse,{motif:"heal",color:"#ffe4a4"},"impact",0,.78);
     return true;
   }
@@ -2236,7 +2240,7 @@ class Dungeon {
     const enemies = threats.map(entry => entry.enemy);
     const enemy = enemies.find(entry=>entry.id === contact.id) ?? contact;
     const span = this.unitSpan(stats);
-    const occupied = new Set(enemies.flatMap(enemy => this.footprint(this.cellAt(enemy.x,enemy.y),
+    const occupied = new Set(enemies.filter(enemy=>enemy.hp>0).flatMap(enemy => this.footprint(this.cellAt(enemy.x,enemy.y),
       this.unitSpan(DATA.groups[enemy.faction][enemy.type]))));
     const safeDistance = point => Math.min(this.distance(point, contact),
       ...enemies.map(enemy => this.distance(point, enemy)));
@@ -2937,7 +2941,7 @@ class Dungeon {
     if (obstructed >= 3) return 5;
     if (obstructed >= 2) return 2;
     const blockers = this.units.filter(unit => unit !== from && unit.id !== from.id && unit !== target &&
-      (unit.hp > 0 || this.downed(unit)) && !SPELL_RUNTIME.has(this,unit,"banished") &&
+      unit.hp > 0 && !SPELL_RUNTIME.has(this,unit,"banished") &&
       Number.isFinite(this.distance(from,unit))).flatMap(unit =>
       this.occupiedPoints(unit,this.unitSpan(DATA.groups[unit.faction][unit.type])));
     const blocked = samples.filter(point => !this.trace(from,point,clear) || blockers.some(body => {
