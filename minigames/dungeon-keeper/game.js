@@ -2062,6 +2062,7 @@
     for (let row = 0; row < rows; row++) for (let x = 0; x < cols; x++) {
       const y = row + offset;
       const i = dungeon.cell(x, y);
+      const setup = dungeon.tiles[i] === 2 ? MECHANISMS.installed(dungeon,i) : null;
       const tile = MECHANISMS.isHidden(dungeon,i) ? 0 : dungeon.tiles[i];
       const variant = (x * 19 + y * 13 + x * y * 7) % 5;
       if (!tile) {
@@ -2090,18 +2091,28 @@
         ctx.fillRect(x + 0.055, y + 0.055, 0.89, 0.89);
         tileLabel(x + 0.5, y + 0.5, item.icon, item.color);
       }
-      if (tile === 2) {
+      if (setup) {
         ctx.save();
         ctx.translate(x + 0.5, y + 0.5);
         if (doorIsHorizontal(i)) ctx.rotate(Math.PI / 2);
         const door = MECHANISMS.profile(dungeon,i);
-        const open = dungeon.doorOpen(i) || !dungeon.raid && MECHANISMS.installed(dungeon,i).open;
-        ctx.fillStyle = door.color;
-        if (!open && door===MECHANISMS.doors.portcullis) {
-          for (let bar=-3;bar<=3;bar++) ctx.fillRect(-.06,bar*.11-.025,.12,.05);
-        } else if (!open) ctx.fillRect(-0.075, -0.42, 0.15, 0.84);
-        ctx.fillRect(-0.18, -0.39, 0.36, 0.09);
-        ctx.fillRect(-0.18, 0.30, 0.36, 0.09);
+        const open = dungeon.doorOpen(i) || !dungeon.raid && setup.open;
+        if (setup.hidden) {
+          ctx.strokeStyle = door.color;
+          ctx.lineWidth = .095;
+          ctx.setLineDash([.12,.07]);
+          ctx.beginPath();
+          if (!open) { ctx.moveTo(0,-.36); ctx.lineTo(0,.36); }
+          for (const edge of [-.36,.36]) { ctx.moveTo(-.18,edge); ctx.lineTo(.18,edge); }
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = door.color;
+          if (!open && door===MECHANISMS.doors.portcullis) {
+            for (let bar=-3;bar<=3;bar++) ctx.fillRect(-.06,bar*.11-.025,.12,.05);
+          } else if (!open) ctx.fillRect(-0.075, -0.42, 0.15, 0.84);
+          ctx.fillRect(-0.18, -0.39, 0.36, 0.09);
+          ctx.fillRect(-0.18, 0.30, 0.36, 0.09);
+        }
         ctx.restore();
       }
     }
