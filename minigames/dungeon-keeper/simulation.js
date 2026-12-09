@@ -277,6 +277,10 @@ class Dungeon {
       (!trap || trap === "basic" || this.progress.owned.includes(trap));
   }
 
+  monsterDeployUsed(type) {
+    return this.placements.filter(entry => entry.type === type).length;
+  }
+
   capacityUsed() {
     const used = [0,0,0,0];
     for (const entry of this.placements) {
@@ -752,15 +756,31 @@ class Dungeon {
     return Math.ceil(DATA.monsters[type].cost * DATA.difficulties[this.difficulty].price / 100);
   }
 
-  raiderDifficulty(type, opening = this.openingDay) {
-    return DATA.difficulties[opening && DATA.openingParty.party.includes(type) ? "easy" : this.difficulty];
+  raiderTierBonus(level = 1, boss = null) {
+    if (boss === 0) return 0;
+    const lvl = Math.max(1, Math.min(5, Number(level) || 1));
+    return (lvl - 1) * 5 + (boss === 1 ? 5 : boss === 2 ? 10 : 0);
+  }
+
+  raiderDifficulty(type, opening = this.openingDay, level = null, boss = undefined) {
+    if (opening && DATA.openingParty.party.includes(type)) return DATA.difficulties.easy;
+    const diff = DATA.difficulties[this.difficulty];
+    const bossIndex = boss !== undefined ? boss :
+      this.raid?.boss != null ? this.raid.boss :
+      DATA.raiders[type]?.mainline ? MAINLINE.chapters.findIndex(chapter => chapter.party.includes(type)) : -1;
+    const resolvedBoss = bossIndex >= 0 ? bossIndex : null;
+    const resolvedLevel = level ?? this.raid?.level ??
+      (resolvedBoss != null ? MAINLINE.chapters[resolvedBoss].level : DATA.raiders[type]?.level ?? this.attraction().level);
+    const extra = this.raiderTierBonus(resolvedLevel, resolvedBoss);
+    if (!extra) return diff;
+    return { ...diff, hp: diff.hp + extra, damage: diff.damage + extra };
   }
 
   unitStats(group, type, level = 1, opening = this.openingDay) {
     const base = DATA.combatant(group, type, level, opening && group === "raiders");
     if (group !== "raiders") return base;
-    const {bonus,hp,damage} = this.raiderDifficulty(type,opening);
-    if (!bonus && !(this.raid?.news?.length || this.gazette)) return base;
+    const {bonus,hp,damage} = this.raiderDifficulty(type, opening, Math.max(1, base.level || level));
+    if (!bonus && hp === 100 && damage === 100 && !(this.raid?.news?.length || this.gazette)) return base;
     const front = type === "fighter" || type === "cleric";
     const armor = front && this.hasNews("armor");
     return {
@@ -915,6 +935,10 @@ class Dungeon {
         .filter(([id,door])=>Number(id)!==cell && door.type===tool).length>=
         MECHANISMS.stoneLimit(this)) return "已达到全地牢厚重石门上限。";
     const rewardPending = gift && tool === CAMPAIGN.rewardMonster;
+    const deployLimit = monsters[tool]?.deployLimit;
+    if (source === null && deployLimit != null && this.monsterDeployUsed(tool) >= deployLimit) {
+      return `${monsters[tool].name}全地牢最多部署 ${deployLimit} 只。`;
+    }
     if (source === null && (monsters[tool] || traps[tool] || tool === "relief")) {
       const size = monsters[tool]?.size;
       const slot = monsters[tool] ? size === "large" ? 1 : size === "huge" ? 2 : 0 : 3;
@@ -1641,8 +1665,9 @@ class Dungeon {
       if (part.type === "火焰") fireDamage += value;
     }
     if (attacker?.faction === "raiders") {
-      damage = Math.round(damage * this.raiderDifficulty(attacker.type).damage / 100);
-      drainDamage = Math.round(drainDamage * this.raiderDifficulty(attacker.type).damage / 100);
+      const dmgPct = this.raiderDifficulty(attacker.type, this.openingDay, attacker.level).damage;
+      damage = Math.round(damage * dmgPct / 100);
+      drainDamage = Math.round(drainDamage * dmgPct / 100);
     }
     if (magicMissile && unit.hp>0) {
       const loss=Math.max(0,damage-(unit.arcaneWard ?? 0)-(unit.tempHp ?? 0));

@@ -55,7 +55,7 @@ const DATA = (() => {
       name: "地精咒术师", role: "小型妖精（类地精）", color: "#b893e9", hp: 45, hpDice: "10d6+10",
       ac: 13, abilities: [8, 16, 12, 16, 10, 10], proficiency: 2, cr: "3", xp: 700,
       toHit: 5, dice: [2, 8, 3], range: 5, altAttack: { range: 60, weapon: "bolt" },
-      speed: 30, sight: 12, cost: 175, unlock: 365, weapon: "hexStick", attack: "咒术棍",
+      speed: 30, sight: 12, cost: 175, unlock: 365, deployLimit: 2, weapon: "hexStick", attack: "咒术棍",
       damageType: "心灵", attacks: 2, spellDC: 13, reaction: "倒霉", sleight: 5, stealth: 7,
       senses: "黑暗视觉 60 尺；被动察觉 10", languages: "通用语、地精语",
       description: "每轮可攻击两次，或用一次法术替换其中一击。被可见敌人击中时，可用倒霉使对方作感知豁免。"

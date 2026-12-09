@@ -632,8 +632,10 @@
     const level = WORLD.capacity.findIndex(caps => caps[slot] > 0);
     const available = WORLD.capacity[dungeon.progress.population][slot];
     const used = dungeon.capacityUsed()[slot];
+    const limit = DATA.monsters[key]?.deployLimit;
     return WORLD.labels[slot] + "人口 " + used + "/" + available +
-      (!available ? "（人口 " + level + " 级开放）" : used >= available ? "（已满）" : "");
+      (!available ? "（人口 " + level + " 级开放）" : used >= available ? "（已满）" : "") +
+      (limit != null ? ` · 全地牢限 ${dungeon.monsterDeployUsed(key)}/${limit}` : "");
   }
 
   function showMonsterUnlock(key) {
@@ -882,8 +884,12 @@
       button.setAttribute("aria-pressed", tool?.key === key);
       button.classList.toggle("tool-free", freeRecruit);
       button.classList.toggle("tool-locked", locked);
+      const deployLimit = DATA.monsters[key]?.deployLimit;
+      const deployUsed = deployLimit != null ? dungeon.monsterDeployUsed(key) : 0;
       button.querySelector(".cost").textContent = freeRecruit ? "免费（剩 1 次）" : gift ? "赠 " + gift : locked ?
-        "解锁 " + stats.unlock : key === "room" ? cost + "/格" : cost || "—";
+        "解锁 " + stats.unlock : deployLimit != null && deployUsed >= deployLimit ? `已满 ${deployUsed}/${deployLimit}` :
+        deployLimit != null ? `${cost} · ${deployUsed}/${deployLimit}` :
+        key === "room" ? cost + "/格" : cost || "—";
     });
     syncGuide();
     refreshGazette();
@@ -1185,6 +1191,9 @@
       if (stats.special) values.push(["击杀回收",stats.bounty+" GP"]);
       const span = dungeon.unitSpan(stats);
       if (span > 1) values.push(["部署空间", span + "×" + span + " 格"]);
+      if (group === "monsters" && stats.deployLimit != null) {
+        values.push(["全地牢上限", `${dungeon.monsterDeployUsed(key)}/${stats.deployLimit} 只`]);
+      }
       const hp = unit ? `${unit.hp}/${unit.maxHp}` : stats.hp;
       const initiative = ((stats.initiative ?? stats.dex) >= 0 ? "+" : "") + (stats.initiative ?? stats.dex);
       const armor = unit ? SPELL_RUNTIME.armor(dungeon,unit,stats.ac,stats.dex) :
@@ -1195,7 +1204,7 @@
           (stats.longRange ? stats.range + "/" + stats.longRange : stats.range) + " 尺"],
         ["速度", stats.speed + " 尺"], ["先攻", unit ? `${unit.initiative}（${initiative}）` :
           stats.cr ? `${(stats.initiative ?? stats.dex) >= 0 ? "+" : ""}${stats.initiative ?? stats.dex}（${10 + (stats.initiative ?? stats.dex)}）` : initiative]);
-      if (stats.damagePercent > 100) values.push(["难度伤害加成", "+" + (stats.damagePercent-100) + "%"]);
+      if (stats.damagePercent > 100) values.push(["伤害加成", "+" + (stats.damagePercent-100) + "%"]);
       if (unit?.deathSaves) {
         const { successes, failures, nextAt } = unit.deathSaves;
         const save = unit.hp > 0 ? `保留失败 ${failures}/3` :
