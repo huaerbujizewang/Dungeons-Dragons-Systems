@@ -22,6 +22,8 @@ class Dungeon {
     });
     snapshot = WORLD.migrate(snapshot);
     if (snapshot) Object.assign(this, snapshot);
+    this.mechanisms ??= MECHANISMS.empty();
+    if (!BATTLE_ANALYSIS.valid(this.lastAnalysis)) delete this.lastAnalysis;
     this.difficulty = this.difficulty ?? difficulty;
     if (!Object.hasOwn(DATA.difficulties,this.difficulty)) this.difficulty = "easy";
     this.progress ??= WORLD.fresh();
@@ -251,6 +253,8 @@ class Dungeon {
   }
 
   availableTool(key) {
+    const mechanism = MECHANISMS.doors[key] ?? MECHANISMS.devices[key];
+    if (mechanism) return MECHANISMS.available(this,mechanism) && (key!=="stoneGate" || MECHANISMS.stoneLimit(this)>0);
     const monster = WORLD.packFor(WORLD.monsterPacks, key);
     const trap = WORLD.packFor(WORLD.trapPacks, key);
     return (!monster || (!this.monsterPackLocked(monster) && this.progress.owned.includes(monster))) &&
@@ -330,10 +334,10 @@ class Dungeon {
     return this.guardFloor;
   }
 
-  route(from, to, occupied = null, tiles = this.tiles, unit = null) {
+  route(from, to, occupied = null, tiles = this.tiles, unit = null, exclude = null) {
     if (from === to) return [];
     if (!WORLD.walkable(tiles[from]) || !WORLD.walkable(tiles[to])) return null;
-    for (const { cell, previous } of this.reachableCells(from,occupied,tiles,unit,to)) {
+    for (const { cell, previous } of this.reachableCells(from,occupied,tiles,unit,to,exclude)) {
       if (cell !== to) continue;
       const path = [];
       for (let step = to; step !== from; step = previous[step]) path.push(step);
@@ -342,7 +346,7 @@ class Dungeon {
     return null;
   }
 
-  *reachableCells(from, occupied, tiles, unit, destination = null) {
+  *reachableCells(from, occupied, tiles, unit, destination = null, exclude = null) {
     const stats = unit && DATA.groups[unit.faction][unit.type];
     const span = this.unitSpan(stats);
     const previous = new Int16Array(this.tiles.length).fill(-1);
@@ -354,6 +358,8 @@ class Dungeon {
         if (costs[cell] !== cost) continue;
         yield {cell,cost,previous};
         for (const next of this.neighbors(cell, tiles)) {
+          if (exclude?.(next) || unit && this.raid?.mechanisms &&
+              this.footprint(next,span).some(c=>MECHANISMS.blocks(this,unit,c))) continue;
           if (next !== destination && occupied && this.footprint(next,span).some(point=>occupied.has(point))) continue;
           if (span > 1 && !this.fitsAt(next,span,tiles)) continue;
           const water = stats && tiles[next] === 6;
@@ -413,6 +419,7 @@ class Dungeon {
   }
 
   doorOpen(cell) {
+    if (MECHANISMS.door(this,cell)) return MECHANISMS.isOpen(this,cell);
     return Boolean(this.raid?.breachedDoors?.includes(cell)) || this.units.some(unit => unit.hp > 0 &&
       this.distance(unit, this.point(cell)) < 0.82);
   }
@@ -458,7 +465,8 @@ class Dungeon {
     if (SPELL_RUNTIME.cannotSee(this,from) || (!revealObstacle && SPELL_RUNTIME.cannotSee(this,to,from))) return false;
     return this.trace(from, to, cell => {
       const tile = known ? known[cell] : this.tiles[cell];
-      return !SPELL_RUNTIME.cannotSee(this,this.point(cell),from) && WORLD.walkable(tile) && (tile !== 2 || this.doorOpen(cell));
+      return !SPELL_RUNTIME.cannotSee(this,this.point(cell),from) && WORLD.walkable(tile) &&
+        (tile !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell));
     }, revealObstacle);
   }
 
@@ -646,7 +654,7 @@ class Dungeon {
     if (!guard) return "请选择守军。";
     if (kind === "target") {
       if (!["near","weak","caster","carrier"].includes(value)) return "无效目标偏好。";
-    } else if (kind !== "clear") {
+    } else if (kind !== "clear" && kind !== "wait") {
       if (!["station","relay","ambush","rally"].includes(kind) || !this.groundCell(value) ||
           WORLD.floorOf(cell) !== WORLD.floorOf(value) ||
           !WORLD.walkable(this.guardTerrain()[value]) ||
@@ -659,6 +667,7 @@ class Dungeon {
     }
     const old = this.buildingState();
     if (kind === "clear") delete guard.orders;
+    else if (kind==="wait" && !value) { if (guard.orders) delete guard.orders.wait; }
     else (guard.orders ??= {})[kind] = value;
     this.commitBuild(old, "patrol");
     return null;
@@ -711,8 +720,8 @@ class Dungeon {
   }
 
   buildingState() {
-    const { gold, vaults, tiles, placements, rooms, nextRoomId } = this;
-    return structuredClone({ gold, vaults, tiles, placements, rooms, nextRoomId });
+    const { gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms } = this;
+    return structuredClone({ gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms });
   }
 
   withdrawVault(cell, amount) {
@@ -741,6 +750,10 @@ class Dungeon {
     const crossFloor = source != null && WORLD.floorOf(source) !== WORLD.floorOf(cell);
     if (crossFloor && ["room","plan"].includes(tool)) return "请选择同一楼层上的目标。";
     const gift = source === null && this.giftRemaining(tool) > 0;
+    if (source==null && MECHANISMS.devices[tool] && this.placements.filter(entry=>
+        MECHANISMS.devices[entry.type]).length>=MECHANISMS.capacity(this)) return "联动机关容量已满。";
+    if (tool==="stoneGate" && Object.values(this.mechanisms.doors).filter(door=>door.type===tool).length>=
+        MECHANISMS.stoneLimit(this)) return "已达到全地牢厚重石门上限。";
     const rewardPending = gift && tool === CAMPAIGN.rewardMonster;
     if (source === null && (monsters[tool] || traps[tool] || tool === "relief")) {
       const size = monsters[tool]?.size;
@@ -786,18 +799,20 @@ class Dungeon {
             (traps[spot.type] || buildings[spot.type]).cost;
           cost = spot.relief || spot.gift ? 0 : -Math.floor(price / 2);
           this.placements = this.placements.filter(entry => entry !== spot);
+          MECHANISMS.relocate(this,spot.cell,null,spot.type==="needle");
         } else if (vault) {
           if (vault.value > 0) return "有宝物的宝库可以搬迁。";
           cost = -Math.floor(buildings.vault.cost / 2);
           this.vaults = this.vaults.filter(item => item !== vault);
         } else if (this.tiles[cell] === 2) {
-          cost = -Math.floor(buildings.door.cost / 2);
+          cost = -Math.floor(MECHANISMS.profile(this,cell).cost / 2);
+          MECHANISMS.relocate(this,cell);
           this.tiles[cell] = 1;
         } else return "这里没有可出售的布置。";
-      } else if (monsters[tool] || traps[tool] || tool === "vault" || tool === "relay" || tool === "relief") {
+      } else if (monsters[tool] || traps[tool] || MECHANISMS.devices[tool] || tool === "vault" || tool === "relay" || tool === "relief") {
         if (tool === "relay" && !this.closedRoomAt(cell)) return "发报器需要已围合并有门的规划房间。";
         if (tool === "relief" && (source !== null || !this.reliefAvailable())) return "已有可用布防或金币充足。";
-        if ((monsters[tool] || traps[tool] || tool === "relief") && this.entryProtected(cell)) {
+        if ((monsters[tool] || traps[tool] || MECHANISMS.devices[tool] || tool === "relief") && this.entryProtected(cell)) {
           return "入口周围 4 格内不能放置怪物或机关。";
         }
         const tile = this.tiles[cell];
@@ -830,6 +845,7 @@ class Dungeon {
           const entry = this.placements.find(placement => placement.cell === source && placement.type === tool);
           if (!entry) return "找不到要移动的布置。";
           entry.cell = cell;
+          MECHANISMS.relocate(this,source,cell,tool==="needle");
           if (crossFloor && monsters[tool]) {
             delete entry.patrol;
             const target = entry.orders?.target;
@@ -841,11 +857,15 @@ class Dungeon {
         } else this.placements.push(tool === "relief" ? { cell, type: "arrows", relief: true } :
           gift ? { cell, type: tool, gift: true } : { cell, type: tool });
       } else {
-        const tile = { floor: 1, wall: 0, door: 2, water: 6 }[tool];
+        const door = MECHANISMS.doors[tool];
+        const tile = door ? 2 : { floor: 1, wall: 0, water: 6 }[tool];
         if (spot || vault) return "先移动或出售格子里的布置。";
         if (this.tiles[cell] === tile) return "这里已经是这种地形。";
-        if ((tool === "door" || tool === "water") && this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
+        if ((door || tool === "water") && this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
+        if (door && this.entryProtected(cell)) return "入口禁区内不能安装门。";
+        if (this.tiles[cell]===2) MECHANISMS.relocate(this,cell);
         this.tiles[cell] = tile;
+        if (door) this.mechanisms.doors[cell] = {type:tool};
       }
     }
 
@@ -870,7 +890,7 @@ class Dungeon {
         return "改建会切断巡逻路线，请先调整相关守军的巡逻点。";
       }
     }
-    if (["plan","room","floor","wall","door","sell"].includes(tool) &&
+    if ((MECHANISMS.doors[tool] || ["plan","room","floor","wall","sell"].includes(tool)) &&
         this.placements.some(entry=>DATA.monsters[entry.type])) {
       this.normalizeRooms();
       const examined = new Set();
@@ -927,6 +947,7 @@ class Dungeon {
     if (this.campaign?.collection || this.raid || !this.history.length) return;
     const previous = this.history.pop();
     Object.assign(this, previous);
+    this.mechanisms = previous.mechanisms ?? MECHANISMS.empty();
     if (!previous.rooms) {
       this.rooms = DATA.starterRooms(this.tiles);
       this.nextRoomId = 5;
@@ -940,7 +961,12 @@ class Dungeon {
     const story = this.campaign?.mainline;
     if (this.campaign?.collection || story?.defeated || story?.scenes.length || this.raid ||
         (this.openingDay && !this.giftsPlaced())) return;
+    if (!previousWave) {
+      const error = MECHANISMS.validate(this,this.attraction().party.length);
+      if (error) { this.onEvent("layout-error",error); return error; }
+    }
     if (!previousWave && !this.followupLevel) this.onEvent("checkpoint");
+    const future = previousWave ? this.futureWaves(previousWave).slice(1) : null;
     if (!previousWave) {
       this.clearInvalidOrders();
       for (const guard of this.placements) {
@@ -954,11 +980,16 @@ class Dungeon {
       this.trapStates = this.placements.filter(entry => DATA.traps[entry.type])
         .map(entry => ({ ...entry, ready: 0, ...(DATA.traps[entry.type].turret ? {hp:DATA.traps[entry.type].hp} : {}) }));
     } else {
-      this.units = this.units.filter(unit => unit.faction === "monsters");
-      for (const guard of this.units) {
+      this.units = this.units.filter(unit => unit.faction === "monsters" || unit.awaitingParty && unit.hp>0 ||
+        unit.corpseAt != null && this.clock-unit.corpseAt<=60);
+      for (const guard of this.units.filter(unit=>unit.faction==="monsters")) {
         guard.target = null;
         delete guard.combo;
         delete guard.swing;
+        delete guard.attackFacingUntil;
+        delete guard.blockedSince;
+        guard.step=null;
+        this.movement.delete(guard);
       }
       this.effects = this.effects.filter(effect => effect.kind !== "swing");
     }
@@ -973,17 +1004,19 @@ class Dungeon {
     this.checkFinishingAt = this.clock;
     this.speechState = null;
     this.deferredRetreat = null;
-    this.pending = tier.level >= 7 ? this.advancedOrder(tier.party.map(type=>({type})),
+    this.pending = tier.level >= 3 ? this.advancedOrder(tier.party.map(type=>({type})),
       unit=>this.unitStats("raiders",unit.type,tier.level)).order.map(unit=>unit.type) : [...tier.party];
     this.raid = {
       number: this.total.raids + 1, name: label, level: tier.level, startTreasure:this.treasure,
       startAttraction:this.attractionValue, visitedRooms:[],
       boss:tier.boss, bossVault:tier.boss == null ? undefined : this.vaults[0]?.cell ?? DATA.start.vaults[0].cell,
-      day:this.raidDay, wave:this.followupLevel ? 2 : 1,
+      day:this.raidDay, wave:previousWave ? (previousWave.wave ?? 1)+1 : this.followupLevel ? 2 : 1,
+      queuedWaves:future ?? this.scheduleWaves(tier),
       party: [...tier.party], levelLabel: tier.levelLabel,
       entryLine: tier.entry, exitLine: tier.exit, tactics: tier.tactics,
       size: tier.party.length, killed: 0, escaped: 0, earned: 0, stolen: 0,
       spawnAt: this.clock, retreat: false, engaged: false,
+      analysis:BATTLE_ANALYSIS.create(this.clock),
       news: GAZETTE.active(this.gazette,this.raidDay),
       blessedByTemple: !tier.party.some(type => type === "cleric" || type === "noviceCleric") && this.hasNews("blessing"),
       capacity: tier.party.length * (12 + 4 * (tier.level - 1)),
@@ -992,6 +1025,7 @@ class Dungeon {
     };
     const wave = this.raid.wave;
     delete this.followupLevel;
+    MECHANISMS.initialize(this,previousWave);
     if (previousWave) {
       for (const key of ["breachedDoors","disabledRelays","relayAlarms","spellZones","hexGrease"]) {
         if (previousWave[key]) this.raid[key] = previousWave[key];
@@ -1016,7 +1050,17 @@ class Dungeon {
     }
     this.spawnNext();
     this.writeLog(`第 ${this.raidDay} 天，第 ${this.raid.wave} 波，${label}进入地牢。`);
-    this.onEvent(wave === 2 && previousWave ? "wave" : "start");
+    this.onEvent(wave > 1 && previousWave ? "wave" : "start");
+  }
+
+  scheduleWaves(tier) {
+    return tier.boss==null && tier.level>=4 ? [tier.level-1] : [];
+  }
+
+  futureWaves(raid=this.raid) {
+    if (!raid) return [];
+    // Old in-progress saves predate the explicit queue.
+    return raid.queuedWaves ?? ((raid.wave ?? 1)===1 ? this.scheduleWaves(raid) : []);
   }
 
   roll(sides) {
@@ -1048,6 +1092,11 @@ class Dungeon {
       }
       if (stats.mainline) BOSS_COMBAT.setup(this,unit,stats);
       else if (stats.special) this.specialRoster[type] = {state:"visiting"};
+      if (stats.prepared?.includes("revivify") && unit.diamonds == null) unit.diamonds=1;
+      if (this.advancedRaid()) {
+        unit.plateWeights=1;
+        if (stats.prepared?.includes("find-familiar") || stats.abjurer) unit.familiar={hp:1,x:unit.x,y:unit.y};
+      }
     }
     if (stats.layOnHands) unit.layPool = level * 5;
     if (stats.smite) unit.smiteUses = stats.glory ? 1 : 1 + (level >= 3 ? 3 : 2);
@@ -1069,7 +1118,7 @@ class Dungeon {
     if (!this.pending.length) return;
     const unit = this.spawn(this.pending.shift(), "raiders", DATA.entrance);
     this.invalidateSpeech();
-    const arrivals = this.livingRaiders();
+    const arrivals = this.activeRaiders();
     if (DATA.raiders[unit.type].special) {
       if (arrivals.length >= 2) this.speak(unit,"entry",{key:"entry."+unit.type,priority:4});
     } else if (arrivals.length === 2) this.speak(arrivals.find(raider=>DATA.raiders[raider.type].special) ?? arrivals[0],"entry");
@@ -1080,8 +1129,42 @@ class Dungeon {
     return this.units.filter(unit => unit.faction === "raiders" && unit.hp > 0);
   }
 
+  activeRaiders() {
+    return this.livingRaiders().filter(unit=>!unit.awaitingParty);
+  }
+
+  doorSay(unit,event,suffix="",options={}) {
+    if (!this.raid || unit?.faction!=="raiders" || !unit.hp) return 0;
+    const pool=DOOR_DIALOGUE[event];
+    const count=options.count ?? this.activeRaiders().length;
+    const eligible=[...(pool.any ?? []),...(count>1 ? pool.group ?? [] : pool.solo ?? [])];
+    const lines=options.allowed ? eligible.filter((_,index)=>options.allowed.includes(index)) : eligible;
+    const key=event+":"+suffix;
+    const spoken=this.raid.doorSpoken ??= {};
+    if (!lines.length || spoken[key]) return 0;
+    spoken[key]=true;
+    const text=DIALOGUE.pick(lines,this.encounterSeed ^ unit.id,key);
+    const duration=Math.max(2.4,Math.min(5,text.length*.13));
+    const speech={text,until:this.clock+duration,lastWords:Boolean(options.lastWords),door:true};
+    if (!options.immediate && unit.speech?.door && unit.speech.until>this.clock) {
+      (this.raid.doorSpeech ??= []).push({unit:unit.id,text,duration,expires:this.clock+12});
+    } else unit.speech=speech;
+    return duration;
+  }
+
+  playDoorSpeech() {
+    if (!this.raid.doorSpeech) return;
+    this.raid.doorSpeech=this.raid.doorSpeech.filter(entry=>{
+      const unit=this.units.find(unit=>unit.id===entry.unit && unit.hp>0);
+      if (!unit || entry.expires<this.clock) return false;
+      if (unit.speech?.door && unit.speech.until>this.clock) return true;
+      unit.speech={text:entry.text,until:this.clock+entry.duration,door:true};
+      return false;
+    });
+  }
+
   clearSpeech() {
-    for (const speaker of this.units) delete speaker.speech;
+    for (const speaker of this.units) if (!speaker.speech?.door) delete speaker.speech;
     this.raid.speechAt = this.clock;
     this.speechState = null;
   }
@@ -1093,7 +1176,8 @@ class Dungeon {
   }
 
   speak(unit, moment, { key = moment, priority, allowed } = {}) {
-    if (!unit || unit.hp <= 0 || unit.faction !== "raiders" || (moment === "entry" && this.openingDay)) return false;
+    if (!unit || unit.hp <= 0 || unit.speech?.door && unit.speech.until>this.clock ||
+        unit.faction !== "raiders" || (moment === "entry" && this.openingDay)) return false;
     if (this.raid.boss != null) return this.bossCue(unit.type,moment === "rogueDisarm" || moment === "druidMist" ||
       moment === "sorcererDoor" ? "special" : moment);
     if (moment === "entry" && this.livingRaiders().length < 2) return false;
@@ -1264,10 +1348,13 @@ class Dungeon {
   }
 
   hurt(unit, damage, { critical = false, shield = false, save = false, angle = 0, physical = false, damageType,
-    secondary, source, attacker = source } = {}) {
+    secondary, source, attacker = source, trap, reportSource = attacker, magicMissile = false } = {}) {
     if (SPELL_RUNTIME.has(this,unit,"banished")) return;
     const downed = this.downed(unit);
     if (unit.hp <= 0 && !downed) return;
+    if (magicMissile && SPELL_RUNTIME.has(this,unit,"shield")) return "shield";
+    const resistanceWard=magicMissile ? SPELL_RUNTIME.effect(this,unit,"resistance") : null;
+    const wardUsed=resistanceWard?.used;
     const adjusted = (amount,type,isPhysical) => {
       const immune = type === "火焰" && DATA.monsters[unit.type]?.fireImmune ||
         type === "寒冷" && DATA.monsters[unit.type]?.coldImmune;
@@ -1289,6 +1376,18 @@ class Dungeon {
     }
     if (attacker?.faction === "raiders") {
       damage = Math.round(damage * this.raiderDifficulty(attacker.type).damage / 100);
+    }
+    if (magicMissile && unit.hp>0) {
+      const loss=Math.max(0,damage-(unit.arcaneWard ?? 0)-(unit.tempHp ?? 0));
+      if ((loss>=unit.hp || loss*4>=unit.maxHp) &&
+          this.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shield") &&
+          this.castSpell("shield",{caster:unit,event:{kind:"wouldHit",at:this.clock,caster:unit}}).ok) {
+        if (resistanceWard) {
+          if (wardUsed==null) delete resistanceWard.used;
+          else resistanceWard.used=wardUsed;
+        }
+        return "shield";
+      }
     }
     if (unit.arcaneWard > 0 && damage > 0) {
       const absorbed = Math.min(damage,unit.arcaneWard);
@@ -1317,6 +1416,7 @@ class Dungeon {
     const color = unit.faction === "raiders" ? "#ffb08c" : "#a4f0d6";
     const before = unit.hp;
     unit.hp = Math.max(0, unit.hp - (damage - absorbed));
+    BATTLE_ANALYSIS.damage(this,unit,before-unit.hp+absorbed,reportSource,trap);
     if ((unit.markTarget != null || unit.concentration != null) && damage > 0 &&
         (!unit.hp || !this.savingThrow(unit, "con", Math.min(30, Math.max(10, Math.floor(damage / 2)))))) {
       SPELL_RUNTIME.endConcentration(unit);
@@ -1402,26 +1502,70 @@ class Dungeon {
       }
       if (instantDeath) this.killRaider(unit);
       else this.writeLog(`${DATA.raiders[unit.type].name}倒地，开始进行死亡豁免。`);
-    } else this.writeLog(`${DATA.monsters[unit.type].name}倒下，将在休整时恢复。`, "loss");
+    } else {
+      if (this.raid) BATTLE_ANALYSIS.active(this).guardDown++;
+      this.writeLog(`${DATA.monsters[unit.type].name}倒下，将在休整时恢复。`, "loss");
+    }
   }
 
   killRaider(unit) {
     if (!this.downed(unit)) return;
     delete unit.deathSaves;
     this.raid.killed++;
+    BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,this.cellAt(unit.x,unit.y));
     this.specialOutcome(unit,false);
     const survivors = this.livingRaiders();
     if (survivors.length === 1 && !this.pending.length && !this.units.some(ally => this.downed(ally))) {
       this.speak(survivors[0], "lastSurvivor");
     }
     const bounty = this.unitStats("raiders", unit.type, unit.level).bounty;
-    if (DATA.raiders[unit.type]?.mainline) {
-      unit.corpseAt = this.clock;
-      unit.killBounty = bounty;
-    }
+    unit.corpseAt = this.clock;
+    unit.killBounty = bounty;
+    unit.deathRaid = this.raid.number;
+    unit.deathCell = this.cellAt(unit.x,unit.y);
     this.raid.earned += bounty;
     this.gold += bounty;
     this.writeLog(`${DATA.raiders[unit.type].name}死亡，回收 ${bounty} 金币。`, "gain");
+  }
+
+  tryRevive(caster,stats,dt=0) {
+    if (!stats.prepared?.includes("revivify") || !caster.diamonds || !caster.spellSlots?.[2] ||
+        caster.awaitingParty || caster.combo || caster.ready>this.clock || caster.slotUntil>this.clock ||
+        SPELL_RUNTIME.incapacitated(this,caster) || SPELL_RUNTIME.silence(this,caster)) return false;
+    const corpse=this.units.filter(ally=>ally.faction===caster.faction && ally.hp===0 && ally.corpseAt!=null &&
+      this.clock-ally.corpseAt<=60 && this.distance(caster,ally)<=6 && this.sight(caster,ally))
+      .sort((a,b)=>a.corpseAt-b.corpseAt)[0];
+    if (!corpse) return false;
+    if (this.distance(caster,corpse)>1.06) {
+      if (dt && this.advancedRaid() && !this.raid.retreat && this.localAidSafe(corpse,caster) &&
+          this.advancedSafeRoute(caster,this.cellAt(corpse.x,corpse.y))) return this.walk(caster,this.cellAt(corpse.x,corpse.y),dt);
+      return false;
+    }
+    caster.diamonds--;
+    caster.spellSlots[2]--;
+    caster.ready=caster.slotUntil=this.clock+DATA.round;
+    corpse.hp=1;
+    const bounty=corpse.killBounty ?? 0;
+    const current=corpse.deathRaid==null || corpse.deathRaid===this.raid.number;
+    const records=current ? [this.raid] : [this.total,...(this.lastAnalysis?.waves ?? []).filter(wave=>wave.number===corpse.deathRaid),
+      ...(this.lastRaid?.number===corpse.deathRaid ? [this.lastRaid] : [])];
+    for (const record of records) {
+      record.killed=Math.max(0,record.killed-1);
+      record.earned=Math.max(0,record.earned-bounty);
+    }
+    const deaths = current ? this.raid.analysis?.deaths :
+      this.lastAnalysis?.waves.find(wave=>wave.number===corpse.deathRaid)?.deaths;
+    if (deaths?.[corpse.deathCell]>0 && !--deaths[corpse.deathCell]) delete deaths[corpse.deathCell];
+    this.gold=Math.max(0,this.gold-bounty);
+    for (const key of ["corpseAt","killBounty","deathRaid","deathCell","firstAidFailed"]) delete corpse[key];
+    if (!current && this.raid.boss==null) corpse.awaitingParty=true;
+    if (ADVENTURERS.cards[corpse.type]) {
+      this.specialRoster[corpse.type]={state:"visiting"};
+      this.newsQueue=this.newsQueue.filter(entry=>entry.id!==corpse.type+"Dead" || entry.day!==this.raidDay+1);
+    }
+    this.combatText(corpse,SPELLS.get("revivify").name);
+    this.showSpellPulse(corpse,{motif:"heal",color:"#ffe4a4"},"impact",0,.78);
+    return true;
   }
 
   specialOutcome(unit,escaped,amount=0) {
@@ -1686,7 +1830,8 @@ class Dungeon {
           }
           return true;
         }
-        if ((advanced && !this.advancedCrossing(unit,landing,target)) || !this.opportunityAttacks(unit,landing)) return false;
+        if ((advanced && !this.advancedCrossing(unit,landing,target)) ||
+            !MECHANISMS.cross(this,unit,next) || !this.opportunityAttacks(unit,landing)) return false;
         Object.assign(unit, landing, { step: null });
         if (advanced) this.advancedArrival(unit);
         return true;
@@ -1766,6 +1911,7 @@ class Dungeon {
     const span = this.unitSpan(stats);
     if (!WORLD.walkable(tiles[trialCell]) || (span > 1 && trialCell !== fromCell &&
         !this.fitsAt(trialCell,span,tiles))) return false;
+    if (trialCell!==fromCell && !MECHANISMS.cross(this,unit,trialCell)) return false;
     const leavingEntry = unit.faction === "raiders" && this.entryProtected(fromCell);
     const blockers = this.units.filter(other => {
       if (other === unit || other.hp <= 0) return false;
@@ -1807,7 +1953,7 @@ class Dungeon {
       const source = this.units.find(caster => caster.id === thorns.source);
       this.hurt(unit,this.dice([2,4,0]),{damageType:"穿刺",source});
     }
-    if (raider && crossed !== fromCell && slowDoor(crossed) && unit.hp > 0) {
+    if (!this.raid?.mechanisms && raider && crossed !== fromCell && slowDoor(crossed) && unit.hp > 0) {
       this.tryNeedle(unit,crossed);
       if (stats.breaksDoor) {
         this.breachDoor(unit, crossed);
@@ -1900,7 +2046,7 @@ class Dungeon {
       const melee = !(stats.ranged ?? stats.range > 5) && !stats.spell;
       const range = melee ? stats.range / DATA.feetPerTile + 1e-8 : fiveFootReach;
       if (this.combatDistance(enemy,unit) > range || this.combatDistance(enemy,landing) <= range ||
-          !this.sight(enemy,unit)) continue;
+          !this.sight(enemy,unit) || this.closedGratingBetween(enemy,unit)) continue;
       const profile = melee ? stats : {
         range:5,ranged:false,weapon:"fist",toHit:stats.str+stats.proficiency+(stats.difficultyBonus ?? 0),
         dice:[0,1,1+stats.str],damageType:"钝击",champion:stats.champion
@@ -1983,7 +2129,8 @@ class Dungeon {
   }
 
   relaySites() {
-    return this.placements.filter(entry => entry.type === "relay" && !this.raid?.disabledRelays?.includes(entry.cell))
+    return this.placements.filter(entry => entry.type === "relay" && !this.raid?.disabledRelays?.includes(entry.cell) &&
+      MECHANISMS.enabled(this,entry.cell))
       .map(entry => ({ ...this.point(entry.cell), cell:entry.cell, room: this.closedRoomAt(entry.cell) }))
       .filter(site => site.room);
   }
@@ -2307,7 +2454,7 @@ class Dungeon {
       if (power.shape === "pulse" && target.faction === unit.faction) continue;
       const saved = this.savingThrow(target,power.save,power.dc,origin);
       if (power.dice) {
-        this.hurt(target,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:power.damageType});
+        this.hurt(target,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:power.damageType,reportSource:unit});
       }
       if (!saved && power.prone) target.proneUntil = this.clock + DATA.round/2;
       if (!saved && power.paralyze) {
@@ -2694,7 +2841,7 @@ class Dungeon {
     return { x: shot.x + (shot.toX - shot.x) * progress, y: shot.y + (shot.toY - shot.y) * progress };
   }
 
-  showProjectile(from, to, shape, {hit = true, blocked = false, index = 0, count = 1, color, damageType, impact = true} = {}) {
+  showProjectile(from, to, shape, {hit = true, blocked = false, index = 0, count = 1, color, damageType, impact = true, homing = false} = {}) {
     if (this.distance(from,to) === Infinity) return 0;
     const visual = shape === "missile" ? {shape,color:"#b3ceff"} : COMBAT_VISUALS.projectile(shape,damageType);
     const start = this.clock + index*.025;
@@ -2705,7 +2852,8 @@ class Dungeon {
       {x:to.x-Math.sin(angle)*miss,y:to.y+Math.cos(angle)*miss};
     this.effects.push({kind:"projectile",shape:visual.shape,x:from.x,y:from.y,toX:end.x,
       toY:end.y,color:color ?? visual.color,
-      spread:(index-(count-1)/2)*.25,start,until});
+      spread:(index-(count-1)/2)*.25,start,until,
+      ...(homing ? {homingTarget:to.id,blocked} : {})});
     if (impact) this.showSpellPulse(end,{motif:blocked ? "guard" : visual.shape,
       color:blocked ? "#bdefff" : color ?? visual.color},hit || blocked ? "impact" : "cast",until-this.clock,.27);
     return until-this.clock;
@@ -2760,8 +2908,13 @@ class Dungeon {
 
   projectilePath(from, to) {
     const clear = cell => WORLD.walkable(this.tiles[cell]) && !this.entryProtected(cell) &&
-      (this.tiles[cell] !== 2 || this.doorOpen(cell));
+      (this.tiles[cell] !== 2 || this.doorOpen(cell) || MECHANISMS.bars(this,cell));
     return clear(this.cellAt(from.x, from.y)) && this.trace(from, to, clear);
+  }
+
+  closedGratingBetween(from,to) {
+    return Boolean(this.raid?.mechanisms && this.distance(from,to)!==Infinity &&
+      !this.trace(from,to,cell=>!MECHANISMS.bars(this,cell) || this.doorOpen(cell)));
   }
 
   coverBonus(from, target) {
@@ -2770,6 +2923,7 @@ class Dungeon {
     const center = {x:target.x+(span-1)/2,y:target.y+(span-1)/2};
     const distance = this.distance(from,center);
     if (distance < .01) return 0;
+    if (this.closedGratingBetween(from,center) && this.projectilePath(from,center)) return 5;
     const dx = (center.x-from.x)/distance;
     const dy = (center.y-from.y)/distance;
     const clear = cell => WORLD.walkable(this.tiles[cell]) && (this.tiles[cell] !== 2 || this.doorOpen(cell));
@@ -2840,7 +2994,7 @@ class Dungeon {
   }
 
   advancedRaid() {
-    return (this.raid?.level ?? 0) >= 7;
+    return (this.raid?.level ?? 0) >= 3;
   }
 
   advancedState() {
@@ -2927,6 +3081,7 @@ class Dungeon {
       this.stateFor(ally).retryAt = 0;
     }
     if (first && !exposed) this.combatText(unit,"发现机关","#b5dcff");
+    if (first && !exposed && trap.type==="needle") this.doorSay(unit,"needle",trap.cell);
   }
 
   advancedNotice(unit, stats, upcoming = null) {
@@ -3021,7 +3176,9 @@ class Dungeon {
       this.distance(point,this.point(entry.cell)) <= .54);
     if (!trap) return true;
     const ai = this.advancedState();
-    if (this.raid.retreat || unit.fleeing) return true;
+    if (this.raid.retreat || unit.fleeing) {
+      return !(ai.attempts[trap.cell] && this.clock>=trap.ready && MECHANISMS.familiarTrap(this,trap));
+    }
     if (this.advancedTrapPending(trap.cell)) {
       this.advancedRequest(unit,trap.cell);
       return false;
@@ -3032,6 +3189,7 @@ class Dungeon {
       return false;
     }
     if (this.clock < trap.ready || ai.attempts[trap.cell]?.passed) return true;
+    if (MECHANISMS.familiarTrap(this,trap)) return false;
     const state = ai.attempts[trap.cell];
     const equipment = this.advancedProfile(unit);
     if (!state.braced && ["arrows","pit"].includes(trap.type) && (equipment.shield || equipment.breaksDoor) &&
@@ -3153,7 +3311,10 @@ class Dungeon {
     unit.ready = this.clock+DATA.round;
     ai.attempts[trap.cell] = {result:success ? "disarmed" : "failed"};
     delete ai.task;
-    if (success) trap.disabled = true;
+    if (success) {
+      trap.disabled = true;
+      BATTLE_ANALYSIS.active(this).disarmed++;
+    }
     else if (trap.type === "needle") this.tryNeedle(unit,trap.cell,true);
     this.writeLog(`${DATA.raiders[unit.type].name}尝试${method}（${stats.name}${automatic ? "" : `，${roll} / DC ${dc}`}）：${success ? "成功" : "失败"}。`);
     this.combatText(unit,success ? "机关已解除" : "拆除失败",success ? "#abe5aa" : "#ffb28b");
@@ -3395,7 +3556,7 @@ class Dungeon {
     if ((!stats.sabotage && !(advanced && ranged)) || unit.blindUntil > this.clock || unit.combo ||
         (unit.ready ?? 0) > this.clock || threats.some(threat => threat.distance < 2)) return false;
     const relay = this.placements.find(entry => {
-      if (entry.type !== "relay" || this.raid.disabledRelays?.includes(entry.cell)) return false;
+      if (entry.type !== "relay" || this.raid.disabledRelays?.includes(entry.cell) || !MECHANISMS.enabled(this,entry.cell)) return false;
       const point = this.point(entry.cell);
       return this.distance(unit, point) <= (advanced && ranged ? Math.min(stats.sight,ranged.range/DATA.feetPerTile) : stats.sight) &&
         this.projectilePath(unit, point) && (!advanced || this.sight(unit,point)) &&
@@ -3436,9 +3597,21 @@ class Dungeon {
     this.writeLog(`${DATA.raiders[unit.type].name}破开了一道门，本轮通行无阻。`);
     this.combatText(this.point(cell), "破门", "#ffca87");
     this.onEvent("sound", "impact");
+    this.doorSay(unit,"broken",cell);
   }
 
   trySorcererDoor(unit, stats, threats) {
+    if (this.raid.mechanisms) {
+      if (!stats.prepared?.includes("shatter") || !unit.spellSlots?.[1] || threats.some(threat=>threat.distance<2)) return false;
+      const search=this.raid.search;
+      const route=this.route(this.cellAt(unit.x,unit.y),search.goal,null,search.tiles,unit);
+      const gate = Object.keys(this.raid.mechanisms.doors).map(Number).find(cell=>
+        !MECHANISMS.profile(this,cell).solid && !MECHANISMS.isHidden(this,cell) && !this.doorOpen(cell) &&
+        this.raid.search.tiles[cell] && this.distance(unit,this.point(cell))<=2.5 &&
+        this.sight(unit,this.point(cell),true) &&
+        (route?.includes(cell) || this.raid.mechanisms.doorJob?.cell===cell));
+      return gate!=null && MECHANISMS.hit(this,unit,gate,stats,true);
+    }
     if ((unit.type !== "sorcerer" && unit.type !== "green") ||
         unit.type !== "green" && unit.doorBlastUsed || unit.combo || unit.ready > this.clock ||
         unit.blindUntil > this.clock || threats.some(threat => threat.distance < 2)) return false;
@@ -3516,6 +3689,7 @@ class Dungeon {
     const names = scroll ? [scroll] : [...(stats.prepared ?? [])].reverse();
     if (!names.length) return false;
     for (const id of names) {
+      if (!scroll && ["knock","dispel-magic"].includes(id)) continue;
       const profile = SPELL_EFFECTS[id];
       if (!profile) continue;
       const radius = profile.radius ?? profile.area?.size;
@@ -3730,6 +3904,7 @@ class Dungeon {
         SPELL_RUNTIME.has(this,unit,"paralyzed") || SPELL_RUNTIME.has(this,unit,"stunned") ||
         SPELL_RUNTIME.has(this,unit,"lethargic") || SPELL_RUNTIME.has(this,unit,"sleeping") ||
         SPELL_RUNTIME.has(this,unit,"incapacitated")) return;
+    if (unit.awaitingParty) return;
     if (unit.deflectAt > 0 && unit.deflectAt <= this.clock) {
       unit.deflectAt = this.roll(6) >= 5 ? 0 : this.clock + DATA.round;
     }
@@ -3769,9 +3944,17 @@ class Dungeon {
     let stats = BOSS_COMBAT.form(this,unit,this.unitStats(unit.faction, unit.type, unit.level));
     const raider = unit.faction === "raiders";
     const advanced = raider && this.advancedRaid();
+    if (raider && this.tryRevive(unit,stats,dt)) return;
+    if (!raider && unit.orders?.wait && !unit.released) return;
+    if (!raider && this.raid.mechanisms && Object.values(this.raid.mechanisms.signals).some(signal=>signal.holder===unit.id) &&
+        unit.battleOrder?.kind!=="move") return;
     if (!raider && this.entryProtected(this.cellAt(unit.x, unit.y))) return;
     if (unit.swing && this.clock >= unit.swing.impactAt) this.resolveSwing(unit, stats);
     if (unit.hp <= 0) return;
+    if (!raider && unit.swing) {
+      const target=this.units.find(target=>target.id===unit.swing.target);
+      if (target && this.downed(target)) return;
+    }
     let order = !raider && unit.battleOrder;
     const focus = order?.kind === "focus" && this.units.find(other=>other.id === order.target && other.hp > 0);
     if (order?.kind === "focus" && !focus) {
@@ -3813,6 +3996,7 @@ class Dungeon {
       this.noticeTraps(unit, stats);
     }
     let threats = this.visibleEnemies(unit, stats);
+    if (raider && MECHANISMS.mainPartyAction(this,unit,leader,threats,dt)) return;
     const fireBreath = !raider && stats.powers?.find(isDragonBreath);
     const fear = SPELL_RUNTIME.has(this,unit,"heroism") ? null : SPELL_RUNTIME.effect(this,unit,"frightened");
     const source = fear && this.units.find(other=>other.id===fear.source);
@@ -3900,7 +4084,7 @@ class Dungeon {
     const range = (stats.longRange || stats.range) / DATA.feetPerTile;
     const reach = range + (finishing && !ranged ? 1e-8 : 0.06);
     const reachable = threats.filter(entry => entry.distance <= reach &&
-      (!ranged || this.projectilePath(unit, entry.enemy)));
+      (ranged ? this.projectilePath(unit, entry.enemy) : !this.closedGratingBetween(unit,entry.enemy)));
     const inReach = this.chooseTarget(unit, reachable, ranged);
     const personal = inReach || this.chooseTarget(unit, threats, false);
     const seen = personal || this.chooseTarget(unit,breathThreats,false);
@@ -3949,8 +4133,9 @@ class Dungeon {
       return;
     }
     if (retreating) {
+      if (MECHANISMS.retreatAction(this,unit,dt)) return;
       if (advanced && this.advancedWithdraw(unit,stats,threats,dt)) return;
-      this.walk(unit, DATA.entrance, dt);
+      if (!this.walk(unit, DATA.entrance, dt) && this.raid.exitGoal!=null) this.walk(unit,this.raid.exitGoal,dt);
       return;
     }
     if (raider && !advanced && this.prioritizeLoot(unit,leader,threats,dt)) return;
@@ -4064,7 +4249,7 @@ class Dungeon {
   tryNeedle(unit, cell, failedDisarm = false) {
     const trap = this.trapStates.find(entry => entry.cell === cell && entry.type === "needle" && !entry.disabled);
     const advanced = this.advancedRaid();
-    if (!trap || this.entryProtected(cell) || this.clock < trap.ready) return;
+    if (!trap || this.entryProtected(cell) || this.clock < trap.ready || !MECHANISMS.enabled(this,cell)) return;
     if (!advanced && (!(["rogue","burglar","victor"].includes(unit.type) ||
         DATA.raiders[unit.type]?.fastHands) || trap.disarmTried?.includes(unit.id))) return;
     const raider = this.unitStats(unit.faction,unit.type,unit.level);
@@ -4079,7 +4264,8 @@ class Dungeon {
     trap.ready = this.clock + stats.cooldown;
     const saved = this.savingThrow(unit,"con",stats.dc);
     const damage = this.dice(stats.dice);
-    this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:"毒素"});
+    BATTLE_ANALYSIS.active(this).triggered++;
+    this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,damageType:"毒素",trap:trap.type});
     if (!saved && unit.hp > 0 && !raider.poisonImmune) unit.poisonUntil = this.clock + 3600;
     this.raid.engaged = true;
     this.writeLog(failedDisarm ? "拆除失手，毒针机关触发。" : "撬锁失手，毒针机关触发。");
@@ -4122,6 +4308,7 @@ class Dungeon {
       this.combatText(entry.point,"炮台 −"+damage,"#ffb28b");
       if (!entry.trap.hp) {
         entry.trap.disabled = true;
+        BATTLE_ANALYSIS.active(this).disarmed++;
         this.writeLog(DATA.traps[entry.trap.type].name+"被冒险者摧毁。","loss");
       }
     } else this.combatText(entry.point,"未命中");
@@ -4137,6 +4324,7 @@ class Dungeon {
     const target = candidates[0];
     if (!target || !this.canFight(from)) return;
     trap.ready = this.clock + stats.cooldown;
+    BATTLE_ANALYSIS.active(this).triggered++;
     const color = stats.color;
     this.onEvent("sound","trap");
     this.raid.engaged = true;
@@ -4146,7 +4334,7 @@ class Dungeon {
       for (const unit of raiders) {
         if (this.distance(target,unit) > stats.radius || !this.projectilePath(target,unit)) continue;
         const saved = this.savingThrow(unit,stats.save,stats.dc,target);
-        this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,physical:true,damageType:"钝击"});
+        this.hurt(unit,saved ? Math.floor(damage/2) : damage,{save:saved,physical:true,damageType:"钝击",trap:trap.type});
       }
       this.effects.push({kind:"ring",x:target.x,y:target.y,radius:stats.radius,color,until:this.clock+.5});
     } else {
@@ -4167,14 +4355,14 @@ class Dungeon {
       this.showProjectile(from,target,trap.type === "ballista" ? "quarrel" : "orb",
         {hit,color:trap.type === "ballista" ? "#f2d59f" : "#d6c4ff"});
       this.hurt(target,hit ? this.dice(stats.dice,critical) : 0,{critical,
-        physical:trap.type === "ballista",damageType:trap.type === "ballista" ? "穿刺" : "力场"});
+        physical:trap.type === "ballista",damageType:trap.type === "ballista" ? "穿刺" : "力场",trap:trap.type});
     }
   }
 
   triggerTraps() {
     const raiders = this.units.filter(unit => unit.faction === "raiders" && (unit.hp > 0 || this.downed(unit)));
     for (const trap of this.trapStates) {
-      if (trap.disabled || this.clock < trap.ready || trap.type === "needle") continue;
+      if (trap.disabled || this.clock < trap.ready || trap.type === "needle" || !MECHANISMS.enabled(this,trap.cell)) continue;
       const stats = this.trapStats(trap.type);
       if (this.entryProtected(trap.cell)) continue;
       if (stats.turret) { this.fireTurret(trap,stats,raiders); continue; }
@@ -4190,7 +4378,9 @@ class Dungeon {
           }
           return !checks[unit.id].pass;
         });
-      if (!stepping.length) continue;
+      const familiar=this.activeRaiders().map(unit=>unit.familiar).find(pet=>pet?.hp>0 &&
+        pet.job?.kind==="trap" && pet.job.cell===trap.cell && this.distance(from,pet)<=.54);
+      if (!stepping.length && !familiar) continue;
       const disarmer = !this.advancedRaid() && stepping.find(unit => DATA.raiders[unit.type].disarm && !trap.disarmTried?.includes(unit.id));
       if (disarmer) {
         (trap.disarmTried ??= []).push(disarmer.id);
@@ -4202,6 +4392,7 @@ class Dungeon {
           roll <= profile.disarm;
         if (disarmed) {
           trap.disabled = true;
+          BATTLE_ANALYSIS.active(this).disarmed++;
           this.combatText(disarmer, "拆除机关", "#abe5aa");
           this.writeLog(`${DATA.raiders[disarmer.type].name}拆除了${DATA.traps[trap.type].name}，本轮失效。`);
           this.speak(disarmer, DATA.raiders[disarmer.type].lines?.disarm ? "disarm" : "rogueDisarm",
@@ -4212,6 +4403,12 @@ class Dungeon {
       }
       if (trap.type === "pit") trap.disabled = true;
       else trap.ready = this.clock + stats.cooldown;
+      BATTLE_ANALYSIS.active(this).triggered++;
+      if (familiar) {
+        familiar.hp=0;
+        delete familiar.job;
+        this.combatText(familiar,"魔宠触发机关","#cbb7e5");
+      }
       if (this.advancedRaid()) {
         trap.exposed = true;
         this.advancedReveal(stepping[0],trap,true);
@@ -4256,7 +4453,7 @@ class Dungeon {
           if (trap.type === "pit") unit.climbOutUntil = this.clock + 3;
         }
         if (trap.type !== "net") this.hurt(unit, inflicted, {
-          save: saved, damageType: {flame:"火焰",frostRune:"寒冷",mist:"毒素",stormRune:"闪电",
+          save: saved, trap:trap.type, damageType: {flame:"火焰",frostRune:"寒冷",mist:"毒素",stormRune:"闪电",
             arrows:"穿刺",rocks:"钝击",pit:"穿刺"}[trap.type],
           physical: trap.type === "arrows" || trap.type === "rocks" || trap.type === "pit",
           angle: Math.atan2(unit.y - from.y, unit.x - from.x)
@@ -4273,6 +4470,7 @@ class Dungeon {
   observe(raiders) {
     const search = this.raid.search;
     this.visibleCells.clear();
+    MECHANISMS.observe(this,raiders);
     for (const [id, contact] of this.contacts) {
       if (contact.until < this.clock || !this.units.some(unit => unit.id === id && unit.hp > 0)) {
         this.contacts.delete(id);
@@ -4291,7 +4489,7 @@ class Dungeon {
           if (this.distance(unit, point) > radius || !this.sight(unit, point, true)) continue;
           this.visibleCells.add(cell);
           search.checked[cell] = true;
-          search.tiles[cell] = this.tiles[cell];
+          search.tiles[cell] = MECHANISMS.isHidden(this,cell) ? 0 : this.tiles[cell];
           const landing = this.stairAt(cell);
           if (landing != null) {
             search.tiles[landing] = this.tiles[landing];
@@ -4330,6 +4528,20 @@ class Dungeon {
   plan(leader) {
     const search = this.raid.search;
     const here = this.cellAt(leader.x, leader.y);
+    const stage = MECHANISMS.stagingGoal(this,leader);
+    if (stage!=null) {
+      search.goal=stage;
+      search.progress=0;
+      search.planAt=this.clock+.32;
+      return;
+    }
+    const stranded=this.livingRaiders().find(unit=>unit.awaitingParty && this.distance(leader,unit)<=this.advancedProfile(leader).sight &&
+      this.sight(leader,unit) && this.route(here,this.cellAt(unit.x,unit.y),null,search.tiles,leader));
+    if (stranded) {
+      search.goal=this.cellAt(stranded.x,stranded.y);
+      search.planAt=this.clock+.32;
+      return;
+    }
     if (this.raid.boss != null) {
       const target = this.raid.proofDrop ?? this.raid.bossVault;
       if (search.tiles[target] && this.route(here,target,null,search.tiles)) {
@@ -4361,7 +4573,7 @@ class Dungeon {
       if (vault && this.available(vault) > 0) interesting.add(cell);
     }
     const goal = search.goal;
-    if (interesting.has(goal) && this.route(here, goal, null, search.tiles)) return;
+    if (interesting.has(goal) && this.route(here, goal, null, search.tiles,leader)) return;
 
     let frontier = null;
     let frontierScore = Infinity;
@@ -4392,7 +4604,19 @@ class Dungeon {
     search.planAt = this.clock + 0.32;
     if (next !== null || this.pending.length) return;
     const activeContact = [...this.contacts.values()].some(contact => contact.until > this.clock);
-    if (!activeContact) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
+    if (!activeContact && !MECHANISMS.waitForClue(this,leader)) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
+  }
+
+  planEscapeRoute(leader) {
+    const search=this.raid.search;
+    const here=this.cellAt(leader.x,leader.y);
+    if (this.route(here,DATA.entrance,null,search.tiles,leader)) {
+      delete this.raid.exitGoal;
+      return;
+    }
+    const next=[...this.reachableCells(here,null,search.tiles,leader)]
+      .find(({cell})=>cell!==here && this.adjacent(cell).some(adj=>!search.checked[adj]));
+    this.raid.exitGoal=next?.cell;
   }
 
   noticeEmptyRoom(leader) {
@@ -4557,7 +4781,9 @@ class Dungeon {
   step(dt) {
     if (!this.raid || this.campaign?.mainline.scenes.length) return;
     this.clock += dt;
+    this.playDoorSpeech();
     SPELL_RUNTIME.tick(this);
+    MECHANISMS.tick(this,dt);
     this.effects = this.effects.filter(effect => effect.until > this.clock);
     if (this.raid.finishedAt) {
       this.resolveShots();
@@ -4565,7 +4791,8 @@ class Dungeon {
       return;
     }
     if (this.clock >= this.raid.spawnAt) this.spawnNext();
-    const raiders = this.livingRaiders();
+    this.mergeStrandedRaiders();
+    const raiders = this.activeRaiders();
     const leader = (this.advancedRaid() ? this.advancedFormation(raiders) : null) ??
       raiders.find(unit => !unit.fleeing && !SPELL_RUNTIME.incapacitated(this,unit) &&
       !(unit.restrainedUntil > this.clock) && !SPELL_RUNTIME.restraint(this,unit)) ??
@@ -4586,24 +4813,27 @@ class Dungeon {
       if (this.advancedRaid()) this.advancedQueueTrap(raiders);
       this.noticeEmptyRoom(leader);
       if (!this.raid.retreat && this.clock >= this.raid.search.planAt) this.plan(leader);
+      else if (this.raid.retreat && this.raid.mechanisms) this.planEscapeRoute(leader);
       this.raid.search.observeAt = this.clock + 0.18;
     }
     this.passGuardAlarms();
     this.planFinishingBlows();
     [...this.units].sort((a, b) => b.initiative - a.initiative).forEach(unit => this.act(unit, dt, leader));
+    BATTLE_ANALYSIS.sample(this);
     if (this.raid.bossEscaped) {
       this.endRaid();
       return;
     }
     this.resolveShots();
     this.triggerTraps();
+    BATTLE_ANALYSIS.sample(this);
     if (this.raid.hexGrease?.length) {
       this.raid.hexGrease = this.raid.hexGrease.filter(area => area.until > this.clock);
       for (const unit of this.units) if (unit.hp > 0) this.checkGrease(unit, this.greaseAt(unit));
     }
-    const survivors = this.livingRaiders();
+    const survivors = this.activeRaiders();
     if (survivors.length) {
-      this.recoverRaidSurvivors(survivors);
+      if (this.recoverRaidSurvivors(survivors)) return;
       if (!this.raid.fightingDanger) {
         const supporter = survivors.find(unit=>DATA.raiders[unit.type].morale && !unit.fleeing);
         if (supporter && !this.raid.retreat && this.raid.killed>0 && survivors.some(unit=>
@@ -4638,8 +4868,14 @@ class Dungeon {
             const threshold = morale || greedy ? Math.min(retreatHealth,.05) : retreatHealth;
             return unit.hp + (unit.tempHp ?? 0) <= unit.maxHp*threshold;
           })) this.retreat("剩余队员都已重伤，冒险队撤离。");
-    } else if (!this.pending.length && !this.shots.length && !this.units.some(unit => this.downed(unit))) {
-      if (this.raid.boss == null && this.raid.wave !== 2 && this.raid.level >= 4) {
+    } else if (!this.pending.length && !this.shots.length &&
+        !this.units.some(unit => this.downed(unit) && unit.deathSaves.nextAt!=null)) {
+      const waiting = this.livingRaiders().filter(unit=>unit.awaitingParty);
+      if (waiting.length && !this.futureWaves().length) {
+        this.settleStranded(waiting);
+        return;
+      }
+      if (this.futureWaves().length) {
         this.endRaid();
         return;
       }
@@ -4652,14 +4888,76 @@ class Dungeon {
     }
   }
 
+  mergeStrandedRaiders() {
+    const waiting=this.livingRaiders().filter(unit=>unit.awaitingParty);
+    if (!waiting.length || this.clock<(this.raid.mergeAt ?? 0)) return;
+    this.raid.mergeAt=this.clock+.25;
+    const arrivals=this.activeRaiders();
+    const merged=[];
+    let responder;
+    for (const unit of waiting) {
+      const ally=arrivals.find(candidate=>this.distance(candidate,unit)<=3 && this.sight(candidate,unit) &&
+        this.route(this.cellAt(candidate.x,candidate.y),this.cellAt(unit.x,unit.y),null,this.tiles,candidate,
+          cell=>this.tiles[cell]===2 && !this.doorOpen(cell)));
+      if (!ally) continue;
+      responder ??= ally;
+      merged.push(unit);
+      delete unit.awaitingParty;
+      unit.fleeing=false;
+      unit.step=null;
+      this.raid.party.push(unit.type);
+      this.raid.size++;
+    }
+    if (merged.length) {
+      this.doorSay(merged[0],"rescued",merged[0].id,{count:merged.length,immediate:true});
+      this.doorSay(responder,"rescuers",merged[0].id,{immediate:true});
+      this.writeLog(`${merged.length} 名被困冒险者与新队伍汇合。`);
+      this.raid.search.planAt=0;
+    }
+  }
+
+  settleStranded(survivors) {
+    const raid=this.raid;
+    raid.withdrawn=true;
+    if (this.futureWaves().length) {
+      raid.trapped=(raid.trapped ?? 0)+survivors.filter(unit=>!unit.awaitingParty).length;
+      this.doorSay(survivors[0],"waitWave",raid.wave,{count:survivors.length,immediate:true});
+      for (const unit of survivors) {
+        unit.awaitingParty=true;
+        unit.step=null;
+        unit.target=null;
+        delete unit.combo;
+        delete unit.swing;
+      }
+      this.writeLog(`${survivors.length} 名冒险者原地等待后续队伍。`);
+      this.endRaid();
+      return;
+    }
+    const duration=this.doorSay(survivors[0],"lastWave",raid.wave,
+      {count:survivors.length,immediate:true,lastWords:true});
+    raid.strandedDeaths=(raid.strandedDeaths ?? 0)+survivors.length;
+    for (const unit of survivors) {
+      unit.hp=0;
+      delete unit.awaitingParty;
+      delete unit.deathSaves;
+      unit.loot=[];
+      unit.corpseAt=this.clock;
+      this.specialOutcome(unit,false);
+      BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,this.cellAt(unit.x,unit.y));
+    }
+    this.writeLog(`末波受困：${survivors.length} 名冒险者死亡，不计为守军击杀，不发赏金。`);
+    raid.finishedAt=this.clock+Math.max(.8,duration);
+  }
+
   recoverRaidSurvivors(survivors) {
     const raid = this.raid;
-    if (this.pending.length || raid.withdrawn) return;
+    if (this.pending.length || raid.withdrawn && !raid.mechanisms) return;
     const recovery = this.raidRecovery?.raid === raid ? this.raidRecovery :
       (this.raidRecovery = {raid,checkAt:this.clock,since:this.clock,places:new Set()});
     if (this.clock < recovery.checkAt) return;
     recovery.checkAt = this.clock+1;
     const signature = [raid.retreat,raid.killed,raid.escaped,raid.stolen,raid.holder,
+      ...Object.values(raid.mechanisms?.doors ?? {}).map(door=>door.hp),
       ...this.units.map(unit=>[unit.id,unit.hp,unit.tempHp,unit.arcaneWard,this.downed(unit),this.carried(unit)].join("/"))].join(":");
     let progressed = signature !== recovery.signature;
     if (recovery.retreat !== raid.retreat) recovery.places.clear();
@@ -4673,9 +4971,17 @@ class Dungeon {
     if (progressed) {
       recovery.since = this.clock;
       delete recovery.replanned;
-      return;
     }
     const stalledFor = this.clock-recovery.since;
+    if (raid.mechanisms && raid.retreat) {
+      const status=survivors.map(unit=>MECHANISMS.escapeBreachStatus(this,unit));
+      const failed=status.every(result=>result==="failed" || result==="unknown" && stalledFor>=30);
+      if (failed && !this.units.some(unit=>this.downed(unit) && unit.deathSaves.nextAt!=null)) {
+        this.settleStranded(this.futureWaves().length ? survivors : this.livingRaiders());
+        return true;
+      }
+    }
+    if (progressed) return;
     if (stalledFor >= 9 && !recovery.replanned) {
       recovery.replanned = true;
       raid.search.planAt = 0;
@@ -4687,6 +4993,7 @@ class Dungeon {
     }
     if (stalledFor < 36 || raid.retreat || raid.fearRetreat || raid.boss != null && survivors.some(unit=>unit.vaultProof)) return;
     raid.withdrawn = true;
+    if (raid.mechanisms) this.doorSay(survivors[0],"findExit",raid.wave,{count:survivors.length});
     this.retreat("冒险队迟迟无法推进，决定撤回入口。","retreat",survivors[0]);
   }
 
@@ -4696,22 +5003,25 @@ class Dungeon {
     if (previousWave.boss == null && !this.openingDay) {
       ENCOUNTERS.recordSpecialWait(level,previousWave.party,this.specialRoster,this.specialWait);
     }
-    this.lastRaid = { number, name, size, killed, escaped, earned, stolen, level, wave, day };
+    this.lastRaid = { number, name, size, killed, escaped, earned, stolen, level, wave, day,
+      trapped:previousWave.trapped ?? 0,strandedDeaths:previousWave.strandedDeaths ?? 0 };
+    this.lastAnalysis = BATTLE_ANALYSIS.finish(this,previousWave,this.lastRaid);
     this.total.raids++;
     this.total.killed += killed;
     this.total.escaped += escaped;
     this.total.earned += earned;
     this.total.stolen += stolen;
+    this.total.strandedDeaths=(this.total.strandedDeaths ?? 0)+(previousWave.strandedDeaths ?? 0);
     const mainline = this.campaign?.mainline;
     if (mainline && previousWave.boss == null) MAINLINE.record(mainline,previousWave);
-    if (previousWave.boss == null && wave === 1 && level >= 4) {
-      this.writeLog(`第一波结束。死亡 ${killed} 人，撤离 ${escaped} 人。`, "gain");
-      this.followupLevel = level - 1;
+    if (this.futureWaves(previousWave).length) {
+      this.writeLog(`第 ${wave} 波结束。死亡 ${killed} 人，撤离 ${escaped} 人。`, "gain");
+      this.followupLevel = this.futureWaves(previousWave)[0];
       this.raid = null;
       this.startRaid(previousWave);
       return;
     }
-    this.writeLog(`探险结束。死亡 ${killed} 人，撤离 ${escaped} 人。守军与机关已恢复。`, "gain");
+    this.writeLog(`探险结束。死亡 ${killed+(previousWave.strandedDeaths ?? 0)} 人，撤离 ${escaped} 人。守军与机关已恢复。`, "gain");
     this.raid = null;
     this.units = [];
     this.effects = [];
@@ -4830,10 +5140,10 @@ class Dungeon {
   }
 
   snapshot() {
-    const { gold, vaults, tiles, placements, rooms, nextRoomId, progress, units, trapStates, pending, history,
-      raid, lastRaid, clock, nextId, total, log, shots, encounterSeed } = this;
-    const snapshot = { gold, vaults, tiles, placements, rooms, nextRoomId, progress, units, trapStates, pending, history,
-      raid, lastRaid, clock, nextId, total, log, shots, encounterSeed, contacts: [...this.contacts],
+    const { gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms, progress, units, trapStates, pending, history,
+      raid, lastRaid, lastAnalysis, clock, nextId, total, log, shots, encounterSeed } = this;
+    const snapshot = { gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms, progress, units, trapStates, pending, history,
+      raid, lastRaid, lastAnalysis, clock, nextId, total, log, shots, encounterSeed, contacts: [...this.contacts],
       specialRoster:this.specialRoster,specialWait:this.specialWait,newsQueue:this.newsQueue,expeditionDay:this.expeditionDay,
       followupLevel:this.followupLevel,victorMapsDay:this.victorMapsDay,difficulty:this.difficulty };
     if (this.campaign) snapshot.campaign = this.campaign;

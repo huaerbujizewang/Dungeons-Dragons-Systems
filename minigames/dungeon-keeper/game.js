@@ -11,6 +11,7 @@
   const portraits = new Map();
   const doorDirections = new Map();
   const zoneTiles = new WeakMap();
+  const facingPose = new WeakMap();
   let activeSlot = null;
   let sandbox = false;
   let known = new Set();
@@ -20,6 +21,8 @@
   let buildTab = "monsters";
   let floorView = 0;
   let orderPick = null;
+  let linkPick = null;
+  let linkDraft = null;
   let battleOrderPick = null;
   let patrolPick = false;
   let patrolEdit = null;
@@ -495,7 +498,10 @@
   }
 
   function event(type, detail) {
-    if (type === "checkpoint") {
+    if (type === "layout-error") {
+      setText("layout-error-detail",detail);
+      if (!el("layout-error").open) el("layout-error").showModal();
+    } else if (type === "checkpoint") {
       checkpointDay();
     } else if (type === "sound") {
       audio.play(detail);
@@ -529,6 +535,7 @@
         }
       }
       if (type === "start" || type === "end") {
+        linkPick = null;
         tool = null;
         selection = null;
         battleOrderPick = null;
@@ -564,7 +571,8 @@
       ["monsters", "monsters", Object.keys(DATA.monsters)],
       ["traps", "traps", Object.keys(DATA.traps)],
       ["traps", "buildings", ["relief"]],
-      ["buildings", "buildings", ["hoard", "vault", "room", "plan", "door", "relay", "water", "floor", "wall", "sell"]]
+      ["buildings", "buildings", ["hoard", "vault", "room", "plan", "relay", "water", "floor", "wall", "sell"]],
+      ["mechanisms", "buildings", [...Object.keys(MECHANISMS.doors),...Object.keys(MECHANISMS.devices)]]
     ];
     for (const [category, group, keys] of groups) {
       const section = document.createElement("section");
@@ -577,7 +585,7 @@
         button.type = "button";
         button.dataset.tool = key;
         button.className = "tool-button";
-        button.title = stats.description;
+        button.title = stats.description ?? stats.name;
         button.style.setProperty("--item", stats.color);
         button.innerHTML = '<span class="tool-icon" aria-hidden="true"></span><span class="tool-name"></span><span class="cost"></span>';
         button.children[0].textContent = itemIcon(stats, group);
@@ -725,6 +733,11 @@
           "解锁" + names + "的购买权限", "monsterPack", id, "购买");
     }
     const traps = section("陷阱组合包");
+    const mechanisms = section("门与联动机关");
+    row(mechanisms,"联动机关容量",
+      `${dungeon.placements.filter(entry=>MECHANISMS.devices[entry.type]).length} / ${MECHANISMS.capacity(dungeon)} · 随人口容量等级提升`);
+    row(mechanisms,"厚重石门",
+      `${Object.values(dungeon.mechanisms.doors).filter(door=>door.type==="stoneGate").length} / ${MECHANISMS.stoneLimit(dungeon)} · Ⅳ级 1 座，Ⅶ级 2 座`);
     for (const [id, pack] of Object.entries(WORLD.trapPacks)) {
       const owned = id === "basic" || dungeon.progress.owned.includes(id);
       const rank = dungeon.progress.trapRanks[id] ?? 1;
@@ -758,6 +771,7 @@
         message(kind === "relay" ? "请选择发报器。" : "请在本层选择目标格。");
       });
     }
+    add(orders.wait ? "待命 ✓" : "待命",()=>dungeon.setGuardOrder(guard.cell,"wait",!orders.wait));
     const targets = document.createElement("select");
     targets.setAttribute("aria-label", "攻击目标偏好");
     for (const [key,text] of [["near","优先最近"],["weak","优先残血"],["caster","优先施法者"],["carrier","优先携宝者"]]) {
@@ -779,6 +793,7 @@
   function chooseTool(group, key) {
     if (dungeon.raid || dungeon.campaign?.collection || !dungeon.availableTool(key)) return;
     orderPick = null;
+    linkPick = null;
     patrolPick = false;
     patrolEdit = null;
     if (dungeon.restrictedMonster(key)) {
@@ -928,7 +943,7 @@
   }
 
   function reportValues(stats) {
-    return [["死亡", stats.killed], ["撤离", stats.escaped], ["回收金币", stats.earned], ["损失宝藏", stats.stolen]];
+    return [["死亡", stats.killed+(stats.strandedDeaths ?? 0)], ["撤离", stats.escaped], ["回收金币", stats.earned], ["损失宝藏", stats.stolen]];
   }
 
   function refreshStats() {
@@ -938,6 +953,106 @@
     setText("stats-title", round ? `第 ${current.number} 次战报` : "累计战报");
     setText("stats-toggle", round ? "累计" : "本轮");
     fillAttributes(el("stats"), reportValues(stats));
+    el("analysis-open").hidden = !dungeon.lastAnalysis;
+  }
+
+  let analysisCell = null;
+  let analysisMap = null;
+
+  function renderBattleAnalysis() {
+    const report = dungeon.lastAnalysis;
+    if (!report) return;
+    const wave = Number(el("analysis-wave").value);
+    const waves = wave ? report.waves.filter(entry=>entry.wave===wave) : report.waves;
+    const sum = key => waves.reduce((total,entry)=>total+(entry[key] ?? 0),0);
+    const merge = key => {
+      const values = {};
+      for (const entry of waves) for (const [name,count] of Object.entries(entry[key])) {
+        values[name] = (values[name] ?? 0)+count;
+      }
+      return values;
+    };
+    fillAttributes(el("analysis-kpis"), [["击杀冒险者",sum("killed")+"/"+sum("size")],
+      ["获得金币","+"+sum("earned")],["宝藏损失",String(sum("stolen"))]]);
+    fillAttributes(el("analysis-extra"), [["守军倒地",sum("guardDown")],["机关触发 / 被解除",sum("triggered")+" / "+sum("disarmed")],
+      ["控制效果生效次数",sum("control")],["战斗持续时间",stamp(sum("seconds"))],
+      ...(sum("trapped") ? [["受困等待",sum("trapped")]] : []),
+      ...(sum("strandedDeaths") ? [["末波受困死亡",sum("strandedDeaths")]] : [])
+    ]);
+    el("analysis-partial").hidden = waves.every(entry=>!entry.partial);
+    const list = el("analysis-damage");
+    list.replaceChildren();
+    const sources = Object.entries(merge("damage")).sort((a,b)=>b[1]-a[1]);
+    for (const [name,amount] of sources) {
+      const row = document.createElement("li");
+      const label = document.createElement("span");
+      const value = document.createElement("strong");
+      const bar = document.createElement("meter");
+      label.textContent = name;
+      value.textContent = amount;
+      bar.max = sources[0][1];
+      bar.value = amount;
+      bar.setAttribute("aria-label",name+"伤害");
+      row.append(label,value,bar);
+      list.append(row);
+    }
+    if (!sources.length) {
+      const row = document.createElement("li");
+      row.textContent = "无伤害记录";
+      list.append(row);
+    }
+    const i = Number(el("analysis-floor").value);
+    const {width,height,tiles} = report.layout[i];
+    const layer = el("analysis-layer").value;
+    const values = merge(layer);
+    const cells = Object.entries(values).filter(([cell])=>WORLD.floorOf(Number(cell))===i);
+    const max = Math.max(0,...cells.map(([,value])=>value));
+    const map = el("analysis-map");
+    const pixel = 16;
+    analysisMap = {width,height,values,floor:i,layer,tiles};
+    map.width = width*pixel;
+    map.height = height*pixel;
+    const paint = map.getContext("2d");
+    const colors = {visits:[75,192,176],injuries:[249,167,75],deaths:[241,99,115]};
+    for (let y=0;y<height;y++) for (let x=0;x<width;x++) {
+      const terrain = Number(tiles[y*width+x]);
+      const amount = values[dungeon.cell(x,i*WORLD.stride+y)] ?? 0;
+      paint.fillStyle = terrain===2 ? "#806349" : terrain===6 ? "#22494e" : terrain ? "#313b35" : "#161c19";
+      paint.fillRect(x*pixel,y*pixel,pixel-1,pixel-1);
+      if (!amount || !max) continue;
+      paint.fillStyle = `rgba(${colors[layer].join(",")},${.3+.7*Math.sqrt(amount/max)})`;
+      paint.fillRect(x*pixel,y*pixel,pixel-1,pixel-1);
+    }
+    const peak = cells.sort((a,b)=>b[1]-a[1])[0];
+    const point = peak && dungeon.point(Number(peak[0]));
+    const scale = {visits:"次",injuries:"点",deaths:"人"}[layer];
+    setText("analysis-legend",point ? `本层峰值 ${max} ${scale} · (${Math.floor(point.x)+1}, ${Math.floor(point.y)%WORLD.stride+1})` : "本层无记录");
+    if (analysisCell && (analysisCell.x>=width || analysisCell.y>=height)) analysisCell = null;
+    if (!analysisCell && point) analysisCell = {x:Math.floor(point.x),y:Math.floor(point.y)%WORLD.stride};
+    showAnalysisCell(analysisCell);
+  }
+
+  function showAnalysisCell(cell) {
+    if (!analysisMap || !cell || !Number(analysisMap.tiles[cell.y*analysisMap.width+cell.x])) {
+      setText("analysis-cell","");
+      return;
+    }
+    analysisCell = cell;
+    const {floor,values,layer} = analysisMap;
+    const count = values[dungeon.cell(cell.x,cell.y+floor*WORLD.stride)] ?? 0;
+    setText("analysis-cell",`格 (${cell.x+1}, ${cell.y+1}) · ${count} ${{visits:"次经过",injuries:"点伤害",deaths:"人死亡"}[layer]}`);
+  }
+
+  function openBattleAnalysis() {
+    const report = dungeon.lastAnalysis;
+    if (!report) return;
+    setText("analysis-title",`第 ${report.day} 天 · 战斗分析`);
+    el("analysis-wave").replaceChildren(new Option("全部波次","0"),
+      ...report.waves.map(wave=>new Option(`第 ${wave.wave} 波`,wave.wave)));
+    el("analysis-floor").replaceChildren(...report.layout.map((_,i)=>new Option(`第 ${i+1} 层`,i)));
+    analysisCell = null;
+    renderBattleAnalysis();
+    el("battle-analysis").showModal();
   }
 
   function refreshLog() {
@@ -1272,6 +1387,159 @@
     refresh();
   }
 
+  function mechanismOption(options,value) {
+    const select = document.createElement("select");
+    for (const [id,label] of options) select.add(new Option(label,id));
+    select.value = value == null ? "" : String(value);
+    return select;
+  }
+
+  function mechanismLabel(form,label,field) {
+    const wrapper = document.createElement("label");
+    wrapper.append(label,field);
+    form.append(wrapper);
+  }
+
+  function mechanismButton(root,title,action,type = "button") {
+    const button = document.createElement("button");
+    button.type=type;
+    button.textContent=title;
+    if (action) button.onclick=action;
+    root.append(button);
+    return button;
+  }
+
+  function openLink(from,to,link = null) {
+    const actions = MECHANISMS.actionsAt(dungeon,to);
+    if (!actions?.length) { message("请选择门、陷阱、发报器或守军。"); return; }
+    linkPick = null;
+    linkDraft = {from,to,originalAction:link?.action};
+    el("link-action").replaceChildren(...actions.map(action=>new Option(MECHANISMS.labels[action],action)));
+    if (link) el("link-action").value=link.action;
+    el("link-mode").value=link?.latch ? "latch" : "live";
+    fillAttributes(el("link-endpoints"),[["触发器",MECHANISMS.label(dungeon,from)],["联动目标",MECHANISMS.label(dungeon,to)]]);
+    updateLink(true);
+    el("mechanism-link").showModal();
+  }
+
+  function updateLink(loadJoin = false) {
+    if (!linkDraft) return;
+    const action=el("link-action").value;
+    if (loadJoin) el("link-join").value=dungeon.mechanisms.joins[MECHANISMS.stateKey(linkDraft.to,action)] ?? "or";
+    const join=el("link-join").value==="and" ? "全部输入满足" : "任一输入满足";
+    const duration=el("link-mode").value==="latch" ? "首次满足后维持至本次探险结束。" : "只在条件满足时生效。";
+    setText("link-preview",join+"时，"+MECHANISMS.labels[action]+"「"+MECHANISMS.label(dungeon,linkDraft.to)+"」。"+duration);
+  }
+
+  function mechanismInspector(root,cell,unit) {
+    if (unit?.faction==="monsters" && dungeon.raid?.mechanisms) {
+      for (const entry of dungeon.placements.filter(entry=>["lever","holdLever"].includes(entry.type) &&
+          dungeon.distance(unit,dungeon.point(entry.cell))<=1.09 && dungeon.sight(unit,dungeon.point(entry.cell),true))) {
+        const held=dungeon.raid.mechanisms.signals[entry.cell]?.holder===unit.id;
+        mechanismButton(root,held ? "松开持续拉杆" : "操作"+MECHANISMS.devices[entry.type].name,()=>{
+          if (!MECHANISMS.operate(dungeon,unit,entry.cell)) message("该守军目前无法操作。");
+          else { MECHANISMS.tick(dungeon); refresh(); autoSave(); }
+        });
+      }
+    }
+    if (cell==null || MECHANISMS.isHidden(dungeon,cell)) return;
+    const door=MECHANISMS.installed(dungeon,cell);
+    const device=MECHANISMS.trigger(dungeon,cell);
+    if (!door && !device) return;
+    const specs=door && MECHANISMS.profile(dungeon,cell);
+    if (specs) {
+      const stats=document.createElement("dl");
+      stats.className="attributes";
+      fillAttributes(stats,[["状态",MECHANISMS.condition(dungeon,cell)],["护甲等级",specs.ac ?? "—"],
+        ["门体",specs.solid ? "不可破坏" : (MECHANISMS.door(dungeon,cell)?.hp ?? specs.hp)+"/"+specs.hp],
+        ["强行打开",specs.dc ? "DC "+specs.dc : "不可强开"]]);
+      root.append(stats);
+    }
+    if (device && dungeon.raid) {
+      const status=document.createElement("small");
+      status.textContent=dungeon.raid.mechanisms?.signals[cell]?.on ? "已触发" : "未触发";
+      root.append(status);
+    }
+    if (dungeon.raid || dungeon.campaign?.collection) return;
+    const form=document.createElement("form");
+    form.className="mechanism-fields";
+    const values={};
+    if (door) {
+      if (!specs.solid) {
+        values.lock=mechanismOption([["","无锁"],["mundane","普通锁 · 5 GP"],
+          ...(MECHANISMS.available(dungeon,{pack:"magic"}) ? [["arcane","秘法锁 · 25 GP"]] : [])],door.lock ?? "");
+        mechanismLabel(form,"门锁",values.lock);
+        if (MECHANISMS.available(dungeon,{pack:"magic"})) {
+          values.hidden=document.createElement("input");
+          values.hidden.type="checkbox";
+          values.hidden.checked=Boolean(door.hidden);
+          mechanismLabel(form,"隐藏 · 10 GP",values.hidden);
+        }
+      }
+      values.open=document.createElement("input");
+      values.open.type="checkbox";
+      values.open.checked=Boolean(door.open);
+      mechanismLabel(form,"初始开启",values.open);
+      form.onsubmit=event=>{
+        event.preventDefault();
+        const error=MECHANISMS.configure(dungeon,cell,{lock:values.lock?.value ?? "",hidden:values.hidden?.checked,open:values.open.checked});
+        if (error) message(error);
+      };
+    } else {
+      if (["plate","roomSensor"].includes(device.type)) {
+        values.faction=mechanismOption([["raiders","冒险者"],["monsters","怪物"],["all","所有单位"]],device.faction);
+        mechanismLabel(form,"触发阵营",values.faction);
+      }
+      if (["killSensor","roomSensor"].includes(device.type)) {
+        values.room=mechanismOption([["","未绑定"],...dungeon.rooms.map(room=>[room.id,room.name])],device.room);
+        mechanismLabel(form,"绑定房间",values.room);
+      }
+      if (device.type==="killSensor") {
+        values.guard=mechanismOption([["","房间内初始守军"],...dungeon.placements.filter(entry=>DATA.monsters[entry.type])
+          .map(entry=>[entry.cell,MECHANISMS.label(dungeon,entry.cell)])],device.guard);
+        mechanismLabel(form,"绑定守军",values.guard);
+      }
+      if (device.type==="roomSensor") {
+        values.count=document.createElement("input");
+        Object.assign(values.count,{type:"number",min:1,max:12,value:device.count,required:true});
+        mechanismLabel(form,"触发人数",values.count);
+      }
+      if (device.type==="plate") {
+        values.sticky=document.createElement("input");
+        values.sticky.type="checkbox";
+        values.sticky.checked=Boolean(device.sticky);
+        mechanismLabel(form,"踩中后持续生效",values.sticky);
+      }
+      form.onsubmit=event=>{
+        event.preventDefault();
+        const error=MECHANISMS.configure(dungeon,cell,{faction:values.faction?.value ?? "raiders",
+          count:Number(values.count?.value ?? 1), room:values.room?.value ? Number(values.room.value) : null,
+          guard:values.guard?.value ? Number(values.guard.value) : null, sticky:values.sticky?.checked});
+        if (error) message(error);
+      };
+    }
+    if (form.childElementCount) { mechanismButton(form,"保存属性",null,"submit"); root.append(form); }
+    if (device) mechanismButton(root,"添加联动",()=>{
+      linkPick=cell;
+      tool=orderPick=null;
+      message("请选择联动目标；Esc 取消。");
+    });
+    for (const link of dungeon.mechanisms.links.filter(link=>link.from===cell || link.to===cell)) {
+      const row=document.createElement("div");
+      row.className="mechanism-link-row";
+      const detail=document.createElement("small");
+      const other=link.from===cell ? link.to : link.from;
+      detail.textContent=MECHANISMS.labels[link.action]+" · "+MECHANISMS.label(dungeon,other)+
+        " · "+(dungeon.mechanisms.joins[MECHANISMS.stateKey(link.to,link.action)]==="and" ? "AND" : "OR")+
+        (link.latch ? " · 保持" : "");
+      row.append(detail);
+      mechanismButton(row,"编辑",()=>openLink(link.from,link.to,link));
+      mechanismButton(row,"移除",()=>MECHANISMS.link(dungeon,link,
+        dungeon.mechanisms.joins[MECHANISMS.stateKey(link.to,link.action)] ?? "or",true));
+      root.append(row);
+    }
+  }
+
   function refreshInspector() {
     refreshPatrolControls();
     refreshBattleOrders();
@@ -1293,7 +1561,8 @@
     const unit = id ? dungeon.units.find(unit => unit.id === id) : null;
     root.replaceChildren(profile(group, key, unit));
     if (patrolEdit) return;
-    if (!dungeon.raid && key === "door" && dungeon.tiles[cell] === 2) {
+    mechanismInspector(root,cell,unit);
+    if (!dungeon.raid && dungeon.tiles[cell] === 2) {
       const actions = document.createElement("div");
       actions.className = "inspect-actions";
       const rotate = document.createElement("button");
@@ -1528,6 +1797,7 @@
 
   function selectCell(cell, worldPoint = dungeon.point(cell)) {
     if (cell < 0 || cell >= dungeon.tiles.length || WORLD.floorOf(cell) !== floorView) return;
+    if (linkPick!=null && !dungeon.raid) { openLink(linkPick,cell); return; }
     if (battleOrderPick) {
       issueBattleOrder(battleOrderPick,battleOrderPick === "move" ? cell : unitAtPointer(cell,worldPoint)?.id);
       return;
@@ -1588,10 +1858,11 @@
     }
     const clicked = unitAtPointer(cell,worldPoint);
     if (clicked) selection = { group: clicked.faction, key: clicked.type, id: clicked.id };
-    else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay")) {
+    else if (dungeon.tiles[cell] === 2 && !MECHANISMS.isHidden(dungeon,cell)) {
+      selection = {group:"buildings",key:MECHANISMS.installed(dungeon,cell).type,cell};
+    } else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay" || MECHANISMS.devices[entry.type])) {
       selection = { group: placementGroup(entry), key: entry.type, cell:entry.cell };
     } else if (dungeon.vaultAt(cell)) selection = { group: "buildings", key: "vault", cell };
-    else if (dungeon.tiles[cell] === 2) selection = { group: "buildings", key: "door", cell };
     else if (cell === DATA.entrance) {
       selection = null;
       message("冒险队从这里进出。入口周围 4 格内禁止布置怪物和机关，双方都在这里停火。");
@@ -1659,7 +1930,7 @@
     for (let row = 0; row < rows; row++) for (let x = 0; x < cols; x++) {
       const y = row + offset;
       const i = dungeon.cell(x, y);
-      const tile = dungeon.tiles[i];
+      const tile = MECHANISMS.isHidden(dungeon,i) ? 0 : dungeon.tiles[i];
       const variant = (x * 19 + y * 13 + x * y * 7) % 5;
       if (!tile) {
         ctx.fillStyle = ["#1b221d", "#1d251f", "#202922", "#202822", "#1e261f"][variant];
@@ -1691,8 +1962,12 @@
         ctx.save();
         ctx.translate(x + 0.5, y + 0.5);
         if (doorIsHorizontal(i)) ctx.rotate(Math.PI / 2);
-        ctx.fillStyle = dungeon.doorOpen(i) ? "#8b8461" : "#c49364";
-        ctx.fillRect(-0.06, -0.42, 0.12, 0.84);
+        const door = MECHANISMS.profile(dungeon,i);
+        const open = dungeon.doorOpen(i) || !dungeon.raid && MECHANISMS.installed(dungeon,i).open;
+        ctx.fillStyle = door.color;
+        if (!open && door===MECHANISMS.doors.portcullis) {
+          for (let bar=-3;bar<=3;bar++) ctx.fillRect(-.06,bar*.11-.025,.12,.05);
+        } else if (!open) ctx.fillRect(-0.075, -0.42, 0.15, 0.84);
         ctx.fillRect(-0.18, -0.39, 0.36, 0.09);
         ctx.fillRect(-0.18, 0.30, 0.36, 0.09);
         ctx.restore();
@@ -1939,19 +2214,26 @@
       const { x, y } = dungeon.point(entry.cell);
       const stats = DATA.traps[entry.type];
       if (entry.type === "relay") {
-        const online = !dungeon.raid?.disabledRelays?.includes(entry.cell) && dungeon.closedRoomAt(entry.cell);
+        const online = !dungeon.raid?.disabledRelays?.includes(entry.cell) &&
+          MECHANISMS.enabled(dungeon,entry.cell) && dungeon.closedRoomAt(entry.cell);
         const sending = dungeon.raid?.relayAlarms?.[online?.id]?.until > dungeon.clock;
         circle(x, y, 0.28, online ? "#28435a" : "#3d3c43", sending ? "#dceeff" : online ? "#8abcdc" : "#7a7983");
         tileLabel(x, y, "⌁", online ? "#c3e3ff" : "#aaa8b1");
+      } else if (MECHANISMS.devices[entry.type]) {
+        const device=MECHANISMS.devices[entry.type];
+        const state=dungeon.raid?.mechanisms?.signals[entry.cell];
+        circle(x,y,.26,state?.on ? "#485844" : "#34332a",state?.on ? "#a3d8a4" : device.color);
+        tileLabel(x,y,state?.disabled ? "×" : device.icon,device.color);
       } else if (stats) {
         const state = dungeon.trapStates.find(trap => trap.cell === entry.cell);
-        const ready = !dungeon.raid || !state || (!state.disabled && state.ready <= dungeon.clock);
+        const ready = !dungeon.raid || !state || (!state.disabled && state.ready <= dungeon.clock &&
+          MECHANISMS.enabled(dungeon,entry.cell));
         ctx.fillStyle = ready ? "#76648d69" : "#444344";
         ctx.strokeStyle = ready ? stats.color + "c0" : "#766b77";
         ctx.lineWidth = 0.05;
         ctx.fillRect(x - 0.27, y - 0.27, 0.54, 0.54);
         ctx.strokeRect(x - 0.27, y - 0.27, 0.54, 0.54);
-        tileLabel(x, y, state?.disabled && stats.turret ? "×" : stats.icon, ready ? stats.color : "#aba397");
+        tileLabel(x, y, state?.disabled ? "×" : stats.icon, ready ? stats.color : "#aba397");
         if (stats.turret && state?.hp > 0) {
           ctx.fillStyle = "#352b2a";
           ctx.fillRect(x-.24,y-.38,.48,.055);
@@ -1968,12 +2250,12 @@
   function swingPose(effect) {
     const now = dungeon.clock;
     if (now < effect.impactAt) {
-      const progress = (now - effect.start) / (effect.impactAt - effect.start);
+      const progress = Math.max(0,Math.min(1,(now - effect.start) / (effect.impactAt - effect.start)));
       const angle = progress <= 0.58 ? -Math.sin(progress / 0.58 * Math.PI / 2) * 1.12 :
         -1.12 + Math.pow((progress - 0.58) / 0.42, 1.5) * 1.4;
       return { angle, lunge: DATA.meleeLunge * Math.pow(progress, 6) - 0.06 * Math.sin(progress * Math.PI) };
     }
-    const progress = (now - effect.impactAt) / (effect.until - effect.impactAt);
+    const progress = Math.max(0,Math.min(1,(now - effect.impactAt) / (effect.until - effect.impactAt)));
     return { angle: (0.28 + 0.75 * Math.sin(progress * Math.PI)) * (1 - progress),
       lunge: DATA.meleeLunge * (1 - progress) ** 2 };
   }
@@ -1982,6 +2264,11 @@
     const swings = new Map(dungeon.effects.filter(effect => effect.kind === "swing")
       .map(effect => [effect.source, effect]));
     for (const unit of dungeon.units) {
+      const pet=unit.familiar;
+      if (unit.hp>0 && pet?.hp>0 && pet.job && WORLD.rowFloor(pet.y)===floorView) {
+        circle(pet.x,pet.y,.135,"#413551","#cdb8e8",.04);
+        tileLabel(pet.x,pet.y,"✦","#ead8ff");
+      }
       if (dungeon.downed(unit)) {
         const stable = unit.deathSaves.nextAt == null;
         const color = stable ? "#9ec8c4" : "#ff998b";
@@ -1990,7 +2277,13 @@
         if (!stable && unit.deathSaves.failures) tileLabel(unit.x, unit.y + 0.35, `${unit.deathSaves.failures}/3`, color);
         continue;
       }
-      if (unit.hp <= 0) continue;
+      if (unit.hp <= 0) {
+        if (unit.corpseAt!=null && dungeon.clock-unit.corpseAt<=60 && WORLD.rowFloor(unit.y)===floorView) {
+          circle(unit.x,unit.y,.2,"#262825","#80736d",.04);
+          tileLabel(unit.x,unit.y,"×","#b09990");
+        }
+        continue;
+      }
       const base = DATA.groups[unit.faction][unit.type];
       const far = base.altAttack && unit.altWeapon && !unit.swing;
       const stats = far ? { ...base, weapon: base.altAttack.weapon } : base;
@@ -1998,8 +2291,12 @@
       const radius = base.size === "huge" ? .41 : base.size === "large" ? .32 : .24;
       const swing = swings.get(unit.id);
       const pose = swing && swingPose(swing);
-      const facing = swing && (unit.swing || dungeon.clock - swing.impactAt < 0.12) ? swing.angle :
+      const desired = swing && (unit.swing || dungeon.clock - swing.impactAt < 0.12) ? swing.angle :
         unit.attackFacingUntil > dungeon.clock ? unit.attackFacing : unit.facing;
+      const past = facingPose.get(unit) ?? desired;
+      const turn = Math.atan2(Math.sin(desired-past),Math.cos(desired-past));
+      const facing = swing ? desired : past+Math.max(-.22,Math.min(.22,turn));
+      facingPose.set(unit,facing);
       const x = unit.x + Math.cos(facing) * (pose?.lunge || 0);
       const y = unit.y + Math.sin(facing) * (pose?.lunge || 0);
       const span = dungeon.unitSpan(base);
@@ -2244,8 +2541,11 @@
   function drawProjectileEffect(effect) {
     const progress = (dungeon.clock-effect.start)/(effect.until-effect.start);
     if (progress < 0 || progress >= 1) return;
-    const dx = effect.toX-effect.x;
-    const dy = effect.toY-effect.y;
+    const locked = effect.homingTarget == null ? null : dungeon.units.find(unit=>unit.id===effect.homingTarget);
+    const track = locked && WORLD.rowFloor(locked.y)===WORLD.rowFloor(effect.y);
+    const contact = effect.blocked ? .88 : 1;
+    const dx = track ? (locked.x-effect.x)*contact : effect.toX-effect.x;
+    const dy = track ? (locked.y-effect.y)*contact : effect.toY-effect.y;
     const heading = Math.atan2(dy,dx);
     const fraction = progress;
     const bow = Math.sin(Math.PI*fraction)*effect.spread;
@@ -2296,6 +2596,17 @@
       const {x,y} = dungeon.point(cell);
       circle(x,y,.41,null,color,.05);
       tileLabel(x,y+.42,icon,color);
+    }
+  }
+
+  function drawLinkTargets() {
+    if (dungeon.raid || selection?.cell==null) return;
+    const cell=selection.cell;
+    const selected=dungeon.mechanisms.links.filter(link=>link.from===cell || link.to===cell);
+    for (const other of new Set(selected.map(link=>link.from===cell ? link.to : link.from))) {
+      if (WORLD.floorOf(other)!==floorView) continue;
+      const p=dungeon.point(other);
+      circle(p.x,p.y,.42,null,"#c5ace4",.05);
     }
   }
 
@@ -2388,6 +2699,7 @@
     drawPlacements();
     drawPatrolPreview();
     drawGuardOrders();
+    drawLinkTargets();
     drawBattleOrder();
     drawUnits();
     drawProjectiles();
@@ -2468,6 +2780,7 @@
       !["campaign", "sandbox"].includes(save.mode) || !Number.isFinite(state.gold) ||
       state.gold < 0 || !Array.isArray(state.tiles) ||
       state.tiles.length !== size || !state.tiles.every(tile => [0, 1, 2, 6].includes(tile)) ||
+      !MECHANISMS.valid(state.mechanisms,state.tiles,state.raid?.mechanisms) ||
       !state.tiles[DATA.entrance] || !Array.isArray(state.vaults) ||
       !state.vaults.every(vault => validCell(vault.cell) && state.tiles[vault.cell] === 1 &&
         Number.isInteger(vault.value) && vault.value >= 0) ||
@@ -2476,14 +2789,15 @@
       !Array.isArray(state.trapStates) || !Array.isArray(state.pending) ||
       !Array.isArray(state.history) || !Array.isArray(state.log) || !state.total || !Array.isArray(state.shots) ||
       !state.placements.every(entry => validCell(entry.cell) && state.tiles[entry.cell] &&
-        (Object.hasOwn(DATA.traps, entry.type) || Object.hasOwn(DATA.monsters, entry.type) || entry.type === "relay") &&
+        (Object.hasOwn(DATA.traps, entry.type) || Object.hasOwn(DATA.monsters, entry.type) ||
+          Object.hasOwn(MECHANISMS.devices,entry.type) || entry.type === "relay") &&
         (entry.patrol == null || (Object.hasOwn(DATA.monsters, entry.type) &&
           Array.isArray(entry.patrol) && entry.patrol.length <= size && entry.patrol.every(validCell)))) ||
       !state.units.every(unit => (unit.faction === "raiders" || unit.faction === "monsters") &&
         Object.hasOwn(DATA.groups[unit.faction], unit.type) &&
         Number.isFinite(unit.x) && Number.isFinite(unit.y) && Number.isInteger(unit.level) &&
         unit.level >= (unit.faction === "raiders" && DATA.raiders[unit.type].npc ? 0 : 1) &&
-        unit.level <= 5 && validLoot(unit.loot) && Array.isArray(unit.healSlots) && validDeathSaves(unit)) ||
+        unit.level <= 20 && validLoot(unit.loot) && Array.isArray(unit.healSlots) && validDeathSaves(unit)) ||
       !state.trapStates.every(trap => validCell(trap.cell) && Object.hasOwn(DATA.traps, trap.type)) ||
       !state.pending.every(type => Object.hasOwn(DATA.raiders, type))) return false;
     if (state.rooms != null && (!Array.isArray(state.rooms) || state.rooms.length > size ||
@@ -2531,7 +2845,8 @@
   canvas.addEventListener("pointerdown", event => {
     if (!event.isPrimary || event.button !== 0 || !view) return;
     const point = pointerWorld(event);
-    const entry = !dungeon.raid && !patrolEdit && !patrolPick && !orderPick && tool?.key !== "hoard" && movable(dungeon.cellAt(point.x, point.y));
+    const entry = !dungeon.raid && !patrolEdit && !patrolPick && !orderPick && linkPick==null &&
+      tool?.key !== "hoard" && movable(dungeon.cellAt(point.x, point.y));
     const state = { pointer: event.pointerId, entry, x: event.clientX, y: event.clientY,
       cancelled: false, drag: false, timer: null, offsetX: 0, offsetY: 0 };
     press = state;
@@ -2624,6 +2939,7 @@
   document.addEventListener("keydown", event => {
     if (anyDialogOpen()) return;
     if (event.key === "Escape") {
+      if (linkPick!=null) { linkPick=null; event.preventDefault(); return; }
       if (battleOrderPick) {
         battleOrderPick = null;
         refreshBattleOrders();
@@ -2670,6 +2986,8 @@
     dungeon.undo();
   };
   el("start").onclick = () => {
+    const layoutError=MECHANISMS.validate(dungeon,dungeon.attraction().party.length);
+    if (layoutError) { event("layout-error",layoutError); return; }
     if (dungeon.openingDay && dungeon.campaign.stage === "start" && dungeon.giftsPlaced()) {
       dungeon.campaign.stage = "encounter";
       autoSave();
@@ -2708,6 +3026,36 @@
   el("patrol-cancel").onclick = cancelPatrol;
   el("inspect-clear").onclick = () => { selection = null; tool = null; cancelPatrol(); };
   el("stats-toggle").onclick = () => { roundStats = !roundStats; refreshStats(); };
+  el("link-action").onchange=()=>updateLink(true);
+  el("link-join").onchange=el("link-mode").onchange=()=>updateLink();
+  el("link-form").onsubmit=event=>{
+    event.preventDefault();
+    const error=MECHANISMS.link(dungeon,{...linkDraft,action:el("link-action").value,
+      latch:el("link-mode").value==="latch"},el("link-join").value,false,linkDraft.originalAction);
+    if (error) message(error);
+    else el("mechanism-link").close();
+  };
+  el("analysis-open").onclick = openBattleAnalysis;
+  for (const key of ["analysis-wave","analysis-floor","analysis-layer"]) el(key).onchange = () => {
+    analysisCell = null;
+    renderBattleAnalysis();
+  };
+  const analysisCanvas = el("analysis-map");
+  analysisCanvas.addEventListener("pointermove",event=>{
+    if (!analysisMap) return;
+    const {left,top,width,height} = analysisCanvas.getBoundingClientRect();
+    showAnalysisCell({x:Math.floor((event.clientX-left)*analysisMap.width/width),
+      y:Math.floor((event.clientY-top)*analysisMap.height/height)});
+  });
+  analysisCanvas.addEventListener("keydown",event=>{
+    const movement = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+    if (!movement || !analysisMap) return;
+    event.preventDefault();
+    const {x,y} = analysisCell ?? {x:0,y:0};
+    analysisCell = {x:Math.max(0,Math.min(analysisMap.width-1,x+movement[0])),
+      y:Math.max(0,Math.min(analysisMap.height-1,y+movement[1]))};
+    showAnalysisCell(analysisCell);
+  });
   el("room-toggle").onclick = event => {
     showRooms = !showRooms;
     event.currentTarget.setAttribute("aria-pressed", showRooms);

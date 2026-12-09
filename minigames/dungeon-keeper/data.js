@@ -15,7 +15,8 @@ const DATA = (() => {
     room: { name: "开挖房间", icon: "▣", color: "#a1a8a5", cost: 8, description: "选两个对角格，挖开其中的岩层。每个新地板格花费 8 金币。" },
     floor: { name: "铺地板", icon: "▧", color: "#a1a8a5", cost: 8, description: "将岩层或墙改成可通行的地板。相连的地板形成房间或走廊。" },
     wall: { name: "砌墙", icon: "▦", color: "#a1a8a5", cost: 5, description: "阻挡通行和远程视线。入口与宝库之间必须保留通路。" },
-    door: { name: "装门", icon: "⊞", color: "#c59b67", cost: 12, description: "可通过，但进入时会减速。关闭的门会阻挡视线，单位经过时打开。" },
+    ...MECHANISMS.doors,
+    ...MECHANISMS.devices,
     vault: { name: "新建宝库", icon: "◆", color: "#ffa969", cost: 15, description: "在可通行的地板上建一座空宝库。每座宝库独立存放宝物，可免费搬迁至已开放的楼层。" },
     hoard: { name: "添置宝物", icon: "✦", color: "#f4be77", cost: 30, value: 30, description: "点选宝库，每次增加 30 点宝藏价值。达到最高来敌档位后，额外宝藏只增加库存。" },
     sell: { name: "出售布置", icon: "×", color: "#c6a295", cost: 0, description: "出售付费布置通常返还一半造价。免费赠礼只收回库存，不返金币。" }

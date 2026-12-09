@@ -86,7 +86,7 @@ const SPELL_RUNTIME = (() => {
     return candidates.filter(target => body(d,target) && relation(caster,target,profile.target) && types(target) &&
       d.canFight(target) && inside(d,caster,aim,target,profile.area) &&
       (profile.area ? d.trace(origin,target,cell=>WORLD.walkable(d.tiles[cell]) &&
-        (d.tiles[cell] !== 2 || d.doorOpen(cell))) :
+        (d.tiles[cell] !== 2 || d.doorOpen(cell) || MECHANISMS.bars(d,cell))) :
         within(d,caster,target,feet) && d.sight(caster,target) && !concealed(d,caster,target)))
       .slice(0,max);
   }
@@ -438,8 +438,22 @@ const SPELL_RUNTIME = (() => {
       [profile.dice[0]*(!ctx.card.level ? cantripScale : 1),profile.dice[1],profile.dice[2]],profile.extra,raise,false) : null;
     const areaSecondary = profile.area && profile.secondary ? damageDice(d,profile.secondary,null,0,false) : null;
     if (profile.projectile === "missile") {
-      assignments.forEach((target,index)=>d.showProjectile(caster,target,"missile",
-        {index,count:assignments.length,color:"#b3ceff",blocked:has(d,target,"shield")}));
+      const packets = new Map();
+      for (const [index,target] of assignments.entries()) {
+        if (!body(d,target)) continue;
+        const packet = packets.get(target) ?? {total:0,indices:[]};
+        packet.total += damageDice(d,profile.dice,null,0,false);
+        packet.indices.push(index);
+        packets.set(target,packet);
+      }
+      for (const [target,{total,indices}] of packets) {
+        const shield = d.hurt(target,total,{damageType:"力场",source:caster,magicMissile:true})==="shield";
+        for (const index of indices) d.showProjectile(caster,target,"missile",
+          {index,count:assignments.length,color:"#b3ceff",blocked:shield,homing:true,impact:false});
+        if (shield) d.showSpellPulse(target,{motif:"guard",color:"#bdefff"},"impact",.26,.27);
+        else d.warnGuards(target,caster,caster);
+      }
+      return;
     }
     for (const [index,target] of assignments.entries()) {
       if (!body(d,target)) continue;
@@ -475,7 +489,6 @@ const SPELL_RUNTIME = (() => {
       if (profile.fiendUndeadBonus && /邪魔|亡灵/.test(DATA.monsters[target.type]?.role ?? "")) {
         base += d.dice([1,8,0],critical);
       }
-      if (profile.roll === "direct" && ctx.card.id === "magic-missile" && has(d,target,"shield")) continue;
       d.warnGuards(target,caster,caster);
       const secondary = profile.secondary ?
         {amount:areaSecondary ?? damageDice(d,profile.secondary,null,0,critical),type:secondType} : undefined;

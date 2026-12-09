@@ -70,8 +70,9 @@ const ADVENTURERS = (() => {
     sorcerer:{role:"爆发",focus:"血源瓶",replace:"水晶法器"},mage:{role:"塑能",focus:"奥法秘典",replace:"法术书"}
   };
   const knownSpells = {
-    mage:["scorching-ray","magic-missile","fireball"], sorcerer:["scorching-ray","shatter","lightning-bolt"],
-    warlock:["shatter","hellish-rebuke"], druid:["entangle","moonbeam"], cleric:["guiding-bolt"],
+    mage:["scorching-ray","magic-missile","fireball","knock","dispel-magic","shield","find-familiar"],
+    sorcerer:["scorching-ray","shatter","lightning-bolt","shield"],
+    warlock:["shatter","hellish-rebuke"], druid:["entangle","moonbeam"], cleric:["guiding-bolt","revivify"],
     bard:["dissonant-whispers","blindness-deafness"]
   };
   function build(type,level,enhancement = 1) {
@@ -84,7 +85,8 @@ const ADVENTURERS = (() => {
       acBonus:level >= 4 && ["monk","fighter","paladin","cleric"].includes(type) ? 1 : 0,
       temp:level === 3 ? 2 : 0, magicGear:item && bonus ? `${item} +${bonus}` : level >= 4 ? set.armor : null,
       replacesGear:set.weapon ?? set.replace,
-      prepared:knownSpells[type]?.filter(id => id !== "hellish-rebuke" && id !== "dissonant-whispers") ?? []};
+      prepared:knownSpells[type]?.filter(id => id !== "hellish-rebuke" && id !== "dissonant-whispers" &&
+        (!["dispel-magic","revivify"].includes(id) || level >= 5)) ?? []};
   }
   return {cards,dialogue,build};
 })();

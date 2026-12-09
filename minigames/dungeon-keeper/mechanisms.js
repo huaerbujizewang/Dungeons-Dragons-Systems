@@ -1,0 +1,757 @@
+"use strict";
+
+const MECHANISMS = (() => {
+  const doors = {
+    door:{name:"木门",icon:"▤",color:"#c89d70",cost:12,ac:15,hp:18,dc:15},
+    ironDoor:{name:"铁门",icon:"▣",color:"#aebac2",cost:55,ac:19,hp:72,dc:25,pack:"mechanical"},
+    portcullis:{name:"铁闸门",icon:"▥",color:"#aebac2",cost:50,ac:19,hp:72,dc:20,pack:"mechanical"},
+    stoneGate:{name:"厚重石门",icon:"▦",color:"#aea99c",cost:0,solid:true}
+  };
+  const devices = {
+    plate:{name:"压力板",icon:"▱",color:"#d5af79",cost:8,pack:"mechanical"},
+    lever:{name:"拉杆",icon:"⟋",color:"#dfaf71",cost:10,pack:"mechanical"},
+    holdLever:{name:"持续拉杆",icon:"⟍",color:"#edbc80",cost:15,pack:"mechanical"},
+    roomSensor:{name:"区域感应器",icon:"◈",color:"#b8a6e6",cost:20,pack:"magic"},
+    killSensor:{name:"歼灭感应器",icon:"◇",color:"#c6a4e6",cost:25,pack:"magic"}
+  };
+  const actions = {door:["open","close"],trap:["enable","disable"],relay:["enable","disable"],guard:["release"]};
+  const labels = {open:"打开",close:"关闭",enable:"启用",disable:"停用",release:"解除待命"};
+  const caps = [2,4,6,8,10,12,16,20,24,24];
+  const empty = () => ({doors:{},devices:{},links:[],joins:{}});
+  const capacity = d => caps[d.progress.population] ?? caps.at(-1);
+  const stoneLimit = d => d.progress.population>=6 ? 2 : d.progress.population>=3 ? 1 : 0;
+  const installed = (d,c) => d.tiles[c]===2 ? d.mechanisms.doors[c] ?? {type:"door"} : null;
+  const profile = (d,c) => doors[installed(d,c)?.type];
+  const r = d => d.raid?.mechanisms;
+  const door = (d,c) => r(d)?.doors[c];
+  const isOpen = (d,c) => Boolean(door(d,c)?.open || door(d,c)?.broken);
+  const stateKey = (c,action) => c+":"+action;
+  const inputs = (d,c,action) => d.mechanisms.links.filter(link=>link.to===c && link.action===action);
+  const managed = (d,c) => Boolean(profile(d,c)?.solid || inputs(d,c,"open").length ||
+    (r(d) ? r(d).effects[stateKey(c,"door")]==="close" : inputs(d,c,"close").length));
+  const isHidden = (d,c) => Boolean(r(d) && installed(d,c)?.hidden && !isOpen(d,c) && !r(d).seenDoors[c]);
+  const bars = (d,c) => Boolean(door(d,c) && installed(d,c)?.type==="portcullis" && !isHidden(d,c));
+  const available = (d,item) => !item.pack || d.sandbox || d.progress.owned.includes(item.pack);
+  const editing = d => !d.raid && !d.campaign?.collection;
+  const placement = (d,c) => d.placements.find(entry=>entry.cell===c);
+  function target(d,c) {
+    const type = placement(d,c)?.type;
+    return installed(d,c) ? "door" : DATA.traps[type] ? "trap" :
+      type==="relay" ? "relay" : DATA.monsters[type] ? "guard" : null;
+  }
+  function actionsAt(d,c) {
+    const kind=target(d,c);
+    return kind==="door" && DATA.traps[placement(d,c)?.type] ? [...actions.door,...actions.trap] : actions[kind] ?? [];
+  }
+  const effectKind = (action,d,c) => ["open","close"].includes(action) ? "door" :
+    action==="release" ? "guard" : placement(d,c)?.type==="relay" ? "relay" : "trap";
+  function trigger(d,c) {
+    const type = placement(d,c)?.type;
+    return devices[type] ? {cell:c,type,faction:"raiders",count:1,...d.mechanisms.devices[c]} : null;
+  }
+  function label(d,c) {
+    const type = placement(d,c)?.type;
+    const name = profile(d,c)?.name ?? DATA.monsters[type]?.name ?? DATA.traps[type]?.name ?? DATA.buildings[type]?.name;
+    const p = d.point(c);
+    return `${name ?? "格子"} · 第 ${WORLD.floorOf(c)+1} 层 (${Math.floor(p.x)+1}, ${Math.floor(p.y)%WORLD.stride+1})`;
+  }
+  const lock = (d,c) => door(d,c)?.unlocked || door(d,c)?.suppressUntil>d.clock ? "" : installed(d,c)?.lock ?? "";
+  const condition = (d,c) => door(d,c)?.broken ? "已破坏" : isOpen(d,c) || !r(d) && installed(d,c)?.open ? "开启" :
+    managed(d,c) ? "机关封闭" : lock(d,c) ? "上锁" : "关闭";
+  const guarded = (d,setup) => d.placements.filter(entry=>DATA.monsters[entry.type] && !d.entryProtected(entry.cell) &&
+    (setup.guard!=null ? entry.cell===setup.guard : setup.room!=null && d.roomAt(entry.cell)?.id===setup.room));
+  const validLink = (d,link) => Boolean(trigger(d,link.from) && actionsAt(d,link.to).includes(link.action));
+
+  function configure(d,c,setup) {
+    if (!editing(d)) return "当前不可编辑布防。";
+    const existing = installed(d,c);
+    const device = trigger(d,c);
+    const before = d.buildingState();
+    if (existing) {
+      if (!["","mundane","arcane"].includes(setup.lock ?? "")) return "无效的锁。";
+      if (profile(d,c).solid && (setup.lock || setup.hidden)) return "厚重石门只能由联动机关控制。";
+      if ((setup.lock==="arcane" || setup.hidden) && !available(d,{pack:"magic"})) return "需要魔法机关组合包。";
+      const fee = (setup.lock!==existing.lock ? {mundane:5,arcane:25}[setup.lock] ?? 0 : 0) +
+        (setup.hidden && !existing.hidden ? 10 : 0);
+      if (!d.sandbox && fee>d.gold) return "金币不足。";
+      if (!d.sandbox) d.gold -= fee;
+      d.mechanisms.doors[c] = {type:existing.type,lock:setup.lock,hidden:Boolean(setup.hidden),open:Boolean(setup.open)};
+    } else if (device) {
+      const {faction,count,room,guard,sticky} = setup;
+      if (!["raiders","monsters","all"].includes(faction) || !Number.isInteger(count) || count<1 || count>12 ||
+          room!=null && !d.rooms.some(entry=>entry.id===room) ||
+          guard!=null && !DATA.monsters[placement(d,guard)?.type]) return "无效的触发条件。";
+      d.mechanisms.devices[c] = {faction,count,room,guard,sticky:Boolean(sticky)};
+    } else return "请选择门或触发器。";
+    d.commitBuild(before,"mechanism");
+    return null;
+  }
+
+  function link(d,item,join,remove = false,previousAction = item.action) {
+    if (!editing(d) || !validLink(d,item) || !["or","and"].includes(join)) return "不能连接这个目标。";
+    const before = d.buildingState();
+    const {from,to,action} = item;
+    d.mechanisms.links = d.mechanisms.links.filter(old=>old.from!==from || old.to!==to ||
+      (old.action!==action && old.action!==previousAction));
+    if (!remove) d.mechanisms.links.push({from,to,action,latch:Boolean(item.latch)});
+    d.mechanisms.joins[stateKey(to,action)] = join;
+    d.commitBuild(before,"mechanism-link");
+    return null;
+  }
+
+  function relocate(d,from,to = null,trapOnly = false) {
+    const {doors,devices,links,joins} = d.mechanisms;
+    if (trapOnly) {
+      d.mechanisms.links=links.flatMap(link=>link.to!==from || !actions.trap.includes(link.action) ? [link] :
+        to==null ? [] : [{...link,to}]);
+      if (to!=null) for (const action of actions.trap) {
+        joins[stateKey(to,action)]=joins[stateKey(from,action)] ?? "or";
+      }
+      return;
+    }
+    if (to==null) delete doors[from];
+    else if (devices[from]) devices[to]=devices[from];
+    delete devices[from];
+    for (const setup of Object.values(devices)) if (setup.guard===from) setup.guard=to;
+    d.mechanisms.links = links.flatMap(link=>{
+      if (link.from!==from && link.to!==from) return [link];
+      if (to==null) return [];
+      if (link.to===from) joins[stateKey(to,link.action)]=joins[stateKey(from,link.action)] ?? "or";
+      return [{...link,from:link.from===from ? to : link.from,to:link.to===from ? to : link.to}];
+    });
+  }
+
+  function initialize(d,previous) {
+    if (previous) {
+      if (previous.mechanisms) {
+        d.raid.mechanisms = previous.mechanisms;
+        Object.assign(r(d),{seenDoors:{},seenDevices:{},searched:{},known:{},tasks:{},tried:{},blocked:{}});
+        delete r(d).doorJob;
+        delete r(d).planAt;
+        delete r(d).clueSince;
+      }
+      return;
+    }
+    d.raid.mechanisms={doors:{},signals:{},latched:{},effects:{},active:{},
+      seenDoors:{},seenDevices:{},searched:{},known:{},tasks:{},tried:{},blocked:{}};
+    for (let c=0;c<d.tiles.length;c++) if (d.tiles[c]===2) {
+      r(d).doors[c]={hp:profile(d,c).hp,open:Boolean(installed(d,c).open)};
+    }
+    for (const entry of d.placements) if (devices[entry.type]) {
+      r(d).signals[entry.cell]={on:false,homes:guarded(d,trigger(d,entry.cell)).map(unit=>unit.cell)};
+    }
+  }
+
+  const able = (d,unit) => unit?.hp>0 && !SPELL_RUNTIME.incapacitated(d,unit) && !d.prone(unit) &&
+    !SPELL_RUNTIME.restraint(d,unit) && !(unit.restrainedUntil>d.clock) && !(unit.confusedUntil>d.clock);
+  const ready = (d,unit) => able(d,unit) && !(unit.ready>d.clock) && !unit.combo && !unit.swing;
+  const matches = (unit,faction) => faction==="all" || faction===unit.faction;
+
+  function operate(d,unit,c) {
+    const signal = r(d)?.signals[c];
+    const setup = trigger(d,c);
+    if (!signal || signal.disabled || !setup || !ready(d,unit) ||
+        d.distance(unit,d.point(c))>1.09 || !d.sight(unit,d.point(c),true)) return false;
+    if (setup.type==="lever") signal.on=!signal.on;
+    else if (setup.type==="holdLever") {
+      signal.holder=signal.holder===unit.id ? null : unit.id;
+      signal.heldAt=d.clock;
+    }
+    else return false;
+    unit.ready=d.clock+DATA.round;
+    d.combatText(unit,setup.type==="holdLever" && signal.holder==null ? "松开拉杆" : "操作拉杆");
+    if (setup.type==="holdLever" && signal.holder===unit.id) d.doorSay(unit,"hold",c);
+    return true;
+  }
+
+  function sendFamiliar(d,owner,cell,kind,gate=null) {
+    const pet=owner.familiar;
+    if (pet?.hp!==1 || pet.job || !ready(d,owner)) return false;
+    const tiles=d.raid.search.tiles;
+    const route=d.route(d.cellAt(pet.x,pet.y),cell,null,tiles,owner,
+      next=>d.tiles[next]===2 && !d.doorOpen(next) ||
+        next!==cell && owner.knownTraps?.includes(next) && d.trapStates.some(trap=>trap.cell===next && !trap.disabled));
+    if (!route || route.length>12) return false;
+    pet.job={cell,kind,gate,route:[...route],until:d.clock+12};
+    owner.ready=d.clock+DATA.round;
+    d.combatText(owner,kind==="trap" ? "魔宠探机关" : "派魔宠操作");
+    return true;
+  }
+
+  function familiarTrap(d,trap) {
+    if (!r(d) || !d.advancedRaid() || DATA.traps[trap.type].turret || trap.type==="needle") return false;
+    const party=d.activeRaiders();
+    if (party.some(unit=>unit.familiar?.hp>0 && unit.familiar.job?.kind==="trap" &&
+        unit.familiar.job.cell===trap.cell)) return true;
+    if (trap.familiarTried) return false;
+    const owner=party.find(unit=>d.distance(unit,d.point(trap.cell))<=8 && sendFamiliar(d,unit,trap.cell,"trap"));
+    if (!owner) return false;
+    trap.familiarTried=true;
+    return true;
+  }
+
+  function moveFamiliars(d,dt) {
+    const state=r(d);
+    for (const owner of d.units) {
+      const pet=owner.familiar;
+      if (!pet?.hp) continue;
+      if (owner.hp<=0 || owner.awaitingParty || !d.advancedRaid()) { delete pet.job; continue; }
+      const job=pet.job;
+      if (!job) { pet.x=owner.x; pet.y=owner.y; continue; }
+      if (job.kind==="hold") continue;
+      if (job.until<=d.clock) { delete pet.job; continue; }
+      const next=job.route[0] ?? job.cell;
+      if (d.tiles[next]===2 && !d.doorOpen(next)) { delete pet.job; continue; }
+      const point=d.point(next);
+      const distance=d.distance(pet,point);
+      if (!Number.isFinite(distance)) { Object.assign(pet,point); continue; }
+      if (distance>.08) {
+        const ratio=Math.min(1,3.4*dt/distance);
+        pet.x+=(point.x-pet.x)*ratio;
+        pet.y+=(point.y-pet.y)*ratio;
+        continue;
+      }
+      if (job.route.length) { job.route.shift(); continue; }
+      if (job.kind==="trap") continue;
+      const signal=state.signals[job.cell];
+      if (!signal || signal.disabled) { delete pet.job; continue; }
+      if (trigger(d,job.cell)?.type==="holdLever") {
+        signal.petHolder=owner.id;
+        job.kind="hold";
+      } else {
+        signal.on=true;
+        delete pet.job;
+      }
+    }
+  }
+
+  function tick(d,dt=.05) {
+    const state = r(d);
+    if (!state) return;
+    moveFamiliars(d,dt);
+    for (const [id,task] of Object.entries(state.tasks)) {
+      if (!able(d,d.units.find(unit=>unit.id===Number(id))) ||
+          task.until<=d.clock && !isOpen(d,task.gate)) delete state.tasks[id];
+    }
+    for (const [text,signal] of Object.entries(state.signals)) {
+      const c=Number(text);
+      const setup=trigger(d,c);
+      if (!setup || signal.disabled) { signal.on=false; continue; }
+      if (setup.type==="plate") signal.on=Boolean(signal.weight || setup.sticky && signal.on ||
+        d.units.some(unit=>unit.hp>0 && matches(unit,setup.faction) && d.cellAt(unit.x,unit.y)===c));
+      if (setup.type==="holdLever") {
+        const unit=d.units.find(entry=>entry.id===signal.holder);
+        if (!able(d,unit) || d.distance(unit,d.point(c))>1.09 || unit.battleOrder?.kind==="move") {
+          if (unit?.hp>0 && !able(d,unit)) d.doorSay(unit,"letGo",c,
+            unit.lastHurtAt>=(signal.heldAt ?? d.clock) ? {} : {allowed:[2]});
+          delete signal.holder;
+        }
+        const pet=d.units.find(entry=>entry.id===signal.petHolder)?.familiar;
+        if (!pet?.hp || pet.job?.kind!=="hold") delete signal.petHolder;
+        signal.on=signal.holder!=null || signal.petHolder!=null;
+      }
+      if (setup.type==="roomSensor") signal.on=setup.room!=null && d.units.filter(unit=>
+        unit.hp>0 && matches(unit,setup.faction) && d.roomAt(d.cellAt(unit.x,unit.y))?.id===setup.room).length>=setup.count;
+      if (setup.type==="killSensor") signal.on=signal.homes.length>0 && signal.homes.every(home=>
+        d.units.some(unit=>unit.faction==="monsters" && unit.home===home && unit.hp<=0));
+      if (signal.on && !signal.reported) BATTLE_ANALYSIS.active(d).triggered++;
+      signal.reported=signal.on;
+    }
+    const groups = new Map();
+    for (const link of d.mechanisms.links) {
+      const k=stateKey(link.to,link.action);
+      if (!groups.has(k)) groups.set(k,[]);
+      groups.get(k).push(link);
+    }
+    const effects={};
+    for (const [k,links] of groups) {
+      const {to,action}=links[0];
+      const and=d.mechanisms.joins[k]==="and";
+      const flags=links.map(link=>{
+        const id=k+":"+link.from;
+        if (!and && link.latch && state.signals[link.from]?.on) state.latched[id]=true;
+        return Boolean(state.latched[id] || state.signals[link.from]?.on);
+      });
+      if (and && flags.every(Boolean)) {
+        for (const link of links) if (link.latch) state.latched[k+":"+link.from]=true;
+      }
+      if (!(and ? flags.every(Boolean) : flags.some(Boolean))) { delete state.active[k]; continue; }
+      const at=state.active[k] ??= d.clock;
+      const output=stateKey(to,effectKind(action,d,to));
+      if (!effects[output] || effects[output].at<at || effects[output].at===at && ["close","disable"].includes(action)) {
+        effects[output]={action,at};
+      }
+    }
+    state.effects=Object.fromEntries(Object.entries(effects).map(([c,value])=>[c,value.action]));
+    const bodies = d.units.filter(unit=>unit.hp>0 || d.downed(unit));
+    for (const [text,value] of Object.entries(state.doors)) {
+      const c=Number(text);
+      if (value.broken) continue;
+      const effect=state.effects[stateKey(c,"door")];
+      const want=effect ? effect==="open" : Boolean(installed(d,c)?.open || !managed(d,c) && value.manual);
+      const p=d.point(c);
+      if (!want && value.open && profile(d,c).solid &&
+          d.livingRaiders().some(unit=>escapeCut(d,unit,c,true))) continue;
+      if (want || !bodies.some(unit=>{
+        const span=d.unitSpan(DATA.groups[unit.faction][unit.type]);
+        return WORLD.rowFloor(unit.y)===WORLD.rowFloor(p.y) && unit.x+.22+span-1>p.x-.5 &&
+          unit.x-.22<p.x+.5 && unit.y+.22+span-1>p.y-.5 && unit.y-.22<p.y+.5;
+      })) {
+        const cut = !want && value.open && effect==="close" ? d.activeRaiders().filter(unit=>escapeCut(d,unit,c)) : [];
+        value.open=want;
+        if (cut.length) {
+          d.doorSay(cut[0],"sealed",c);
+          d.doorSay(cut[0],"findExit","sealed."+c);
+        }
+        if (effect==="open" || effect==="close") for (const rule of inputs(d,c,effect)) {
+          const setup=trigger(d,rule.from);
+          if (!setup || !state.signals[rule.from]?.on) continue;
+          const witness=d.nearbyRaider(p,6);
+          const type=setup.type==="plate" ? "plate" : setup.type.endsWith("Sensor") ? "sensor" : "lever";
+          d.doorSay(witness,type,rule.from+":"+c,type==="lever" && effect==="close" ? {allowed:[1]} : {});
+        }
+      }
+    }
+    for (const unit of d.units) if (unit.faction==="monsters" &&
+        state.effects[stateKey(unit.home,"guard")]==="release") unit.released=true;
+  }
+
+  function escapeCut(d,unit,cell,stoneOnly=false) {
+    const here=d.cellAt(unit.x,unit.y);
+    const barriers=c=>d.tiles[c]===2 && !isOpen(d,c) && (!stoneOnly || profile(d,c).solid);
+    return d.route(here,DATA.entrance,null,d.tiles,unit,barriers) &&
+      !d.route(here,DATA.entrance,null,d.tiles,unit,c=>c===cell || barriers(c));
+  }
+
+  function enabled(d,c) {
+    if (!r(d)) return true;
+    const effect=r(d).effects[stateKey(c,placement(d,c)?.type==="relay" ? "relay" : "trap")];
+    return effect==="enable" || effect!=="disable" && !inputs(d,c,"enable").length;
+  }
+
+  function observe(d,party) {
+    const state=r(d);
+    if (!state) return;
+    const layouts = Object.entries(d.mechanisms.doors).filter(([,setup])=>setup.hidden);
+    const scouts = party.slice().sort((a,b)=>d.advancedPassive(d.advancedProfile(b))-d.advancedPassive(d.advancedProfile(a)));
+    for (const unit of scouts) {
+      if (!able(d,unit) || unit.blindUntil>d.clock || SPELL_RUNTIME.has(d,unit,"blind")) continue;
+      const stats=d.advancedProfile(unit);
+      for (const [text] of layouts) {
+        const c=Number(text), key=c+":"+unit.id;
+        if (!state.seenDoors[c] && !state.searched[key] && ready(d,unit) &&
+            d.distance(unit,d.point(c))<=1.6 && d.sight(unit,d.point(c),true)) {
+          state.searched[key]=true;
+          unit.ready=d.clock+DATA.round;
+          d.doorSay(unit,"clue",c);
+          if (d.advancedCheck(unit,"perception")>=15) {
+            state.seenDoors[c]=true;
+            d.doorSay(unit,"secret",c);
+          }
+        }
+      }
+      for (const text of Object.keys(state.signals)) {
+        const c=Number(text);
+        if (d.distance(unit,d.point(c))<=Math.min(6,stats.sight) && d.sight(unit,d.point(c),true)) state.seenDevices[c]=true;
+      }
+    }
+  }
+
+  function waitForClue(d,unit) {
+    const state=r(d);
+    if (!state) return false;
+    const here=d.cellAt(unit.x,unit.y);
+    const tiles=d.raid.search.tiles;
+    const waiting=Object.entries(state.doors).some(([text])=>{
+      const c=Number(text);
+      if (isOpen(d,c) || d.distance(unit,d.point(c))>5 ||
+          !d.adjacent(c).some(adj=>d.route(here,adj,null,tiles,unit))) return false;
+      if (isHidden(d,c)) return d.distance(unit,d.point(c))<=1.65 &&
+        d.livingRaiders().some(ally=>!state.searched[c+":"+ally.id] && able(d,ally));
+      return inputs(d,c,"open").some(rule=>state.seenDevices[rule.from] && !state.signals[rule.from]?.disabled);
+    });
+    if (!waiting) { delete state.clueSince; return false; }
+    state.clueSince ??= d.clock;
+    return d.clock-state.clueSince<18;
+  }
+
+  function stagingGoal(d,unit) {
+    const state=r(d);
+    if (!state) return null;
+    const here=d.cellAt(unit.x,unit.y), tiles=d.raid.search.tiles;
+    const petTasks=d.activeRaiders().map(ally=>ally.familiar?.job).filter(job=>job?.kind==="lever");
+    for (const task of [...Object.values(state.tasks),...petTasks]) {
+      if (task.until<=d.clock || isOpen(d,task.gate)) continue;
+      const side=d.adjacent(task.gate).find(c=>d.route(here,c,null,tiles,unit));
+      if (side!=null) return side;
+    }
+    return null;
+  }
+
+  function hit(d,unit,c,stats,atRange = false) {
+    const value=door(d,c), spec=profile(d,c);
+    if (!value || value.broken || spec.solid || !ready(d,unit)) return false;
+    const before=value.hp;
+    const escape=d.raid.retreat && escapePlan(d,unit)?.gate===c;
+    if (escape) updateBreachWindow(d,c);
+    if (stats.prepared?.includes("shatter") && unit.spellSlots?.[1]>0 && !SPELL_RUNTIME.silence(d,unit) &&
+        !SPELL_RUNTIME.areaTargets(d,unit,d.point(c),SPELL_EFFECTS.shatter).some(ally=>ally.faction==="raiders")) {
+      value.hp-=d.dice([3,8,0]);
+      unit.spellSlots[1]--;
+      d.combatText(d.point(c),"粉碎音波");
+    } else {
+      const suitable=stats.dice && !["毒素","心灵"].includes(stats.damageType) &&
+        (!stats.spell || stats.spellId==="fire-bolt");
+      if (atRange && (!suitable || stats.range<=5)) return false;
+      const attack=suitable ? stats : {toHit:stats.str+stats.proficiency,dice:[0,1,1]};
+      const roll=d.roll(20);
+      if (roll===20 || roll!==1 && roll+attack.toHit>=spec.ac) value.hp-=d.dice(attack.dice,roll===20);
+    }
+    unit.ready=d.clock+DATA.round;
+    if (escape) {
+      (r(d).escapeBreaches ??= {})[c] ??= {started:d.clock,hp:before};
+    }
+    value.hp=Math.max(0,value.hp);
+    if (!value.hp) { value.broken=value.open=true; d.breachDoor(unit,c); }
+    else d.combatText(d.point(c),`门体 ${value.hp}/${spec.hp}`);
+    return true;
+  }
+
+  function approach(d,unit,c) {
+    const value=door(d,c);
+    if (!value || isOpen(d,c)) return true;
+    if (!ready(d,unit) || d.distance(unit,d.point(c))>1.1) return false;
+    const raider=unit.faction==="raiders";
+    if (raider && isHidden(d,c) || !raider && (managed(d,c) || lock(d,c))) return false;
+    if (profile(d,c).solid) {
+      if (raider && d.advancedProfile(unit).prepared?.includes("knock")) d.doorSay(unit,"stone",c,{allowed:[3]});
+      return false;
+    }
+    const locked=lock(d,c);
+    if (!managed(d,c) && !locked) {
+      if (raider && d.advancedRaid() && unit.knownTraps?.includes(c) && d.advancedTrapPending(c)) {
+        d.advancedRequest(unit,c);
+        return false;
+      }
+      if (raider) d.tryNeedle(unit,c);
+      if (!able(d,unit)) return false;
+      value.manual=value.open=true;
+      unit.ready=d.clock+DATA.round;
+      return true;
+    }
+    const stats=d.advancedProfile(unit);
+    if (locked==="arcane" && (stats.prepared?.length || d.advancedSkill(stats,"arcana").rank)) d.doorSay(unit,"arcane",c);
+    const tries=r(d).tried[c] ??= {};
+    const needsTools=locked==="mundane" && !tries.lock && !managed(d,c);
+    const needsMagic=Boolean(locked && !managed(d,c));
+    const power=ally=>{
+      const p=d.advancedProfile(ally);
+      const mage=needsMagic && !SPELL_RUNTIME.silence(d,ally) &&
+        (p.prepared?.includes("knock") && ally.spellSlots?.[1]>0 ||
+         locked==="arcane" && p.prepared?.includes("dispel-magic") && ally.spellSlots?.[2]>0);
+      if (mage) return 30;
+      const tools=d.advancedSkill(p,"tools");
+      if (needsTools && tools.rank) return 20+tools.bonus;
+      if (tries.unable?.[ally.id]) return -10;
+      return (!p.spell || p.spellId==="fire-bolt" ? 3 : 0)+p.str;
+    };
+    const job=r(d).doorJob;
+    if (!d.raid.retreat && (!job || job.cell!==c || !able(d,d.units.find(ally=>ally.id===job.helper)) || job.until<=d.clock)) {
+      const tiles=d.raid.search.tiles;
+      const helpers=d.activeRaiders().filter(ally=>able(d,ally) && d.distance(unit,ally)<=5 &&
+        !d.visibleEnemies(ally,d.advancedProfile(ally)).some(entry=>entry.distance<=1.65))
+        .sort((a,b)=>power(b)-power(a));
+      const spotOf=ally=>d.adjacent(c).find(spot=>WORLD.walkable(tiles[spot]) &&
+        !d.trapStates.some(trap=>trap.cell===spot && !trap.disabled && ally.knownTraps?.includes(spot)) &&
+        d.route(d.cellAt(ally.x,ally.y),spot,null,tiles,ally));
+      const helper=helpers.find(ally=>power(ally)>power(unit) && spotOf(ally)!=null);
+      if (helper) {
+        r(d).doorJob={cell:c,helper:helper.id,spot:spotOf(helper),until:d.clock+10};
+        return false;
+      }
+    } else if (!d.raid.retreat && job.helper!==unit.id) return false;
+    if (locked && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) && stats.prepared?.includes("knock") &&
+        unit.spellSlots?.[1]>0) {
+      unit.spellSlots[1]--;
+      if (locked==="arcane") {
+        value.suppressUntil=d.clock+600;
+        d.doorSay(unit,"suppressed",c);
+      }
+      else value.unlocked=true;
+      d.combatText(unit,"敲击术");
+    } else if (locked==="arcane" && !managed(d,c) && !SPELL_RUNTIME.silence(d,unit) &&
+        stats.prepared?.includes("dispel-magic") && unit.spellSlots?.[2]>0) {
+      unit.spellSlots[2]--;
+      value.unlocked=true;
+      d.combatText(unit,"解除魔法");
+      d.doorSay(unit,"suppressed",c);
+    } else if (locked==="mundane" && !managed(d,c) && !tries.lock && d.advancedSkill(stats,"tools").rank) {
+      tries.lock=true;
+      d.tryNeedle(unit,c);
+      if (able(d,unit)) value.unlocked=d.advancedCheck(unit,"tools")>=15;
+      d.combatText(unit,value.unlocked ? "开锁成功" : "开锁失败");
+      if (able(d,unit)) d.doorSay(unit,value.unlocked ? "unlocked" : "lockFailed",c);
+    } else if (!managed(d,c) && locked!=="arcane" && !tries.force && stats.str>=1) {
+      tries.force=true;
+      if (d.roll(20)+stats.str>=profile(d,c).dc) value.unlocked=value.manual=value.open=true;
+      else tries.forceFailed=true;
+    } else {
+      if (!hit(d,unit,c,stats)) {
+        (tries.unable ??= {})[unit.id]=true;
+        if (d.livingRaiders().every(ally=>tries.unable[ally.id])) r(d).blocked[c]=true;
+      } else if (tries.forceFailed) d.doorSay(unit,"forceFailed",c);
+      return isOpen(d,c);
+    }
+    unit.ready=d.clock+DATA.round;
+    return isOpen(d,c);
+  }
+
+  function blocks(d,unit,c) {
+    if (!door(d,c) || isOpen(d,c)) return false;
+    return unit.faction==="monsters" ? managed(d,c) || Boolean(lock(d,c)) :
+      isHidden(d,c) || profile(d,c).solid || Boolean(r(d).blocked[c]);
+  }
+
+  function escapePlan(d,unit) {
+    if (!r(d) || !d.raid.retreat) return null;
+    const state=d.stateFor(unit);
+    const here=d.cellAt(unit.x,unit.y);
+    const cached=state.escapePlan;
+    if (cached?.raid===d.raid && cached.here===here && cached.until>d.clock &&
+        (cached.gate==null || !isOpen(d,cached.gate))) return cached;
+    const tiles=d.raid.search.tiles;
+    const barricade=c=>door(d,c) && !isOpen(d,c) &&
+      (managed(d,c) || Boolean(lock(d,c)));
+    // Prefer an ordinary exit, even when a route through a barricade is shorter.
+    const clear=d.route(here,DATA.entrance,null,tiles,unit,barricade);
+    const path=clear ?? d.route(here,DATA.entrance,null,tiles,unit);
+    const gate=clear ? undefined : path?.find(c=>barricade(c) && !profile(d,c).solid);
+    return state.escapePlan={raid:d.raid,here,until:d.clock+.35,clear,gate};
+  }
+
+  function retreatAction(d,unit,dt) {
+    if (!able(d,unit)) return false;
+    const plan=escapePlan(d,unit);
+    if (plan?.clear?.length) return d.walk(unit,plan.clear[0],dt);
+    if (plan?.gate==null) return false;
+    const point=d.point(plan.gate);
+    if (d.distance(unit,point)>1.1 || !d.sight(unit,point,true)) return d.walk(unit,plan.gate,dt);
+    // A completed combat combo must not reserve an action at an escape door.
+    if (!unit.swing && !unit.combo?.waiting) delete unit.combo;
+    approach(d,unit,plan.gate);
+    return true;
+  }
+
+  function updateBreachWindow(d,c) {
+    const attempt=r(d).escapeBreaches?.[c];
+    if (!attempt || attempt.failed || d.clock<attempt.started+30) return attempt;
+    const gate=door(d,c);
+    if (attempt.hp-gate.hp<Math.ceil(profile(d,c).hp/5)) attempt.failed=true;
+    else {
+      attempt.hp=gate.hp;
+      attempt.started=d.clock;
+    }
+    return attempt;
+  }
+
+  function escapeBreachStatus(d,unit) {
+    const plan=escapePlan(d,unit);
+    if (!plan || plan.gate==null) return plan?.clear ? "clear" : "unknown";
+    return updateBreachWindow(d,plan.gate)?.failed ? "failed" : "working";
+  }
+
+  function cross(d,unit,c) {
+    if (!r(d)) return true;
+    return d.footprint(c,d.unitSpan(DATA.groups[unit.faction][unit.type]))
+      .every(cell=>!door(d,cell) || isOpen(d,cell) || approach(d,unit,cell));
+  }
+
+  function mainPartyAction(d,unit,leader,threats,dt) {
+    const state=r(d);
+    if (!state || !able(d,unit)) return false;
+    const hold=Object.entries(state.signals).find(([,signal])=>signal.holder===unit.id);
+    const threatened=threats.some(entry=>entry.distance<=2);
+    const tiles=d.raid.search.tiles, here=d.cellAt(unit.x,unit.y);
+    const path=(candidate,to,exclude=null)=>d.route(d.cellAt(candidate.x,candidate.y),to,null,tiles,candidate,exclude);
+    const others=d.activeRaiders().filter(other=>other!==unit);
+    const free = c => others.every(other=>path(other,DATA.entrance,next=>inputs(d,next,"open").some(link=>link.from===c)));
+    if (hold) {
+      const controlled=d.mechanisms.links.filter(link=>link.from===Number(hold[0]));
+      const latched=controlled.length && controlled.every(rule=>state.latched[stateKey(rule.to,rule.action)+":"+rule.from]);
+      const hit=unit.lastHurtAt>=(hold[1].heldAt ?? d.clock);
+      if (hit || threatened || latched || !others.length || d.raid.retreat && free(Number(hold[0]))) {
+        if (hit || threatened) d.doorSay(unit,"letGo",hold[0],hit ? {} : {allowed:[2]});
+        else if (d.raid.retreat && others.length) d.doorSay(unit,"returned",hold[0]);
+        delete hold[1].holder;
+      }
+      else return true;
+    }
+    const doorJob=d.raid.retreat ? null : state.doorJob;
+    if (doorJob && (isOpen(d,doorJob.cell) || doorJob.until<=d.clock ||
+        threatened && doorJob.helper===unit.id)) delete state.doorJob;
+    else if (doorJob && doorJob.helper===unit.id && !threatened) {
+      if (d.distance(unit,d.point(doorJob.cell))<=1.1) approach(d,unit,doorJob.cell);
+      else d.walk(unit,doorJob.spot,dt);
+      return true;
+    } else if (doorJob && !threatened && here===doorJob.spot) {
+      const aside=d.adjacent(here).find(c=>c!==doorJob.cell && WORLD.walkable(tiles[c]) &&
+        !unit.knownTraps?.includes(c) && !d.livingRaiders().some(ally=>d.cellAt(ally.x,ally.y)===c));
+      if (aside!=null) d.walk(unit,aside,dt);
+      return true;
+    }
+    const task=state.tasks[unit.id];
+    if (task && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
+      delete state.tasks[unit.id];
+    } else if (task) {
+      if (task.type==="plate") {
+        const signal=state.signals[task.cell];
+        if (d.advancedRaid() && unit.plateWeights>0 && ready(d,unit) &&
+            d.distance(unit,d.point(task.cell))<=1.09 && d.sight(unit,d.point(task.cell),true)) {
+          signal.weight=true;
+          unit.plateWeights--;
+          unit.ready=d.clock+DATA.round;
+          delete state.tasks[unit.id];
+          d.combatText(unit,"用重物压住踏板");
+          return true;
+        }
+        if (here!==task.cell) d.walk(unit,task.cell,dt);
+        return true;
+      }
+      if (state.signals[task.cell]?.on || operate(d,unit,task.cell)) delete state.tasks[unit.id];
+      else if (d.distance(unit,d.point(task.cell))>1.09) d.walk(unit,task.cell,dt);
+      return true;
+    }
+    if (threatened) return false;
+    if (unit===leader && (state.planAt ?? 0)<=d.clock) {
+      state.planAt=d.clock+.45;
+      const party=[unit,...others].filter(ally=>able(d,ally) && d.distance(unit,ally)<=7);
+      for (const text of Object.keys(state.doors)) {
+        const gate=Number(text);
+        if (isOpen(d,gate) || isHidden(d,gate) || !tiles[gate] || d.distance(unit,d.point(gate))>5 ||
+            !d.adjacent(gate).some(c=>path(unit,c))) continue;
+        if (profile(d,gate).solid) {
+          const caster=party.find(ally=>d.advancedProfile(ally).prepared?.includes("knock"));
+          d.doorSay(caster,"stone",gate,{allowed:[3]});
+        }
+        const k=stateKey(gate,"open");
+        const rules=inputs(d,gate,"open");
+        const and=d.mechanisms.joins[k]==="and";
+        const reachable=rules.filter(rule=>state.seenDevices[rule.from] && path(unit,rule.from) &&
+          (trigger(d,rule.from)?.type!=="plate" || trigger(d,rule.from).faction!=="monsters"));
+        if (!reachable.length || and && rules.length!==reachable.length) continue;
+        if (!state.known[k]) {
+          const thinker=party.filter(ally=>ready(d,ally)).sort((a,b)=>d.advancedProfile(b).int-d.advancedProfile(a).int)[0];
+          if (!thinker) continue;
+          thinker.ready=d.clock+DATA.round;
+          state.known[k]=true;
+          d.combatText(thinker,"查明机关联动");
+          d.doorSay(thinker,"link",gate);
+        }
+        const manual=reachable.filter(rule=>["plate","lever","holdLever"].includes(trigger(d,rule.from).type));
+        const selected=and ? manual : manual.slice(0,1);
+        const held=selected.filter(rule=>requiresHolder(d,rule)).length;
+        if (held>0) d.doorSay(unit,"cooperate",gate);
+        if (held>0 && !d.advancedRaid()) continue;
+        for (const rule of selected) {
+          if (state.signals[rule.from]?.on || state.signals[rule.from]?.disabled ||
+              Object.values(state.tasks).some(task=>task.cell===rule.from) ||
+              party.some(ally=>ally.familiar?.job?.cell===rule.from)) continue;
+          const type=trigger(d,rule.from).type;
+          if (d.advancedRaid() && (type==="holdLever" || type==="lever") &&
+              party.some(ally=>sendFamiliar(d,ally,rule.from,"lever",gate))) continue;
+          if (requiresHolder(d,rule) && held>=party.length &&
+              !(type==="plate" && party.some(ally=>ally.plateWeights>0))) continue;
+          const helper=party.filter(ally=>!state.tasks[ally.id] && path(ally,rule.from)).sort((a,b)=>
+            Number(a===leader)-Number(b===leader) || d.distance(a,d.point(rule.from))-d.distance(b,d.point(rule.from)))[0];
+          if (helper) state.tasks[helper.id]={cell:rule.from,gate,type:trigger(d,rule.from).type,until:d.clock+30};
+        }
+      }
+    }
+    if (ready(d,unit) && d.advancedSkill(d.advancedProfile(unit),"tools").rank>0) {
+      const plate=Object.keys(state.seenDevices).map(Number).find(c=>trigger(d,c)?.type==="plate" &&
+        d.distance(unit,d.point(c))<=1.06 && !state.signals[c].disarmTried && !state.signals[c].on &&
+        d.mechanisms.links.some(rule=>rule.from===c && ["close","enable","release"].includes(rule.action)) &&
+        !d.mechanisms.links.some(rule=>rule.from===c && rule.action==="open"));
+      if (plate!=null && d.sight(unit,d.point(plate),true)) {
+        const signal=state.signals[plate];
+        signal.disarmTried=true;
+        signal.disabled=d.advancedCheck(unit,"tools")>=15;
+        unit.ready=d.clock+DATA.round;
+        if (signal.disabled) BATTLE_ANALYSIS.active(d).disarmed++;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function requiresHolder(d,rule) {
+    const setup=trigger(d,rule.from);
+    return !rule.latch && (setup.type==="holdLever" || setup.type==="plate" && !setup.sticky);
+  }
+
+  function validate(d,size) {
+    for (const entry of d.placements) if (devices[entry.type]) {
+      const setup=trigger(d,entry.cell);
+      if (setup.type==="roomSensor" && !d.rooms.some(room=>room.id===setup.room)) return label(d,entry.cell)+"：未绑定房间。";
+      if (setup.type==="killSensor" && !guarded(d,setup).length) return label(d,entry.cell)+"：未绑定初始守军。";
+    }
+    if (d.mechanisms.links.some(rule=>!validLink(d,rule))) return "存在失效的机关联动，请重新连接。";
+    const stone=Object.keys(d.mechanisms.doors).map(Number).filter(c=>profile(d,c)?.solid);
+    if (!stone.length) return null;
+    const closed=stone.filter(c=>!installed(d,c).open);
+    const resolve=(start,barriers)=>{
+      const blocked=new Set(barriers);
+      let seen;
+      for (;;) {
+        seen=new Set([start]);
+        for (const cell of seen) for (const next of d.neighbors(cell,d.tiles)) if (!blocked.has(next)) seen.add(next);
+        const possible=rule=>{
+          const setup=trigger(d,rule.from);
+          if (setup.type==="killSensor") return guarded(d,setup).every(guard=>seen.has(guard.cell));
+          if (setup.type==="roomSensor") return setup.faction!=="monsters" && setup.count<=size &&
+            d.rooms.find(room=>room.id===setup.room)?.cells.some(c=>seen.has(c));
+          return seen.has(rule.from) && (setup.type!=="plate" || setup.faction!=="monsters");
+        };
+        const doors=[...blocked].filter(c=>{
+          const list=inputs(d,c,"open");
+          if (d.mechanisms.joins[stateKey(c,"open")]==="and") {
+            const hands=list.filter(rule=>{
+              const setup=trigger(d,rule.from);
+              return setup.type==="holdLever" || setup.type==="plate" && !setup.sticky;
+            }).length;
+            return list.length && hands<=size && list.filter(rule=>requiresHolder(d,rule)).length<size && list.every(possible);
+          }
+          return list.some(rule=>possible(rule) && (!requiresHolder(d,rule) || size>=2));
+        });
+        if (!doors.length) return {seen,blocked};
+        for (const c of doors) blocked.delete(c);
+      }
+    };
+    const first=resolve(DATA.entrance,closed);
+    if (first.blocked.size) return label(d,[...first.blocked][0])+"：从入口不能启动开启条件，或当前小队没有足够人手。";
+    if (!d.vaults.some(vault=>vault.value>0 && first.seen.has(vault.cell))) return "没有可抵达且存有宝藏的宝库。";
+    // A stone door cannot close across a living party's only exit.
+    return null;
+  }
+
+  function valid(layout,tiles,live) {
+    const record=value=>value && typeof value==="object" && !Array.isArray(value);
+    const cell=value=>Number.isInteger(value) && value>=0 && value<tiles.length;
+    if (layout!=null && (!record(layout.doors) || !record(layout.devices) || !record(layout.joins) ||
+        !Array.isArray(layout.links) || layout.links.length>tiles.length*5 ||
+        Object.entries(layout.doors).some(([c,setup])=>!cell(Number(c)) || tiles[c]!==2 || !Object.hasOwn(doors,setup?.type)) ||
+        Object.keys(layout.devices).some(c=>!cell(Number(c))) ||
+        layout.links.some(rule=>!cell(rule?.from) || !cell(rule?.to) ||
+          !Object.values(actions).flat().includes(rule.action) || typeof rule.latch!=="boolean"))) return false;
+    return live==null || ["doors","signals","latched","effects","active","seenDoors","seenDevices","searched",
+      "known","tasks","tried","blocked"].every(key=>record(live[key])) &&
+      Object.entries(live.doors).every(([c,value])=>cell(Number(c)) && tiles[c]===2 && record(value) &&
+        (value.hp==null || Number.isFinite(value.hp))) &&
+      Object.entries(live.signals).every(([c,value])=>cell(Number(c)) && Array.isArray(value?.homes));
+  }
+
+  return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,
+    available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
+    enabled,hit,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
+    retreatAction,escapeBreachStatus};
+})();

@@ -49,24 +49,6 @@ const BOSS_COMBAT = (() => {
         d.bossCue(unit.type,"special");
         return true;
       }
-      const corpse = d.units.find(ally=>ally.faction === unit.faction && ally.hp === 0 && ally.corpseAt != null &&
-        d.clock-ally.corpseAt <= 60 && inReach(d,unit,ally,5));
-      if (corpse && unit.diamonds && unit.spellSlots[2] && available(d,unit) && unspentSlot(d,unit) &&
-          !SPELL_RUNTIME.silence(d,unit)) {
-        unit.diamonds--;
-        unit.spellSlots[2]--;
-        unit.ready = unit.slotUntil = d.clock+DATA.round;
-        corpse.hp = 1;
-        d.raid.killed--;
-        d.raid.earned -= corpse.killBounty;
-        d.gold -= corpse.killBounty;
-        delete corpse.corpseAt;
-        delete corpse.killBounty;
-        d.combatText(corpse,SPELLS.get("revivify").name);
-        d.showSpellPulse(corpse,{motif:"heal",color:"#ffe4a4"},"impact",0,.78);
-        d.bossCue(unit.type,"special");
-        return true;
-      }
     }
     const dying = down[0];
     if (dying && cast(d,unit,"healing-word",{target:dying})) {

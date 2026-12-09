@@ -5,25 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>地牢营造</title>
-  <link rel="stylesheet" href="styles.css?v=0.14.6">
+  <link rel="stylesheet" href="styles.css?v=0.14.6-analysis">
   <script defer src="world.js?v=0.14.6-dragon-balance"></script>
   <script defer src="bestiary.js?v=0.14.6-dragon-balance"></script>
-  <script defer src="adventurers.js?v=0.14.6"></script>
+  <script defer src="adventurers.js?v=0.14.6-wave-rescue"></script>
   <script defer src="mainline.js?v=0.14.6"></script>
-  <script defer src="data.js?v=0.14.6"></script>
+  <script defer src="mechanisms.js?v=3"></script>
+  <script defer src="data.js?v=0.14.6-analysis"></script>
   <script defer src="spell-catalog.js?v=0.14.6"></script>
   <script defer src="spell-effects.js?v=0.14.6"></script>
   <script defer src="combat-visuals.js?v=0.14.6"></script>
   <script defer src="spells.js?v=0.14.6"></script>
-  <script defer src="spell-runtime.js?v=0.14.6-advanced-raiders"></script>
+  <script defer src="spell-runtime.js?v=0.14.6-wave-rescue"></script>
   <script defer src="campaign.js?v=0.14.6"></script>
   <script defer src="gazette.js?v=0.14.6"></script>
   <script defer src="encounters.js?v=0.14.6"></script>
   <script defer src="dialogue.js?v=0.14.6"></script>
-  <script defer src="boss-combat.js?v=0.14.6"></script>
-  <script defer src="simulation.js?v=0.14.6-advanced-raiders"></script>
+  <script defer src="door-dialogue.js?v=1"></script>
+  <script defer src="boss-combat.js?v=0.14.6-wave-rescue"></script>
+  <script defer src="battle-analysis.js?v=2"></script>
+  <script defer src="simulation.js?v=0.14.6-breach-timeout"></script>
   <script defer src="audio.js?v=0.14.6"></script>
-  <script defer src="game.js?v=0.14.6-dragon-balance"></script>
+  <script defer src="game.js?v=0.14.6-wave-rescue"></script>
 </head>
 <body>
   <header class="topbar">
@@ -58,6 +61,7 @@
         <button id="tools-tab-monsters" type="button" data-build-tab="monsters" aria-pressed="true">怪物</button>
         <button id="tools-tab-traps" type="button" data-build-tab="traps" aria-pressed="false">陷阱</button>
         <button id="tools-tab-buildings" type="button" data-build-tab="buildings" aria-pressed="false">建筑</button>
+        <button type="button" data-build-tab="mechanisms" aria-pressed="false" title="门与联动机关">联动</button>
       </nav>
       <p class="capacity-strip" id="capacities"></p>
       <div class="build-scroll" id="tools"></div>
@@ -142,11 +146,50 @@
       <section class="panel stats">
         <div class="panel-heading"><h2 id="stats-title">累计战报</h2><button id="stats-toggle" type="button">本轮</button></div>
         <dl id="stats"></dl>
+        <button id="analysis-open" type="button" hidden>战斗分析</button>
       </section>
     </aside>
   </main>
 
   <div id="toast" role="status" hidden></div>
+  <dialog id="layout-error" aria-labelledby="layout-error-title">
+    <div class="dialog-heading"><h2 id="layout-error-title">地牢结构存在问题</h2><button data-close="layout-error" type="button">关闭</button></div>
+    <div class="dialog-body"><p id="layout-error-detail"></p><p>请移动触发器、修改联动条件或增加其他通路。</p></div>
+  </dialog>
+  <dialog id="mechanism-link" aria-labelledby="link-title">
+    <div class="dialog-heading"><h2 id="link-title">机关联动编辑器</h2><button data-close="mechanism-link" type="button">取消</button></div>
+    <form id="link-form" class="dialog-body mechanism-fields">
+      <dl class="attributes" id="link-endpoints"></dl>
+      <label>执行动作 <select id="link-action"></select></label>
+      <label>组合条件 <select id="link-join"><option value="or">任一满足（OR）</option><option value="and">全部满足（AND）</option></select></label>
+      <label>生效方式 <select id="link-mode"><option value="live">仅在条件满足时生效</option><option value="latch">首次满足后保持</option></select></label>
+      <output id="link-preview"></output>
+      <button type="submit" class="primary">保存联动</button>
+    </form>
+  </dialog>
+
+  <dialog id="battle-analysis" aria-labelledby="analysis-title">
+    <div class="dialog-heading"><h2 id="analysis-title">战斗分析</h2><button data-close="battle-analysis" type="button">关闭</button></div>
+    <div class="dialog-body analysis-body">
+      <label class="analysis-filter">波次 <select id="analysis-wave"></select></label>
+      <dl id="analysis-kpis" class="analysis-kpis"></dl>
+      <div class="analysis-detail">
+        <section><h3>伤害贡献</h3><ul id="analysis-damage"></ul><dl id="analysis-extra" class="attributes"></dl></section>
+        <section>
+          <div class="analysis-map-controls">
+            <label>楼层 <select id="analysis-floor"></select></label>
+            <label>热力图 <select id="analysis-layer">
+              <option value="visits">经过次数</option><option value="injuries">所受伤害</option><option value="deaths">实际死亡</option>
+            </select></label>
+          </div>
+          <canvas id="analysis-map" tabindex="0" role="img" aria-label="探险热力图" aria-describedby="analysis-legend analysis-cell"></canvas>
+          <div class="analysis-map-caption"><small id="analysis-legend"></small><small id="analysis-cell"></small></div>
+        </section>
+      </div>
+      <p id="analysis-partial" hidden>本次从旧存档中途恢复，战术数据只包含恢复后的记录。</p>
+    </div>
+  </dialog>
+
   <dialog id="upgrade-dialog" aria-labelledby="upgrade-title">
     <div class="dialog-heading">
       <h2 id="upgrade-title">地牢升级</h2><span id="upgrade-gold"></span>

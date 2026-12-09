@@ -351,6 +351,34 @@ dialog::backdrop { background: #0a100bd4; }
 .floor-nav { display: flex; flex-wrap: wrap; gap: 5px; padding: 6px 12px; border-bottom: 1px solid #334238; }
 .floor-nav button { padding: 4px 10px; font-size: 12px; }
 #upgrade-dialog { width: min(760px, 95vw); }
+#analysis-open { margin: 0 10px 10px; }
+#battle-analysis { width: min(890px, 96vw); border-radius: 8px; }
+.analysis-body { display: grid; gap: 16px; }
+.analysis-filter, .analysis-map-controls label { display: flex; align-items: center; gap: 8px; }
+.analysis-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; border-block: 1px solid var(--border); }
+.analysis-kpis div { padding: 12px 10px; min-width: 0; }
+.analysis-kpis div + div { border-left: 1px solid var(--border); }
+.analysis-kpis dt { color: var(--muted); font-size: 12px; }
+.analysis-kpis dd { margin: 4px 0 0; color: #f6d6a0; font: 700 26px ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.analysis-detail { display: grid; grid-template-columns: minmax(190px, .85fr) minmax(0, 1.5fr); gap: 20px; }
+.analysis-detail h3 { margin: 0 0 9px; font-size: 14px; }
+#analysis-damage { padding: 0; margin: 0 0 12px; list-style: none; }
+#analysis-damage li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 0 9px; padding: 4px 0; }
+#analysis-damage meter { grid-column: 1 / -1; width: 100%; height: 7px; accent-color: #c79860; }
+.analysis-map-controls, .analysis-map-caption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.analysis-map-controls { margin-bottom: 8px; }
+#analysis-map { width: 100%; height: auto; display: block; background: #161c19; border: 1px solid var(--border); }
+.analysis-map-caption, #analysis-partial { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+.mechanism-fields { display: grid; gap: 8px; min-width: 0; }
+.mechanism-fields label { display: flex; align-items: center; justify-content: space-between; gap: 7px; min-width: 0; }
+.mechanism-fields select, .mechanism-fields input:not([type="checkbox"]) { min-width: 0; max-width: 67%; }
+.mechanism-fields output { padding: 8px 0; color: #e2c498; }
+.mechanism-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; border-top: 1px solid var(--border); padding-top: 5px; }
+.mechanism-link-row small { flex-basis: 100%; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .analysis-detail { grid-template-columns: 1fr; gap: 13px; }
+  .analysis-kpis dd { font-size: 21px; }
+}
 #upgrade-gold { margin-left: auto; color: #ffc385; font-variant-numeric: tabular-nums; }
 .upgrade-grid { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .upgrade-grid section { min-width:0; }
