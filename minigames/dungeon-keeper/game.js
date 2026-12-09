@@ -951,11 +951,13 @@
   function partyStatus(raid) {
     const carried = dungeon.units.reduce((sum, unit) => sum + (unit.hp > 0 ? dungeon.carried(unit) : 0), 0);
     const down = dungeon.units.filter(unit => dungeon.downed(unit)).length;
-    return `第 ${raid.wave ?? 1} 波 · ${raid.levelLabel ?? raid.level + " 级"} · 死亡 ${raid.killed} · 已撤离 ${raid.escaped}${down ? ` · 倒地 ${down}` : ""}\n已收集宝藏 ${carried + raid.stolen}/${raid.capacity}`;
+    return `第 ${raid.wave ?? 1} 波 · ${raid.levelLabel ?? raid.level + " 级"} · 击杀 ${raid.killed} · 已撤离 ${raid.escaped}${down ? ` · 倒地 ${down}` : ""}${raid.strandedDeaths ? ` · 受困死亡 ${raid.strandedDeaths}` : ""}\n已收集宝藏 ${carried + raid.stolen}/${raid.capacity}`;
   }
 
   function reportValues(stats) {
-    return [["死亡", stats.killed+(stats.strandedDeaths ?? 0)], ["撤离", stats.escaped], ["回收金币", stats.earned], ["损失宝藏", stats.stolen]];
+    return [["击杀", stats.killed], ["撤离", stats.escaped], ["回收金币", stats.earned], ["损失宝藏", stats.stolen],
+      ...(stats.strandedDeaths ? [["受困死亡", stats.strandedDeaths]] : []),
+      ...(stats.revivedBounty ? [["复活扣回赏金", stats.revivedBounty]] : [])];
   }
 
   function refreshStats() {
@@ -984,12 +986,14 @@
       }
       return values;
     };
-    fillAttributes(el("analysis-kpis"), [["击杀冒险者",sum("killed")+"/"+sum("size")],
+    const adventurers = wave ? sum("size") : waves.reduce((total,entry)=>total+(entry.arrivals ?? entry.size),0);
+    fillAttributes(el("analysis-kpis"), [["击杀冒险者",sum("killed")+"/"+adventurers],
       ["获得金币","+"+sum("earned")],["宝藏损失",String(sum("stolen"))]]);
     fillAttributes(el("analysis-extra"), [["守军倒地",sum("guardDown")],["机关触发 / 被解除",sum("triggered")+" / "+sum("disarmed")],
       ["控制效果生效次数",sum("control")],["战斗持续时间",stamp(sum("seconds"))],
       ...(sum("trapped") ? [["受困等待",sum("trapped")]] : []),
-      ...(sum("strandedDeaths") ? [["末波受困死亡",sum("strandedDeaths")]] : [])
+      ...(sum("strandedDeaths") ? [["末波受困死亡",sum("strandedDeaths")]] : []),
+      ...(sum("revivedBounty") ? [["复活扣回赏金",sum("revivedBounty")]] : [])
     ]);
     el("analysis-partial").hidden = waves.every(entry=>!entry.partial);
     const list = el("analysis-damage");

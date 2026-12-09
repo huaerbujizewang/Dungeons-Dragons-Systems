@@ -1221,7 +1221,7 @@ class Dungeon {
       queuedWaves:future ?? this.scheduleWaves(tier),
       party: [...tier.party], levelLabel: tier.levelLabel,
       entryLine: tier.entry, exitLine: tier.exit, tactics: tier.tactics,
-      size: tier.party.length, killed: 0, escaped: 0, earned: 0, stolen: 0,
+      size: tier.party.length, arrivals: tier.party.length, killed: 0, escaped: 0, earned: 0, stolen: 0,
       spawnAt: this.clock, retreat: false, engaged: false,
       analysis:BATTLE_ANALYSIS.create(this.clock),
       news: GAZETTE.active(this.gazette,this.raidDay),
@@ -1525,12 +1525,13 @@ class Dungeon {
     else delete unit.deathSaves;
     if (downed) {
       this.safetyWake.delete(unit);
-      if (recovery === "safe") delete unit.proneUntil;
+      if (recovery === "safe" || recovery === "stable") delete unit.proneUntil;
       else unit.proneUntil = Math.max(unit.proneUntil ?? 0, this.clock + DATA.round / 2);
       this.invalidateSpeech();
       const name = DATA.raiders[unit.type].name;
       const message = recovery === "natural20" ? "掷出自然 20，恢复 1 HP 并苏醒。" :
-        recovery === "safe" ? "脱离守军威胁，恢复 1 HP 并起身。" : "受到治疗，恢复了意识。";
+        recovery === "safe" ? "脱离守军威胁，恢复 1 HP 并起身。" :
+        recovery === "stable" ? "伤势稳定后恢复意识，以 1 HP 起身。" : "受到治疗，恢复了意识。";
       this.writeLog(name + message, "loss");
     }
     return healed;
@@ -1787,6 +1788,7 @@ class Dungeon {
 
   killRaider(unit) {
     if (!this.downed(unit)) return;
+    this.admitWaitingRaider(unit);
     const lastWords = DATA.raiders[unit.type]?.lines?.death;
     if (lastWords) unit.speech = {text:lastWords,until:this.clock+5,lastWords:true};
     delete unit.deathSaves;
@@ -1809,20 +1811,23 @@ class Dungeon {
 
   onCorpseRevived(corpse, spellId = "revivify") {
     const current = corpse.deathRaid == null || corpse.deathRaid === this.raid.number;
+    const countKey = corpse.strandedDeath ? "strandedDeaths" : "killed";
     corpse.hp = 1;
     delete corpse.deathSaves;
     const bounty = corpse.killBounty ?? 0;
     const records = current ? [this.raid] : [this.total, ...(this.lastAnalysis?.waves ?? []).filter(wave => wave.number === corpse.deathRaid),
       ...(this.lastRaid?.number === corpse.deathRaid ? [this.lastRaid] : [])];
     for (const record of records) {
-      record.killed = Math.max(0, record.killed - 1);
+      record[countKey] = Math.max(0, (record[countKey] ?? 0) - 1);
       record.earned = Math.max(0, record.earned - bounty);
+      if (bounty) record.revivedBounty = (record.revivedBounty ?? 0) + bounty;
     }
     const deaths = current ? this.raid.analysis?.deaths :
       this.lastAnalysis?.waves.find(wave => wave.number === corpse.deathRaid)?.deaths;
     if (deaths?.[corpse.deathCell] > 0 && !--deaths[corpse.deathCell]) delete deaths[corpse.deathCell];
     this.gold = Math.max(0, this.gold - bounty);
-    for (const key of ["corpseAt", "killBounty", "deathRaid", "deathCell", "firstAidFailed"]) delete corpse[key];
+    if (bounty) this.writeLog(`${DATA.raiders[corpse.type].name}被复活，扣回 ${bounty} 金币赏金。`, "loss");
+    for (const key of ["corpseAt", "killBounty", "deathRaid", "deathCell", "firstAidFailed", "strandedDeath"]) delete corpse[key];
     if (!current && this.raid.boss == null) corpse.awaitingParty = true;
     if (ADVENTURERS.cards[corpse.type]) {
       this.specialRoster[corpse.type] = { state: "visiting" };
@@ -5233,6 +5238,10 @@ class Dungeon {
     this.effects = this.effects.filter(effect => effect.until > this.clock);
     if (this.raid.finishedAt) {
       this.resolveShots();
+      if (this.units.some(unit => this.downed(unit)) || this.livingRaiders().length) {
+        delete this.raid.finishedAt;
+        return;
+      }
       if (this.clock >= this.raid.finishedAt) this.endRaid();
       return;
     }
@@ -5314,8 +5323,7 @@ class Dungeon {
             const threshold = morale || greedy ? Math.min(retreatHealth,.05) : retreatHealth;
             return unit.hp + (unit.tempHp ?? 0) <= unit.maxHp*threshold;
           })) this.retreat("剩余队员都已重伤，冒险队撤离。");
-    } else if (!this.pending.length && !this.shots.length &&
-        !this.units.some(unit => this.downed(unit) && unit.deathSaves.nextAt!=null)) {
+    } else if (!this.pending.length && !this.shots.length && !this.waitingOnDowned()) {
       const waiting = this.livingRaiders().filter(unit=>unit.awaitingParty);
       if (waiting.length && !this.futureWaves().length) {
         this.settleStranded(waiting);
@@ -5334,6 +5342,28 @@ class Dungeon {
     }
   }
 
+  waitingOnDowned() {
+    const downed = this.units.filter(unit=>this.downed(unit));
+    if (!downed.length || downed.some(unit=>unit.deathSaves.nextAt!=null)) {
+      delete this.raid.stableOnlyAt;
+      return downed.length > 0;
+    }
+    this.raid.stableOnlyAt ??= this.clock;
+    // A stalled finishing blow must not keep the wave open indefinitely.
+    if (this.clock - this.raid.stableOnlyAt >= DATA.round * 3) {
+      for (const unit of downed) this.restoreHealth(unit,1,"stable");
+    }
+    return true;
+  }
+
+  admitWaitingRaider(unit) {
+    if (!unit.awaitingParty) return;
+    delete unit.awaitingParty;
+    this.raid.arrivals ??= this.raid.size;
+    this.raid.party.push(unit.type);
+    this.raid.size++;
+  }
+
   mergeStrandedRaiders() {
     const waiting=this.livingRaiders().filter(unit=>unit.awaitingParty);
     if (!waiting.length || this.clock<(this.raid.mergeAt ?? 0)) return;
@@ -5348,11 +5378,9 @@ class Dungeon {
       if (!ally) continue;
       responder ??= ally;
       merged.push(unit);
-      delete unit.awaitingParty;
+      this.admitWaitingRaider(unit);
       unit.fleeing=false;
       unit.step=null;
-      this.raid.party.push(unit.type);
-      this.raid.size++;
     }
     if (merged.length) {
       this.doorSay(merged[0],"rescued",merged[0].id,{count:merged.length,immediate:true});
@@ -5383,13 +5411,16 @@ class Dungeon {
       {count:survivors.length,immediate:true,lastWords:true});
     raid.strandedDeaths=(raid.strandedDeaths ?? 0)+survivors.length;
     for (const unit of survivors) {
+      this.admitWaitingRaider(unit);
       unit.hp=0;
-      delete unit.awaitingParty;
       delete unit.deathSaves;
       unit.loot=[];
       unit.corpseAt=this.clock;
+      unit.strandedDeath=true;
+      unit.deathRaid=raid.number;
+      unit.deathCell=this.cellAt(unit.x,unit.y);
       this.specialOutcome(unit,false);
-      BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,this.cellAt(unit.x,unit.y));
+      BATTLE_ANALYSIS.increment(BATTLE_ANALYSIS.active(this).deaths,unit.deathCell);
     }
     this.writeLog(`末波受困：${survivors.length} 名冒险者死亡，不计为守军击杀，不发赏金。`);
     raid.finishedAt=this.clock+Math.max(.8,duration);
@@ -5424,11 +5455,13 @@ class Dungeon {
       const status=survivors.map(unit=>MECHANISMS.escapeBreachStatus(this,unit,stalledFor));
       const failed=status.every(result=>result==="failed" ||
         (result==="unknown" || result==="clear") && stalledFor>=30);
-      if (failed && !this.units.some(unit=>this.downed(unit) && unit.deathSaves.nextAt!=null)) {
+      if (failed) {
+        if (this.waitingOnDowned()) return true;
         this.settleStranded(this.futureWaves().length ? survivors : this.livingRaiders());
         return true;
       }
     }
+    delete raid.stableOnlyAt;
     if (progressed) return;
     if (stalledFor >= 3 && !recovery.replanned) {
       recovery.replanned = true;
@@ -5457,24 +5490,27 @@ class Dungeon {
       ENCOUNTERS.recordSpecialWait(level,previousWave.party,this.specialRoster,this.specialWait);
     }
     this.lastRaid = { number, name, size, killed, escaped, earned, stolen, level, wave, day,
+      arrivals:previousWave.arrivals ?? size, revivedBounty:previousWave.revivedBounty ?? 0,
       trapped:previousWave.trapped ?? 0,strandedDeaths:previousWave.strandedDeaths ?? 0 };
     this.lastAnalysis = BATTLE_ANALYSIS.finish(this,previousWave,this.lastRaid);
     this.total.raids++;
     this.total.killed += killed;
     this.total.escaped += escaped;
     this.total.earned += earned;
+    this.total.revivedBounty=(this.total.revivedBounty ?? 0)+(previousWave.revivedBounty ?? 0);
     this.total.stolen += stolen;
     this.total.strandedDeaths=(this.total.strandedDeaths ?? 0)+(previousWave.strandedDeaths ?? 0);
     const mainline = this.campaign?.mainline;
     if (mainline && previousWave.boss == null) MAINLINE.record(mainline,previousWave);
     if (this.futureWaves(previousWave).length) {
-      this.writeLog(`第 ${wave} 波结束。死亡 ${killed} 人，撤离 ${escaped} 人。`, "gain");
+      this.writeLog(`第 ${wave} 波结束。击杀 ${killed} 人，撤离 ${escaped} 人。`, "gain");
       this.followupLevel = this.futureWaves(previousWave)[0];
       this.raid = null;
       this.startRaid(previousWave);
       return;
     }
-    this.writeLog(`探险结束。死亡 ${killed+(previousWave.strandedDeaths ?? 0)} 人，撤离 ${escaped} 人。守军与机关已恢复。`, "gain");
+    const stranded = previousWave.strandedDeaths ? `，受困死亡 ${previousWave.strandedDeaths} 人` : "";
+    this.writeLog(`探险结束。击杀 ${killed} 人${stranded}，撤离 ${escaped} 人。守军与机关已恢复。`, "gain");
     this.raid = null;
     this.units = [];
     this.effects = [];
