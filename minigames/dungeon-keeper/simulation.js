@@ -4100,7 +4100,7 @@ class Dungeon {
           best = cell;
         }
       }
-      if (best != null && best !== here) return this.walk(unit, best, dt);
+      if (best != null && (best !== here || this.distance(unit, this.point(best)) > 0.02)) return this.walk(unit, best, dt);
     }
     return false;
   }
@@ -4109,7 +4109,9 @@ class Dungeon {
     const advanced = unit.faction === "raiders" && this.advancedRaid();
     const ranged = stats.range > 5 ? stats : unit.ammo !== 0 && stats.altAttack ? {...stats,...stats.altAttack} : null;
     if ((!stats.sabotage && !(advanced && ranged)) || unit.blindUntil > this.clock || SPELL_RUNTIME.has(this,unit,"blind") ||
-        unit.swing || unit.combo || (unit.ready ?? 0) > this.clock || threats.some(threat => threat.distance < 2)) return false;
+        unit.swing || unit.combo?.waiting ||
+        this.clock < (unit.combo ? unit.combo.nextAt : unit.ready ?? 0) ||
+        threats.some(threat => threat.distance < 2)) return false;
     const maxDist = advanced && ranged ? Math.min(stats.sight, ranged.range / DATA.feetPerTile) : stats.sight;
     const candidate = this.placements
       .map(entry => {
@@ -4780,7 +4782,8 @@ class Dungeon {
 
   tryAttackTurret(unit, stats) {
     if (unit.blindUntil > this.clock || SPELL_RUNTIME.has(this, unit, "blind") ||
-        unit.swing || unit.combo || (unit.ready ?? 0) > this.clock) return false;
+        unit.swing || unit.combo?.waiting ||
+        this.clock < (unit.combo ? unit.combo.nextAt : unit.ready ?? 0)) return false;
     const candidates = this.trapStates
       .map(trap => {
         const target = this.turretTarget(trap.cell);
