@@ -833,13 +833,26 @@ class Dungeon {
   followPatrol(unit, dt) {
     const waypoints = unit.patrol;
     if (!waypoints?.length) return false;
+    const here = this.cellAt(unit.x, unit.y);
+    const tiles = this.guardTerrain();
     let index = unit.patrolIndex ?? 0;
-    const target = index === waypoints.length ? unit.home : waypoints[index];
+    let target = index === waypoints.length ? unit.home : waypoints[index];
     if (this.distance(unit, this.point(target)) < 0.08) {
       index = (index + 1) % (waypoints.length + 1);
       unit.patrolIndex = index;
+      target = index === waypoints.length ? unit.home : waypoints[index];
     }
-    this.walk(unit, index === waypoints.length ? unit.home : waypoints[index], dt);
+    if (!this.walk(unit, target, dt) && this.route(here, target, null, tiles, unit) === null) {
+      for (let step = 1; step <= waypoints.length; step++) {
+        const nextIndex = (index + step) % (waypoints.length + 1);
+        const candidate = nextIndex === waypoints.length ? unit.home : waypoints[nextIndex];
+        if (this.route(here, candidate, null, tiles, unit) !== null) {
+          unit.patrolIndex = nextIndex;
+          this.walk(unit, candidate, dt);
+          break;
+        }
+      }
+    }
     return true;
   }
 
@@ -2500,12 +2513,14 @@ class Dungeon {
       if (steps >= maxSteps) continue;
       for (const next of this.neighbors(cell, tiles)) {
         if (visited.has(next) || next === target || !this.fitsAt(next,span,tiles) ||
+            (this.raid?.mechanisms && this.footprint(next,span).some(point=>MECHANISMS.blocks(this,unit,point))) ||
             this.footprint(next,span).some(point=>occupied.has(point))) continue;
         visited.add(next);
         queue.push({ cell: next, steps: steps + 1 });
       }
     }
-    const cell = best ?? (this.sight(unit, contact, false, tiles) ? nearest : null);
+    const reachableTarget = Boolean(best != null || this.route(here, target, null, tiles, unit));
+    const cell = best ?? (reachableTarget && this.sight(unit, contact, false, tiles) ? nearest : null);
     motion.tactic = { mode, target, enemy: contact.id, cell, until: this.clock + 0.65 };
     return cell;
   }
@@ -4387,10 +4402,20 @@ class Dungeon {
     const withinStation = unit.orders?.station != null && contact &&
       this.distance(this.point(unit.orders.station),contact) <= 2.2 &&
       this.distance(unit,this.point(unit.orders.station)) <= 1.5;
-    if (contact && (finishing || focus || unit.orders?.station == null || withinStation)) {
+    const tiles = this.terrainFor(unit);
+    const here = this.cellAt(unit.x, unit.y);
+    const contactCell = contact ? this.cellAt(contact.x, contact.y) : null;
+    const motion = this.stateFor(unit);
+    if (personal && contactCell != null && (inReach ||
+        (WORLD.walkable(tiles[contactCell]) && this.route(here, contactCell, null, tiles, unit) !== null))) {
+      delete motion.unreachableGoal;
+    }
+    const goalBlocked = Boolean(contact && !focus &&
+      motion.unreachableGoal?.until > this.clock && motion.unreachableGoal.cell === contactCell);
+    if (contact && !goalBlocked && (finishing || focus || unit.orders?.station == null || withinStation)) {
       const target = focus || personal?.enemy;
       if (!ranged && target && this.approachMelee(unit,target,reach,dt)) return;
-      const knownContact = this.cellAt(contact.x, contact.y);
+      const knownContact = contactCell;
       if (!raider && this.approachingDoor(unit,knownContact) && this.walk(unit,knownContact,dt)) return;
       const position = this.combatPosition(unit, stats, contact, threats, "engage");
       let engageGoal = position ?? knownContact;
@@ -4411,12 +4436,22 @@ class Dungeon {
         engageGoal = frontier ?? (reinforcement && WORLD.walkable(tiles[reinforcement.front]) ? reinforcement.front : null) ??
           this.raid.search.goal ?? knownContact;
       }
-      if (this.walk(unit, engageGoal, dt)) return;
+      const goalReachable = WORLD.walkable(tiles[engageGoal]) && this.route(here, engageGoal, null, tiles, unit) !== null;
+      if (goalReachable && this.walk(unit, engageGoal, dt)) {
+        if ((motion.movedAt ?? 0) >= this.clock - 0.1) delete motion.stalledGoalAt;
+        return;
+      }
       if (Number.isInteger(position) && this.distance(unit, this.point(position)) <= 0.08) return;
       if (reinforcement && !personal &&
           this.distance(unit,contact) > this.distance(this.point(reinforcement.front),contact) + 0.5 &&
           this.distance(unit,this.point(reinforcement.front)) > 1.2 && this.walk(unit,reinforcement.front,dt)) return;
-      if (raider) return;
+      if (goalReachable) {
+        motion.stalledGoalAt ??= this.clock;
+        if (personal || this.clock - motion.stalledGoalAt < 2.0) return;
+      }
+      delete motion.stalledGoalAt;
+      motion.unreachableGoal = { cell: knownContact, until: this.clock + 2.0 };
+      unit.step = null;
     }
 
     if (!raider) {
@@ -4424,8 +4459,9 @@ class Dungeon {
         if (this.distance(unit,this.point(unit.orders.station)) > .2) this.walk(unit,unit.orders.station,dt);
         return;
       }
-      if (unit.patrol?.length && (contact || this.followPatrol(unit, dt))) return;
+      if (unit.patrol?.length && this.followPatrol(unit, dt)) return;
       if (this.distance(unit, this.point(unit.home)) > 0.15) this.walk(unit, unit.home, dt);
+      else unit.step = null;
     } else if (leader && unit !== leader) {
       if (advanced && this.advancedFormationMove(unit,leader,dt)) return;
       const spacing = support || ranged ? 2.1 : 1.12;
