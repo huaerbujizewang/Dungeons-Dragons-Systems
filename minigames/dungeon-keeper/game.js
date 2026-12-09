@@ -326,8 +326,8 @@
       if (!el("story").open) highlightStory(["goblin", "arrows"]);
     } else if (recruit) {
       const full = dungeon.capacityUsed()[0] >= WORLD.capacity[dungeon.progress.population][0];
-      setText("guide", full ? "免费地精老大已留在库存。腾出一个普通人口名额或升级容量后即可布置。" :
-        "点击怪物栏的「地精老大」，再选择地图上的空地板。");
+      setText("guide", CAMPAIGN.rewardGuide + (full ?
+        "。免费地精老大已留在库存，腾出一个普通人口名额或升级容量后即可布置。" : ""));
       if (!el("story").open) highlightStory([CAMPAIGN.rewardMonster]);
     } else if (!el("story").open) {
       highlightStory(campaign?.stage === "start" ? ["#start"] : []);
@@ -362,7 +362,10 @@
       showInterestScene(state.collection);
       return;
     }
-    if (state.stage === "report") {
+    if (state.stage === "report" || state.stage === "retry") {
+      const retry = state.stage === "retry";
+      setText("first-report-title", retry ? "第一天战报 · 未获胜" : "第一天战报");
+      setText("first-report-close", retry ? "调整布防" : "关闭战报");
       fillAttributes(el("first-report-stats"), reportValues(dungeon.lastRaid));
       if (!el("first-report").open) el("first-report").showModal();
       return;
@@ -449,8 +452,8 @@
     const previous = state.stage;
     state.line = 0;
     state.stage = {
-      opening: "deploy", ready: "start", encounter: "battle", debrief: "done",
-      reward: "rewardDeploy", rewardLate: "rewardDeploy", rewardPlaced: "rewardDone"
+      opening: "deploy", ready: "start", encounter: "start", debrief: "done",
+      reward: "rewardDeploy", rewardLate: "rewardDeploy", rewardPlaced: "rewardDone", rewardPlacedNear: "rewardDone"
     }[previous];
     el("story").close();
     if (previous === "encounter") dungeon.startRaid();
@@ -851,7 +854,7 @@
     el("attraction-bar").style.width = percent + "%";
     el("start").disabled = Boolean(raid || campaign?.collection || campaign?.mainline.defeated ||
       campaign?.mainline.scenes.length || patrolEdit || patrolPick) ||
-      (dungeon.openingDay && !dungeon.giftsPlaced());
+      (dungeon.openingDay && (campaign.stage !== "start" || !dungeon.giftsPlaced()));
     el("bank-open").hidden = !campaign;
     el("start").firstChild.textContent = raid ? "探险进行中 " : tier.boss == null ? "开启探险 " : "开启讨伐 ";
     for (const id of ["rewind-day","ending-rewind"]) el(id).disabled = !dayCheckpoint();
@@ -2933,7 +2936,7 @@
     };
     if (!state || !WORLD.valid(state.progress) || (state.difficulty != null && !Object.hasOwn(DATA.difficulties,state.difficulty)) ||
       (state.campaign != null && (save.mode !== "campaign" || !CAMPAIGN.valid(state.campaign) ||
-      (state.campaign.stage === "report" && !state.lastRaid) || (state.campaign.stage === "battle" && !state.raid))) ||
+      (["report","retry"].includes(state.campaign.stage) && !state.lastRaid) || (state.campaign.stage === "battle" && !state.raid))) ||
       (state.encounterSeed != null && (!Number.isInteger(state.encounterSeed) ||
         state.encounterSeed < 0 || state.encounterSeed > 0xffffffff)) ||
       (state.gazette != null && (!GAZETTE.valid(state.gazette) || state.gazette.day > (state.campaign?.day ?? state.expeditionDay ?? 1))) ||
@@ -3305,8 +3308,9 @@
     el("first-report-close").click();
   });
   el("first-report-close").onclick = () => {
-    dungeon.campaign.stage = "debrief";
+    dungeon.campaign.stage = dungeon.campaign.stage === "retry" ? "start" : "debrief";
     el("first-report").close();
+    refresh();
     autoSave();
     showCampaignScene();
   };

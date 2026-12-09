@@ -525,8 +525,9 @@ class Dungeon {
     const total = type === CAMPAIGN.rewardMonster && CAMPAIGN.rewardStages.includes(this.campaign.stage) ?
       1 : CAMPAIGN.gifts[type] ?? 0;
     if (!total) return 0;
-    return Math.max(0, total -
-      this.placements.filter(entry => entry.type === type && entry.gift).length);
+    const deployed = new Set(this.placements.filter(entry => entry.type === type && entry.gift &&
+      [1,6].includes(this.tiles[entry.cell]) && !this.entryProtected(entry.cell)).map(entry=>entry.cell));
+    return Math.max(0, total - deployed.size);
   }
 
   giftsPlaced() {
@@ -556,6 +557,7 @@ class Dungeon {
 
   repay(amount) {
     if (this.campaign?.collection) return "请先处理当前账单。";
+    if (this.openingDay && this.raid) return "请在首战结算后还款。";
     if (!this.campaign || !Number.isSafeInteger(amount) || amount <= 0) return "请输入要偿还的整数金币。";
     if (amount > this.campaign.principal) return "还款金额超过剩余本金。";
     if (amount > this.gold) return "金币不足。";
@@ -1118,7 +1120,11 @@ class Dungeon {
     }
     if (!this.sandbox) this.gold -= cost;
     if (gift && tool === CAMPAIGN.rewardMonster && this.campaign.stage === "rewardDeploy") {
-      this.campaign.stage = "rewardPlaced";
+      const entranceHall = this.roomAt(DATA.entrance) ?? this.rooms.find(room=>room.id===1);
+      const length = this.route(DATA.entrance,cell)?.length ?? Infinity;
+      const near = entranceHall?.cells.includes(cell) || length <= DATA.entranceBuffer + DATA.raiders.fighter.sight;
+      this.campaign.stage = near ? "rewardPlacedNear" : "rewardPlaced";
+      this.campaign.line = 0;
     }
     this.commitBuild(old, tool);
     return null;
@@ -1166,8 +1172,8 @@ class Dungeon {
 
   startRaid(previousWave = null) {
     const story = this.campaign?.mainline;
-    if (this.campaign?.collection || story?.defeated || story?.scenes.length || this.raid ||
-        (this.openingDay && !this.giftsPlaced())) return;
+    if (this.campaign?.collection || story?.defeated || story?.scenes.length || this.raid) return;
+    if (this.openingDay && !this.giftsPlaced()) return "请先部署三只地精喽啰和一个箭雨机关。";
     if (!previousWave) {
       const error = MECHANISMS.validate(this,this.attraction().party.length);
       if (error) { this.onEvent("layout-error",error); return error; }
@@ -1230,6 +1236,7 @@ class Dungeon {
       search: { tiles: Array.from(this.tiles, () => 0), checked: [], vaults: [],
         drops: previousWave?.search.drops ?? [], planAt: this.clock, goal: null, progress: 0 }
     };
+    if (this.openingDay) this.raid.openingFunds = { gold:this.gold, vaults:structuredClone(this.vaults) };
     const wave = this.raid.wave;
     delete this.followupLevel;
     MECHANISMS.initialize(this,previousWave);
@@ -5493,16 +5500,19 @@ class Dungeon {
       arrivals:previousWave.arrivals ?? size, revivedBounty:previousWave.revivedBounty ?? 0,
       trapped:previousWave.trapped ?? 0,strandedDeaths:previousWave.strandedDeaths ?? 0 };
     this.lastAnalysis = BATTLE_ANALYSIS.finish(this,previousWave,this.lastRaid);
-    this.total.raids++;
-    this.total.killed += killed;
-    this.total.escaped += escaped;
-    this.total.earned += earned;
-    this.total.revivedBounty=(this.total.revivedBounty ?? 0)+(previousWave.revivedBounty ?? 0);
-    this.total.stolen += stolen;
-    this.total.strandedDeaths=(this.total.strandedDeaths ?? 0)+(previousWave.strandedDeaths ?? 0);
     const mainline = this.campaign?.mainline;
-    if (mainline && previousWave.boss == null) MAINLINE.record(mainline,previousWave);
-    if (this.futureWaves(previousWave).length) {
+    const retryOpening = this.openingDay && !CAMPAIGN.openingWon(previousWave);
+    if (!retryOpening) {
+      this.total.raids++;
+      this.total.killed += killed;
+      this.total.escaped += escaped;
+      this.total.earned += earned;
+      this.total.revivedBounty=(this.total.revivedBounty ?? 0)+(previousWave.revivedBounty ?? 0);
+      this.total.stolen += stolen;
+      this.total.strandedDeaths=(this.total.strandedDeaths ?? 0)+(previousWave.strandedDeaths ?? 0);
+      if (mainline && previousWave.boss == null) MAINLINE.record(mainline,previousWave);
+    }
+    if (!retryOpening && this.futureWaves(previousWave).length) {
       this.writeLog(`第 ${wave} 波结束。击杀 ${killed} 人，撤离 ${escaped} 人。`, "gain");
       this.followupLevel = this.futureWaves(previousWave)[0];
       this.raid = null;
@@ -5518,6 +5528,16 @@ class Dungeon {
     this.visibleCells.clear();
     this.contacts.clear();
     delete this.followupLevel;
+    if (retryOpening) {
+      const funds = previousWave.openingFunds;
+      this.gold = funds?.gold ?? Math.max(0,this.gold-earned);
+      if (funds?.vaults) this.vaults = funds.vaults;
+      else if (stolen && this.vaults.length) this.vaults[0].value += stolen;
+      Object.assign(this.campaign,{stage:"retry",line:0});
+      this.writeLog("首战未获胜。金币与宝库已恢复，调整布防后重试第一天。", "loss");
+      this.onEvent("end");
+      return;
+    }
     if (previousWave.bossEscaped) {
       mainline.defeated = true;
       MAINLINE.enqueue(mainline,MAINLINE.defeat.lines);

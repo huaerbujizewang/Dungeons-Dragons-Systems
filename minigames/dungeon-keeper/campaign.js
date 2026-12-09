@@ -5,11 +5,15 @@ const CAMPAIGN = (() => {
   const daysPerWeek = 7;
   const gifts = { goblin: 3, arrows: 1 };
   const rewardMonster = "goblinBoss";
+  const rewardGuide = "将【地精老大】部署在较深的房间（入口处放置高危单位会直接吓跑低级冒险者）";
   const recruitLines = [
     ["茜拉", "normal", "我顺手帮你把【地精老大】的招募权限给开了。往后想招更狠的怪物，都得自己花钱先把门路解锁出来，可别指望那几只瘦猴地精能替你扛一辈子。", ["#tools-tab-monsters"], true],
-    ["茜拉", "smile", "外加姐姐私人请客，送你**一次免费雇佣**！白嫖的便宜不占白不占，趁热把它摆进地牢里镇场子吧——", [rewardMonster]]
+    ["茜拉", "smile", "外加姐姐私人请客，送你**一次免费雇佣**！白嫖的便宜不占白不占，趁热把它摆进地牢里镇场子吧——", [rewardMonster]],
+    ["茜拉", "normal", "不过先别急着往大门口塞——这种**狠角色**可不能直接摆在刚进门的地方。"],
+    ["茜拉", "smile", "你想啊，外头来的大多是些胆小的菜鸟，一进门就撞见这么个大块头，还没挨揍就吓得掉头跑路了，咱们上哪儿扒金币去？"],
+    ["茜拉", "normal", "得把它**往深处藏**，或者摆在**宝库必经的后半段**。等那帮贪心鬼钻到半道、甚至摸着点甜头，觉得‘来都来了’的时候再亮出来——到那会儿，他们咬着牙也得硬着头皮往上冲！", [rewardMonster]]
   ];
-  const rewardStages = ["reward", "rewardLate", "rewardDeploy", "rewardPlaced", "rewardDone"];
+  const rewardStages = ["reward", "rewardLate", "rewardDeploy", "rewardPlaced", "rewardPlacedNear", "rewardDone"];
   const scenes = {
     opening: [
       ["茜拉", "normal", "哟，新上任的倒霉魔王，醒啦？恭喜继承这座破地牢——以及前任留下的天价欠条。"],
@@ -40,7 +44,10 @@ const CAMPAIGN = (() => {
       ...recruitLines
     ],
     rewardPlaced: [
-      ["茜拉", "smile", "嗯哼，看着总算像个正经魔窟了。有这大块头压阵，底下的小地精好歹不会见着人就腿软。剩下的随从你自己攒钱慢慢开吧，下周结账见咯，老板~"]
+      ["茜拉", "smile", "嗯哼，藏得够阴险，深得我心。先放小喽啰和破烂把人勾进来，深处再拿老大关门打狗——"]
+    ],
+    rewardPlacedNear: [
+      ["茜拉", "normal", "喂喂，真摆这么靠前啊？行吧，地牢你说了算——"]
     ]
   };
 
@@ -93,7 +100,7 @@ const CAMPAIGN = (() => {
   }
 
   function valid(state) {
-    const stages = ["opening", "deploy", "ready", "start", "encounter", "battle", "report", "debrief", "done", ...rewardStages];
+    const stages = ["opening", "deploy", "ready", "start", "encounter", "battle", "report", "retry", "debrief", "done", ...rewardStages];
     return state && Number.isSafeInteger(state.principal) && state.principal >= 0 &&
       Number.isSafeInteger(state.day) && state.day >= 1 &&
       Array.isArray(state.unlocked) && state.unlocked.every(key => Object.hasOwn(DATA.monsters, key)) &&
@@ -105,5 +112,8 @@ const CAMPAIGN = (() => {
       (!rewardStages.includes(state.stage) || state.unlocked.includes(rewardMonster)) && validCollection(state);
   }
 
-  return { daysPerWeek, gifts, rewardMonster, rewardStages, scenes, collectionScenes, ending, create, rate, bill, valid };
+  const openingWon = raid => raid.killed > 0 && raid.stolen === 0;
+
+  return { daysPerWeek, gifts, rewardMonster, rewardGuide, rewardStages, scenes, collectionScenes, ending,
+    create, rate, bill, valid, openingWon };
 })();
