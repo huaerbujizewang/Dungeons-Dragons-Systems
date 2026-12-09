@@ -3955,8 +3955,24 @@ class Dungeon {
           !this.trapStates.some(trap=>trap.cell === focus.cell && !trap.disabled))) return false;
     const here = this.cellAt(unit.x,unit.y);
     const point = this.point(focus.cell);
+    const allies = this.livingRaiders();
     if (this.clock >= (unit.ready ?? 0)) {
       if (this.facilityWeapon(unit,stats,point,false)) return false;
+      const fromBlocked = here !== focus.from &&
+        allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === focus.from);
+      if (fromBlocked || !this.advancedSafeRoute(unit,focus.from) || this.distance(unit,this.point(focus.from)) > 4) {
+        const tiles = this.raid.search.tiles;
+        for (const entry of this.reachableCells(here, null, tiles, unit)) {
+          if (entry.cost > 16) break;
+          const { cell } = entry;
+          if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
+          if (cell !== here && allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) continue;
+          if (this.facilityWeapon(unit, stats, point, false, this.point(cell))) {
+            focus.from = cell;
+            break;
+          }
+        }
+      }
       const step = here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
         Boolean(this.advancedSafeRoute(unit,focus.from)) && this.walk(unit,focus.from,dt);
       if (!step) delete unit.deviceCover;
@@ -3966,12 +3982,12 @@ class Dungeon {
       unit.step = null;
       return true;
     }
-    const cover = (focus.cover != null && WORLD.walkable(this.raid.search.tiles[focus.cover]) &&
-      !this.projectilePath(point,this.point(focus.cover)) && !unit.knownTraps?.includes(focus.cover) ?
-      focus.cover : null) ??
-      this.adjacent(here).find(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
-        !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
-        !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
+    const covers = this.adjacent(here).filter(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
+      !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
+      !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
+    const cover = (focus.cover != null && covers.includes(focus.cover) ? focus.cover : null) ??
+      covers.find(cell => !allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) ??
+      covers[0];
     if (cover != null) {
       focus.cover = cover;
       return this.walk(unit,cover,dt);
@@ -4053,6 +4069,14 @@ class Dungeon {
     ].filter(spotted).sort((a, b) => (a.kind === "turret" ? 0 : 1) - (b.kind === "turret" ? 0 : 1) ||
       this.distance(unit, a) - this.distance(unit, b));
     if (!facilities.length) return false;
+    const holding = facilities.find(target =>
+      this.sight(unit, target) && this.distance(unit, target) <= stats.sight &&
+      this.facilityWeapon(unit, stats, target, target.kind === "turret"));
+    if (holding) {
+      unit.step = null;
+      unit.facing = Math.atan2(holding.y - unit.y, holding.x - unit.x);
+      return true;
+    }
     const tiles = this.raid.search.tiles;
     const here = this.cellAt(unit.x, unit.y);
     const reachable = this.reachableCells(here, null, tiles, unit);
@@ -4060,7 +4084,7 @@ class Dungeon {
       let best = null;
       let bestScore = Infinity;
       for (const entry of reachable) {
-        if (entry.cost > 12) break;
+        if (entry.cost > 36) break;
         const { cell, cost } = entry;
         if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
         if (cell !== here && allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) continue;
@@ -5067,7 +5091,10 @@ class Dungeon {
     search.planAt = this.clock + 0.32;
     if (next !== null || this.pending.length) return;
     const activeContact = [...this.contacts.values()].some(contact => contact.until > this.clock);
-    if (!activeContact && !MECHANISMS.waitForClue(this,leader)) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
+    const activeTurret = this.trapStates.some(trap => !trap.disabled && this.trapStats(trap.type).turret &&
+      this.livingRaiders().some(ally => ally.deviceCover?.cell === trap.cell ||
+        (this.sight(ally, this.point(trap.cell)) && this.distance(ally, this.point(trap.cell)) <= DATA.raiders[ally.type].sight + 1)));
+    if (!activeContact && !activeTurret && !MECHANISMS.waitForClue(this,leader)) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
   }
 
   planEscapeRoute(leader) {
@@ -5449,6 +5476,8 @@ class Dungeon {
     if (this.clock < recovery.checkAt) return;
     recovery.checkAt = this.clock+1;
     const signature = [raid.retreat,raid.killed,raid.escaped,raid.stolen,raid.holder,
+      ...(raid.disabledRelays ?? []),
+      ...this.trapStates.map(trap=>trap.cell+":"+(trap.hp ?? 0)+":"+Boolean(trap.disabled)),
       ...Object.values(raid.mechanisms?.doors ?? {}).map(door=>door.hp+":"+door.open),
       ...this.units.map(unit=>[unit.id,unit.hp,unit.tempHp,unit.arcaneWard,this.downed(unit),this.carried(unit)].join("/"))].join(":");
     let progressed = signature !== recovery.signature;
@@ -5478,7 +5507,10 @@ class Dungeon {
     }
     delete raid.stableOnlyAt;
     if (progressed) return;
-    if (stalledFor >= 3 && !recovery.replanned) {
+    const fightingFacility = !raid.retreat && survivors.some(unit => unit.deviceCover?.until > this.clock ||
+      this.trapStates.some(trap => !trap.disabled && this.trapStats(trap.type).turret &&
+        this.sight(unit, this.point(trap.cell)) && this.distance(unit, this.point(trap.cell)) <= DATA.raiders[unit.type].sight + 1));
+    if (stalledFor >= 3 && !recovery.replanned && !fightingFacility) {
       recovery.replanned = true;
       raid.search.planAt = 0;
       if (!raid.retreat) {
@@ -5492,7 +5524,7 @@ class Dungeon {
     }
     const breaching = Object.keys(raid.mechanisms?.breachJobs ?? {}).length>0;
     const resolving = raid.firstAid || raid.holdSince!=null || this.units.some(unit=>this.downed(unit) && unit.deathSaves.nextAt!=null);
-    if (stalledFor < (breaching || resolving ? 36 : 14) || raid.retreat || raid.fearRetreat) return;
+    if (stalledFor < (breaching || resolving || fightingFacility ? 36 : 14) || raid.retreat || raid.fearRetreat) return;
     raid.withdrawn = true;
     if (raid.mechanisms) this.doorSay(survivors[0],"findExit",raid.wave,{count:survivors.length});
     this.retreat("冒险队迟迟无法推进，决定撤回入口。","retreat",survivors[0]);
