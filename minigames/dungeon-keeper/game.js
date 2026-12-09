@@ -119,7 +119,7 @@
   }
 
   function checkpointDay() {
-    if (!activeSlot || dayCheckpoint(dungeon.raidDay)) return;
+    if (!activeSlot) return;
     const recent = (read(modeKey("days")) ?? []).filter(entry => entry.day < dungeon.raidDay).slice(-2);
     const save = makeSave();
     if (dungeon.openingDay && save.state.campaign.stage === "battle") {
@@ -130,9 +130,12 @@
     }
   }
 
-  function rewindDay() {
-    const target = dayCheckpoint();
-    if (!target || !window.confirm(`回到第 ${target.day} 天出征前？其后的进度会从当前自动档撤回。`)) return;
+  function rewindDay(targetDay = dungeon.raidDay - 1) {
+    const target = dayCheckpoint(targetDay);
+    const sameDay = target?.day === dungeon.raidDay;
+    if (!target || !window.confirm(sameDay ?
+        `重新开始第 ${target.day} 天？其后的进度会从当前自动档撤回。` :
+        `回到第 ${target.day} 天出征前？其后的进度会从当前自动档撤回。`)) return;
     const days = read(modeKey("days")) ?? [];
     if (!fileReady(target.save) || !write(modeKey("beforeRewind"),{...makeSave(),days,discoveries}) ||
         !write(modeKey("auto"),target.save)) {
@@ -339,6 +342,8 @@
     if (bill.phase === "ending") {
       setText("ending-title", "结局 · 深渊抵债人");
       setText("ending-text", CAMPAIGN.ending);
+      setText("ending-rewind", "回到上一天");
+      el("ending-rewind").disabled = !dayCheckpoint();
       setText("ending-status", "");
       if (!el("debt-ending").open) el("debt-ending").showModal();
     } else if (bill.phase === "choice") {
@@ -386,8 +391,11 @@
     } else if (scene) {
       if (!anyDialogOpen() || el("story").open) renderStoryLine(scene.lines[scene.line], "继续");
     } else if (state.mainline.defeated && !anyDialogOpen()) {
+      const sameDay = Boolean(dayCheckpoint(dungeon.raidDay));
       setText("ending-title","地牢覆灭");
       setText("ending-text",MAINLINE.defeat.text);
+      setText("ending-rewind", sameDay ? "重新开始这一天" : "回到上一天");
+      el("ending-rewind").disabled = !dayCheckpoint(sameDay ? dungeon.raidDay : dungeon.raidDay - 1);
       setText("ending-status","");
       el("debt-ending").showModal();
     }
@@ -860,7 +868,11 @@
       (dungeon.openingDay && (campaign.stage !== "start" || !dungeon.giftsPlaced()));
     el("bank-open").hidden = !campaign;
     el("start").firstChild.textContent = raid ? "探险进行中 " : tier.boss == null ? "开启探险 " : "开启讨伐 ";
-    for (const id of ["rewind-day","ending-rewind"]) el(id).disabled = !dayCheckpoint();
+    const bossDefeat = Boolean(campaign?.mainline?.defeated);
+    const sameDay = bossDefeat && Boolean(dayCheckpoint(dungeon.raidDay));
+    el("rewind-day").disabled = !dayCheckpoint();
+    setText("ending-rewind", sameDay ? "重新开始这一天" : "回到上一天");
+    el("ending-rewind").disabled = !dayCheckpoint(sameDay ? dungeon.raidDay : dungeon.raidDay - 1);
     const boss = raid?.boss ?? tier.boss;
     if (boss != null) setText("expedition-title",MAINLINE.chapters[boss].name);
     el("pause").disabled = !raid;
@@ -3563,8 +3575,10 @@
     showMenu();
     showSlots();
   };
-  el("rewind-day").onclick = rewindDay;
-  el("ending-rewind").onclick = rewindDay;
+  el("rewind-day").onclick = () => rewindDay();
+  el("ending-rewind").onclick = () => rewindDay(
+    dungeon.campaign?.mainline?.defeated && dayCheckpoint(dungeon.raidDay) ? dungeon.raidDay : dungeon.raidDay - 1
+  );
   el("gazette").addEventListener("close", () => {
     const scene = dungeon.campaign?.mainline.scenes[0];
     if (scene?.news && dungeon.gazette?.headlines.includes(scene.news)) {
