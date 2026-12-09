@@ -3948,6 +3948,34 @@ class Dungeon {
     return true;
   }
 
+  allyCellClaimed(unit, cell, allies = this.livingRaiders()) {
+    return allies.some(ally => ally !== unit && (
+      this.cellAt(ally.x, ally.y) === cell ||
+      ally.step?.cell === cell ||
+      ally.deviceCover?.cover === cell ||
+      this.stateFor(ally).goal === cell
+    ));
+  }
+
+  tryAttachDeviceCover(unit, turretCell) {
+    if (unit.faction !== "raiders" || !this.advancedRaid()) return;
+    const here = this.cellAt(unit.x, unit.y);
+    const allies = this.livingRaiders();
+    if (allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === here)) return;
+    const tiles = this.raid.search?.tiles ?? this.grid;
+    const turretPoint = this.point(turretCell);
+    const freeCover = this.adjacent(here).find(cell =>
+      WORLD.walkable(tiles[cell]) &&
+      !this.projectilePath(turretPoint, this.point(cell)) &&
+      !unit.knownTraps?.includes(cell) &&
+      !this.allyCellClaimed(unit, cell, allies)
+    );
+    if (freeCover == null) return;
+    const exits = this.adjacent(here).filter(adj => WORLD.walkable(tiles[adj])).length;
+    if (exits <= 2 && allies.some(ally => ally !== unit && this.distance(ally, this.point(here)) < 2.2)) return;
+    unit.deviceCover = { type: "turret", cell: turretCell, from: here, cover: freeCover, until: unit.ready + 2 };
+  }
+
   advancedDeviceCover(unit,stats,threats,dt) {
     if (!stats.range || stats.range <= 5 && (!stats.altAttack || unit.ammo === 0) ||
         threats.length > 0 || this.raid.fightingDanger) return false;
@@ -3960,42 +3988,51 @@ class Dungeon {
     const allies = this.livingRaiders();
     if (this.clock >= (unit.ready ?? 0)) {
       if (this.facilityWeapon(unit,stats,point,false)) return false;
-      const fromBlocked = here !== focus.from &&
-        allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === focus.from);
+      const fromBlocked = here !== focus.from && this.allyCellClaimed(unit, focus.from, allies);
       if (fromBlocked || !this.advancedSafeRoute(unit,focus.from) || this.distance(unit,this.point(focus.from)) > 4) {
+        let altFrom = null;
         const tiles = this.raid.search.tiles;
         for (const entry of this.reachableCells(here, null, tiles, unit)) {
           if (entry.cost > 16) break;
           const { cell } = entry;
           if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
-          if (cell !== here && allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) continue;
+          if (cell !== here && this.allyCellClaimed(unit, cell, allies)) continue;
           if (this.facilityWeapon(unit, stats, point, false, this.point(cell))) {
-            focus.from = cell;
+            altFrom = cell;
             break;
           }
         }
+        if (altFrom != null) focus.from = altFrom;
+        else if (fromBlocked) {
+          delete unit.deviceCover;
+          return false;
+        }
       }
       const step = here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
-        Boolean(this.advancedSafeRoute(unit,focus.from)) && this.walk(unit,focus.from,dt);
+        Boolean(this.advancedSafeRoute(unit,focus.from)) && !this.allyCellClaimed(unit, focus.from, allies) &&
+        this.walk(unit,focus.from,dt);
       if (!step) delete unit.deviceCover;
       return step;
     }
     if (!this.projectilePath(point,unit)) {
+      if (allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === here)) {
+        delete unit.deviceCover;
+        return false;
+      }
       unit.step = null;
       return true;
     }
     const covers = this.adjacent(here).filter(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
       !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
-      !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
-    const cover = (focus.cover != null && covers.includes(focus.cover) ? focus.cover : null) ??
-      covers.find(cell => !allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) ??
-      covers[0];
+      !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2) &&
+      !this.allyCellClaimed(unit, cell, allies));
+    const cover = (focus.cover != null && covers.includes(focus.cover) ? focus.cover : null) ?? covers[0] ?? null;
     if (cover != null) {
       focus.cover = cover;
       return this.walk(unit,cover,dt);
     }
-    unit.step = null;
-    return true;
+    delete unit.deviceCover;
+    return false;
   }
 
   noticeTraps(unit, stats) {
@@ -4071,16 +4108,47 @@ class Dungeon {
     ].filter(spotted).sort((a, b) => (a.kind === "turret" ? 0 : 1) - (b.kind === "turret" ? 0 : 1) ||
       this.distance(unit, a) - this.distance(unit, b));
     if (!facilities.length) return false;
+    const tiles = this.raid.search.tiles;
+    const here = this.cellAt(unit.x, unit.y);
+    const sharingTile = allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === here);
+    const exitsHere = this.adjacent(here).filter(adj => WORLD.walkable(tiles[adj])).length;
+    const allySpreadPoint = (ally) => {
+      const goal = this.stateFor(ally).goal;
+      return goal != null ? this.point(goal) : ally;
+    };
+    const facilityCellScore = (cell, cost, target, isRanged, allyPoints) => {
+      const point = this.point(cell);
+      const coverWait = allies.some(ally => ally !== unit && ally.deviceCover?.from === cell) ? 2 : 0;
+      const closePenalty = isRanged && this.distance(point, target) < 1.5 ? 1.5 : 0;
+      let spreadPenalty = 0;
+      let chokePenalty = 0;
+      if (isRanged) {
+        const exits = this.adjacent(cell).filter(adj => WORLD.walkable(tiles[adj])).length;
+        chokePenalty = exits <= 1 ? 7 : exits === 2 ? 4 : 0;
+        for (const allyPos of allyPoints) {
+          const dist = this.distance(point, allyPos);
+          if (dist < 1.15) spreadPenalty += 8;
+          else if (dist < 1.8) spreadPenalty += 3.5;
+          else if (dist < 2.2) spreadPenalty += 0.8;
+        }
+      }
+      return (isRanged ? cost * 0.25 : cost) + coverWait + closePenalty + spreadPenalty + chokePenalty;
+    };
+    const allyPoints = allies.filter(ally => ally !== unit).map(allySpreadPoint);
     const holding = facilities.find(target =>
       this.sight(unit, target) && this.distance(unit, target) <= stats.sight &&
       this.facilityWeapon(unit, stats, target, target.kind === "turret"));
-    if (holding) {
+    const holdingWeapon = holding ? this.facilityWeapon(unit, stats, holding, holding.kind === "turret") : null;
+    const holdingRanged = Boolean(holdingWeapon && (holdingWeapon.ranged ?? holdingWeapon.range > 5));
+    const crowdedRanged = holdingRanged && allyPoints.some(pos => this.distance(unit, pos) < 1.35);
+    const doorwayChoke = holdingRanged && exitsHere <= 2 &&
+      allies.some(ally => ally !== unit && (this.distance(unit, ally) < 2.4 || this.distance(this.point(here), allySpreadPoint(ally)) < 2.4));
+    if (holding && !sharingTile && !crowdedRanged && !doorwayChoke) {
       unit.step = null;
       unit.facing = Math.atan2(holding.y - unit.y, holding.x - unit.x);
       return true;
     }
-    const tiles = this.raid.search.tiles;
-    const here = this.cellAt(unit.x, unit.y);
+    const holdingScore = holding ? facilityCellScore(here, 0, holding, holdingRanged, allyPoints) : Infinity;
     const reachable = this.reachableCells(here, null, tiles, unit);
     for (const target of facilities) {
       let best = null;
@@ -4089,20 +4157,26 @@ class Dungeon {
         if (entry.cost > 36) break;
         const { cell, cost } = entry;
         if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
-        if (cell !== here && allies.some(ally => ally !== unit && this.cellAt(ally.x, ally.y) === cell)) continue;
+        if ((cell !== here || sharingTile) && this.allyCellClaimed(unit, cell, allies)) continue;
         const point = this.point(cell);
         const weapon = this.facilityWeapon(unit, stats, target, target.kind === "turret", point);
         if (!weapon) continue;
         const isRanged = weapon.ranged ?? weapon.range > 5;
-        const coverWait = allies.some(ally => ally !== unit && ally.deviceCover?.from === cell) ? 2 : 0;
-        const closePenalty = isRanged && this.distance(point, target) < 1.5 ? 1.5 : 0;
-        const score = cost + coverWait + closePenalty;
+        const score = facilityCellScore(cell, cost, target, isRanged, allyPoints);
         if (score < bestScore) {
           bestScore = score;
           best = cell;
         }
       }
-      if (best != null && (best !== here || this.distance(unit, this.point(best)) > 0.02)) return this.walk(unit, best, dt);
+      if (best != null && (!holding || sharingTile || bestScore + 1.0 < holdingScore) &&
+          (best !== here || this.distance(unit, this.point(best)) > 0.02)) {
+        return this.walk(unit, best, dt);
+      }
+    }
+    if (holding) {
+      unit.step = null;
+      unit.facing = Math.atan2(holding.y - unit.y, holding.x - unit.x);
+      return true;
     }
     return false;
   }
@@ -4130,7 +4204,7 @@ class Dungeon {
     if (advanced) {
       const turret = this.trapStates.find(trap => !trap.disabled && this.trapStats(trap.type).turret &&
         this.projectilePath(this.point(trap.cell), unit));
-      if (turret) unit.deviceCover = {type:"turret",cell:turret.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
+      if (turret) this.tryAttachDeviceCover(unit, turret.cell);
     }
     return true;
   }
@@ -4800,7 +4874,7 @@ class Dungeon {
     unit.ready ??= this.clock;
     if (!this.attackTurn(unit, entry.target, entry.weapon)) return false;
     if (this.advancedRaid() && entry.weapon.range > 5) {
-      unit.deviceCover = {type:"turret",cell:entry.target.cell,from:this.cellAt(unit.x,unit.y),until:unit.ready+2};
+      this.tryAttachDeviceCover(unit, entry.target.cell);
     }
     return true;
   }
