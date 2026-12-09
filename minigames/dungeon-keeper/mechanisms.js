@@ -389,12 +389,23 @@ const MECHANISMS = (() => {
     return d.clock-state.clueSince<2.4;
   }
 
+  function isHolding(d,unit) {
+    const state=r(d);
+    if (!state || !unit) return false;
+    return Boolean(state.tasks[unit.id] ||
+      Object.values(state.signals).some(signal=>signal.holder===unit.id));
+  }
+
   function stagingGoal(d,unit) {
     const state=r(d);
     if (!state) return null;
     const here=d.cellAt(unit.x,unit.y), tiles=d.raid.search.tiles;
     const petTasks=d.activeRaiders().map(ally=>ally.familiar?.job).filter(job=>job?.kind==="lever");
-    for (const task of [...Object.values(state.tasks),...petTasks]) {
+    const activeTasks=Object.entries(state.tasks).filter(([id,task])=>{
+      const actor=d.units.find(entry=>entry.id===Number(id));
+      return actor && able(d,actor) && !state.signals[task.cell]?.disabled;
+    }).map(([,task])=>task);
+    for (const task of [...activeTasks,...petTasks]) {
       if (task.until<=d.clock || isOpen(d,task.gate)) continue;
       const side=d.adjacent(task.gate).find(c=>d.route(here,c,null,tiles,unit));
       if (side!=null) return side;
@@ -777,7 +788,11 @@ const MECHANISMS = (() => {
       const hit=unit.lastHurtAt>=(hold[1].heldAt ?? d.clock);
       const anyFreePartner=others.some(other=>!Object.values(state.signals).some(signal=>signal.holder===other.id));
       const allLost=!others.length && !d.pending.length && !d.units.some(ally=>d.downed(ally)) && d.raid.killed>0;
-      if (hit || threatened || latched || !others.length || !anyFreePartner ||
+      const staleHold=hold[1].heldAt!=null && d.clock-hold[1].heldAt>=10 &&
+        !controlled.some(rule=>rule.action==="open" && isOpen(d,rule.to)) &&
+        !Object.keys(state.tasks).length && !others.some(ally=>ally.familiar?.job?.kind==="lever") &&
+        !d.units.some(ally=>d.downed(ally));
+      if (hit || threatened || latched || !others.length || !anyFreePartner || staleHold ||
           !holdsPassage(Number(hold[0])) || d.raid.retreat && free(Number(hold[0]))) {
         if (allLost && d.raid.boss==null) {
           delete hold[1].holder;
@@ -831,7 +846,8 @@ const MECHANISMS = (() => {
       unit.step=null;
       return true;
     }
-    if (state.tasks[unit.id] && (threatened || d.raid.retreat && free(task.cell) || task.until<=d.clock && !isOpen(d,task.gate))) {
+    if (state.tasks[unit.id] && (threatened || isOpen(d,task.gate) || state.signals[task.cell]?.disabled ||
+        d.raid.retreat && free(task.cell) || task.until<=d.clock)) {
       delete state.tasks[unit.id];
     } else if (state.tasks[unit.id]) {
       if (!others.length && !d.pending.length && !d.units.some(ally=>d.downed(ally)) &&
@@ -854,8 +870,10 @@ const MECHANISMS = (() => {
         if (here!==task.cell) d.walk(unit,task.cell,dt);
         return true;
       }
-      if (state.signals[task.cell]?.on || operate(d,unit,task.cell)) delete state.tasks[unit.id];
-      else if (d.distance(unit,d.point(task.cell))>1.09) d.walk(unit,task.cell,dt);
+      if (state.signals[task.cell]?.disabled || state.signals[task.cell]?.on || operate(d,unit,task.cell)) {
+        delete state.tasks[unit.id];
+      } else if (d.distance(unit,d.point(task.cell))>1.09) d.walk(unit,task.cell,dt);
+      else if (task.until-d.clock<6 && !d.sight(unit,d.point(task.cell),true)) delete state.tasks[unit.id];
       return true;
     }
     if (threatened) return false;
@@ -907,7 +925,7 @@ const MECHANISMS = (() => {
           const helper=party.filter(ally=>!state.tasks[ally.id] && path(ally,rule.from)).sort((a,b)=>
             Number(a===leader)-Number(b===leader) || d.distance(a,d.point(rule.from))-d.distance(b,d.point(rule.from)))[0];
           if (helper) {
-            state.tasks[helper.id]={cell:rule.from,gate,type,until:d.clock+30};
+            state.tasks[helper.id]={cell:rule.from,gate,type,until:d.clock+15};
             if (!and) break;
           }
         }
@@ -999,6 +1017,6 @@ const MECHANISMS = (() => {
 
   return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,doorActivity,
     available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
-    enabled,attackTarget,damageDoor,resolveDoorCell,canKnock,applyKnock,mainPartyAction,waitForClue,stagingGoal,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
+    enabled,attackTarget,damageDoor,resolveDoorCell,canKnock,applyKnock,mainPartyAction,waitForClue,stagingGoal,isHolding,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
     retreatAction,escapeBreachStatus};
 })();

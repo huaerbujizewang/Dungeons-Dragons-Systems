@@ -3564,9 +3564,11 @@ class Dungeon {
     const active = raiders.filter(unit=>this.advancedAvailable(unit));
     const {scout,order} = this.advancedOrder(active,unit=>this.advancedProfile(unit));
     const ai = this.advancedState();
-    ai.scout = scout?.id ?? null;
-    ai.formation = order.map(unit=>unit.id);
-    return order[0];
+    const free = order.filter(unit=>!MECHANISMS.isHolding(this,unit));
+    const ordered = free.length ? [...free,...order.filter(unit=>!free.includes(unit))] : order;
+    ai.scout = (free.includes(scout) ? scout : free[0] ?? scout)?.id ?? null;
+    ai.formation = ordered.map(unit=>unit.id);
+    return ordered[0];
   }
 
   advancedReveal(unit, trap, exposed = false) {
@@ -5300,6 +5302,9 @@ class Dungeon {
     this.mergeStrandedRaiders();
     const raiders = this.activeRaiders();
     const leader = (this.advancedRaid() ? this.advancedFormation(raiders) : null) ??
+      raiders.find(unit => !unit.fleeing && !SPELL_RUNTIME.incapacitated(this,unit) &&
+      !(unit.restrainedUntil > this.clock) && !SPELL_RUNTIME.restraint(this,unit) &&
+      !MECHANISMS.isHolding(this,unit)) ??
       raiders.find(unit => !unit.fleeing && !SPELL_RUNTIME.incapacitated(this,unit) &&
       !(unit.restrainedUntil > this.clock) && !SPELL_RUNTIME.restraint(this,unit)) ??
       raiders.find(unit => !unit.fleeing);
