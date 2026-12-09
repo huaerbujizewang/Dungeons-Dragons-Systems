@@ -76,6 +76,26 @@ const BOSS_COMBAT = (() => {
     return false;
   }
 
+  function bestAim(d,unit,profile,threats) {
+    const enemies = threats.map(({enemy}) => enemy);
+    const area = profile.area ?? (profile.zone && profile.radius && !profile.follows ?
+      {shape:profile.shape ?? "radius",size:profile.shape === "cube" ? profile.radius*2 : profile.radius} :
+      profile.effect === "thorns" ? {shape:"radius",size:20} : null);
+    if (!area) return {point:threats[0].enemy,target:threats[0].enemy,count:1};
+    const tiles = d.raid?.search?.tiles ?? d.tiles;
+    const candidates = threats.flatMap(({enemy}) => [enemy, ...d.adjacent(d.cellAt(enemy.x,enemy.y))
+      .filter(cell => WORLD.walkable(tiles[cell])).map(cell => d.point(cell))]);
+    let best = null;
+    for (const point of candidates) {
+      const affected = SPELL_RUNTIME.areaTargets(d,unit,point,profile);
+      if (affected.some(ally => ally.faction === unit.faction)) continue;
+      const count = affected.filter(enemy => enemy.faction !== unit.faction).length;
+      if (!count) continue;
+      if (!best || count > best.count) best = {point,target:enemies[0],count};
+    }
+    return best;
+  }
+
   function act(d,unit,stats,threats) {
     if (!d.canFight(unit)) return false;
     if (unit.secondWind > 0 && unit.hp*2 <= unit.maxHp && !(unit.bonusUntil > d.clock)) {
@@ -94,7 +114,21 @@ const BOSS_COMBAT = (() => {
       if (unit.wolfUntil > d.clock) return false;
     }
     if (heal(d,unit,stats)) return true;
-    if (!threats.length || !available(d,unit)) return false;
+    if (!threats.length) return false;
+    const prepared = stats.prepared ?? [];
+    if (prepared.includes("armor-of-agathys") && !(unit.tempHp > 0) &&
+        !(unit.bonusUntil > d.clock) && !(unit.slotUntil > d.clock) &&
+        threats.some(({distance}) => distance <= 6) && cast(d,unit,"armor-of-agathys")) return true;
+    if (prepared.includes("misty-step") && (stats.offense?.length || stats.spell) &&
+        !(unit.bonusUntil > d.clock) && !(unit.slotUntil > d.clock) &&
+        threats.some(({distance}) => distance <= 1.25)) {
+      const escape = d.combatPosition(unit,stats,threats[0].enemy,threats,"back");
+      if (Number.isInteger(escape) && cast(d,unit,"misty-step",{point:d.point(escape)})) return true;
+    }
+    if (prepared.includes("shield-of-faith") && !unit.concentration && !stats.glory && !stats.life &&
+        !(unit.bonusUntil > d.clock) && !(unit.slotUntil > d.clock) &&
+        cast(d,unit,"shield-of-faith",{target:unit})) return true;
+    if (!available(d,unit)) return false;
     const target = threats[0].enemy;
     const allies = d.livingRaiders().filter(ally=>inReach(d,unit,ally,30));
     if (stats.battleMaster && unit.superiority>0) {
@@ -142,18 +176,24 @@ const BOSS_COMBAT = (() => {
       return true;
     }
     for (const id of stats.offense ?? (stats.life ? ["guiding-bolt"] : [])) {
-      if ((id === "web" || id === "spike-growth" || id === "spirit-guardians") && unit.concentration) continue;
+      if ((id === "web" || id === "spike-growth" || id === "spirit-guardians" ||
+          SPELLS.get(id)?.concentration) && unit.concentration) continue;
       if (id === "spirit-guardians" && threats[0].distance > 3) continue;
       if (id === "animal-friendship" && !DATA.monsters[target.type]?.role?.includes("野兽")) continue;
       const profile = SPELL_EFFECTS[id];
       if (!profile) continue;
-      const affected = SPELL_RUNTIME.areaTargets(d,unit,target,profile);
-      const alliesInArea = affected.filter(ally=>ally.faction === unit.faction);
-      if (alliesInArea.length || (id === "fireball" && affected.length<2)) continue;
-      if (cast(d,unit,id,{point:id==="spirit-guardians" ? unit : target,target})) {
-        if (id === "spirit-guardians") d.bossCue(unit.type,"special");
-        return true;
+      if (id === "spirit-guardians") {
+        const affected = SPELL_RUNTIME.areaTargets(d,unit,unit,profile);
+        if (affected.some(ally=>ally.faction === unit.faction)) continue;
+        if (cast(d,unit,id,{point:unit,target})) {
+          d.bossCue(unit.type,"special");
+          return true;
+        }
+        continue;
       }
+      const aim = bestAim(d,unit,profile,threats);
+      if (!aim || (id === "fireball" && aim.count < 2 && threats.length >= 2)) continue;
+      if (cast(d,unit,id,{point:aim.point,target:aim.target})) return true;
     }
     return false;
   }

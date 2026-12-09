@@ -317,6 +317,7 @@ const SPELL_RUNTIME = (() => {
     unit.spellEffects.push(entry);
     if (incapacitated(d,unit)) endConcentration(unit);
     if (status === "prone") unit.proneUntil = Math.max(unit.proneUntil ?? 0, entry.until);
+    if (profile.alsoProne) unit.proneUntil = Math.max(unit.proneUntil ?? 0, d.clock + DATA.round);
     if (status === "revealed") delete unit.hidden;
     if (status === "poisonProtection") {
       delete unit.poisonUntil;

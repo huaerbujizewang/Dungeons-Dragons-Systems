@@ -1536,7 +1536,10 @@ class Dungeon {
     }
     if (damage > 0) {
       SPELL_RUNTIME.endSleep(this,unit);
-      if (unit.faction === "raiders") unit.lastHurtAt = this.clock;
+      if (unit.faction === "raiders") {
+        unit.lastHurtAt = this.clock;
+        if (attacker?.faction === "monsters") this.reportRaiderFight(unit,attacker);
+      }
     }
     const absorbed = Math.min(unit.tempHp ?? 0, damage);
     if (absorbed) unit.tempHp -= absorbed;
@@ -1789,7 +1792,8 @@ class Dungeon {
     }
     if (this.advancedRaid() && !this.pending.length && raiders.length <= this.raid.size / 2 &&
         raiders.every(unit => !this.advancedHealing(unit) && unit.hp * 2 <= unit.maxHp) &&
-        this.advancedSafeRoute(witness,DATA.entrance)) {
+        (this.advancedSafeRoute(witness,DATA.entrance) ||
+          this.route(this.cellAt(witness.x,witness.y),DATA.entrance,null,this.raid.search.tiles,witness) !== null)) {
       this.retreat("冒险队减员且治疗耗尽，沿已探明的安全路线撤离。");
       this.raid.fearRetreat = true;
       return;
@@ -1933,9 +1937,7 @@ class Dungeon {
       const enemies = this.units.filter(other => other.hp > 0 && other.faction !== unit.faction);
       const occupied = new Set(enemies.flatMap(other => this.footprint(this.cellAt(other.x,other.y),
         this.unitSpan(DATA.groups[other.faction][other.type]))));
-      const advanced = unit.faction === "raiders" && this.advancedRaid();
-      const avoided = advanced ? [] :
-        unit.knownTraps?.filter(cell => this.trapStates.some(trap => trap.cell === cell && !trap.disabled)) ?? [];
+      const avoided = unit.knownTraps?.filter(cell => this.trapStates.some(trap => trap.cell === cell && !trap.disabled)) ?? [];
       const careful = avoided.length ? this.route(here, target, new Set([...occupied, ...avoided]), tiles, unit) : null;
       if (unit.type === "ranger" && careful && !this.raid.spoken?.rangerDetour) {
         const direct = this.route(here, target, occupied, tiles, unit);
@@ -1984,10 +1986,9 @@ class Dungeon {
           }
           return true;
         }
-        if ((advanced && !this.advancedCrossing(unit,landing,target)) ||
+        if ((unit.faction === "raiders" && this.advancedRaid() && !this.advancedCrossing(unit,landing,target)) ||
             !MECHANISMS.cross(this,unit,next) || !this.opportunityAttacks(unit,landing)) return false;
         Object.assign(unit, landing, { step: null });
-        if (advanced) this.advancedRushArrival(unit);
         return true;
       }
       const smoothingTiles = tilesToAvoid.size ? tiles.map((value, cell) => tilesToAvoid.has(cell) ? 0 : value) : tiles;
@@ -2102,7 +2103,6 @@ class Dungeon {
     motion.angle = angle;
     motion.speed = travel / dt;
     Object.assign(unit, trial, { facing: angle });
-    if (raider && this.advancedRaid()) this.advancedRushArrival(unit);
     const crossed = this.cellAt(unit.x, unit.y);
     if (thorns && crossed !== fromCell) {
       const source = this.units.find(caster => caster.id === thorns.source);
@@ -3305,7 +3305,7 @@ class Dungeon {
         unit.spellSlots?.some(count=>count>0));
   }
 
-  advancedOrder(active, profile, contact = false) {
+  advancedOrder(active, profile) {
     const stats = new Map(active.map(unit=>[unit,profile(unit)]));
     const scout = active.slice().sort((a,b)=>this.advancedPassive(stats.get(b)) - this.advancedPassive(stats.get(a)))[0];
     const handler = active.filter(unit=>unit !== scout).sort((a,b)=>
@@ -3313,14 +3313,12 @@ class Dungeon {
     const shields = active.filter(unit=>stats.get(unit).shield).sort((a,b)=>stats.get(b).ac - stats.get(a).ac);
     const caster = unit => Number(Boolean(stats.get(unit).prepared?.length || stats.get(unit).heal || stats.get(unit).spell));
     const rest = active.slice().sort((a,b)=>caster(b)-caster(a));
-    return {scout,order:[...new Set([contact && shields[0],scout,handler,...shields,...rest].filter(Boolean))]};
+    return {scout,order:[...new Set([scout,handler,...shields,...rest].filter(Boolean))]};
   }
 
   advancedFormation(raiders) {
     const active = raiders.filter(unit=>this.advancedAvailable(unit));
-    const contact = [...this.contacts.values()].some(entry=>entry.until > this.clock &&
-      this.units.some(unit=>unit.id === entry.id && unit.hp > 0));
-    const {scout,order} = this.advancedOrder(active,unit=>this.advancedProfile(unit),contact);
+    const {scout,order} = this.advancedOrder(active,unit=>this.advancedProfile(unit));
     const ai = this.advancedState();
     ai.scout = scout?.id ?? null;
     ai.formation = order.map(unit=>unit.id);
@@ -3387,6 +3385,31 @@ class Dungeon {
     return this.route(this.cellAt(unit.x,unit.y),target,blocked,this.raid.search.tiles,unit);
   }
 
+  advancedDisarmTrap(unit,trap) {
+    const info = this.trapStats(trap.type);
+    if (info.turret || trap.type === "needle" || trap.disabled || trap.disarmTried?.includes(unit.id)) return false;
+    (trap.disarmTried ??= []).push(unit.id);
+    unit.ready = Math.max(unit.ready ?? 0,this.clock) + DATA.round;
+    if (this.advancedCheck(unit,"tools") < (info.dc ?? 12)) {
+      this.speak(unit,"rogueFailed",{key:"failedDisarm."+trap.cell,priority:3});
+      return false;
+    }
+    trap.disabled = true;
+    BATTLE_ANALYSIS.active(this).disarmed++;
+    this.combatText(unit,"拆除机关","#abe5aa");
+    this.writeLog(`${DATA.raiders[unit.type].name}拆除了${info.name}，本轮失效。`);
+    this.speak(unit,DATA.raiders[unit.type].lines?.disarm ? "disarm" : "rogueDisarm",
+      {key:"disarm."+trap.cell,priority:4});
+    return true;
+  }
+
+  advancedInEmergency(unit,stats) {
+    return Boolean(this.raid.retreat || unit.fleeing || this.raiderReinforcement(unit) ||
+      this.visibleEnemies(unit,stats).length ||
+      [...this.contacts.values()].some(entry=>entry.until > this.clock &&
+        this.units.some(enemy=>enemy.id === entry.id && enemy.hp > 0)));
+  }
+
   advancedCrossing(unit,point,goal) {
     const here = this.cellAt(unit.x,unit.y);
     const next = this.cellAt(point.x,point.y);
@@ -3400,83 +3423,38 @@ class Dungeon {
       unit.knownTraps?.includes(next) && this.distance(unit,this.point(next)) > .54 &&
       this.distance(point,this.point(next)) <= .54);
     if (!trap) return true;
-    if (!this.raid.retreat && !unit.fleeing && trap.type !== "needle" && trap.ready <= this.clock &&
-        breakableTraps.has(trap.type) && MECHANISMS.enabled(this,trap.cell)) {
-      const ai = this.advancedState();
-      const decision = ai.attempts[next] ??= {};
-      if (!ai.rush && !decision.rallied) {
-        const party = this.activeRaiders().filter(ally=>this.advancedAvailable(ally) &&
-          this.distance(ally,point)<=5 && (ally===unit || this.advancedSafeRoute(ally,here,next) &&
-          this.route(this.cellAt(ally.x,ally.y),here,new Set([next]),this.raid.search.tiles,ally)) &&
-          !this.visibleEnemies(ally,this.advancedProfile(ally)).some(entry=>entry.distance<=1.65));
-        const health = ally=>ally.hp+(ally.tempHp ?? 0);
-        const lead = party.sort((a,b)=>health(b)-health(a) || this.distance(a,point)-this.distance(b,point))[0];
-        const route = goal==null ? null : this.route(here,goal,null,this.raid.search.tiles,unit);
-        const index = route?.indexOf(next) ?? -1;
-        if (lead && party.length>1) {
-          ai.rush = {cell:next,lead:lead.id,team:party.map(ally=>ally.id),until:this.clock+4,
-            coverUntil:this.clock+.6,exit:index>=0 ? route[index+1] ?? next : next,done:[]};
-        }
-        decision.rallied = true;
+    const stats = this.advancedProfile(unit);
+    const emergency = this.advancedInEmergency(unit,stats);
+    if (!emergency && trap.type !== "needle" && trap.ready <= this.clock && MECHANISMS.enabled(this,trap.cell)) {
+      const info = this.trapStats(trap.type);
+      const spot = this.point(next);
+      if (!info.turret && MECHANISMS.familiarTrap(this,trap)) return false;
+      if (!info.turret && this.advancedSkill(stats,"tools").rank > 0 &&
+          !trap.disarmTried?.includes(unit.id) && !(unit.ready > this.clock) && !unit.combo) {
+        if (this.advancedDisarmTrap(unit,trap)) return true;
       }
-      const rush = ai.rush;
-      const lead = rush && this.units.find(ally=>ally.id===rush.lead);
-      if (rush?.cell===next && !rush.follow && rush.until>this.clock &&
-          lead && this.advancedAvailable(lead) && unit!==lead && rush.team.includes(unit.id)) return false;
+      const disarmer = !info.turret && this.activeRaiders().find(ally=>ally !== unit && this.advancedAvailable(ally) &&
+        this.advancedSkill(this.advancedProfile(ally),"tools").rank > 0 && !trap.disarmTried?.includes(ally.id) &&
+        !(ally.ready > this.clock) && !ally.combo && this.distance(ally,spot) <= 2.6 && this.sight(ally,spot,true));
+      if (disarmer && (trap.disarmWaitUntil ??= this.clock + 1.8) > this.clock) return false;
     }
     this.advancedBreakTrap(unit,trap);
     return true;
   }
 
-  advancedRushArrival(unit) {
-    const rush = this.raid.advanced?.rush;
-    if (!rush || rush.follow || rush.lead!==unit.id ||
-        this.distance(unit,this.point(rush.cell))>.54) return;
-    rush.follow=true;
-    rush.arrivedAt=this.clock;
-    rush.until=this.clock+3;
-  }
-
-  advancedRushAction(unit,threats,dt) {
-    const ai=this.raid.advanced;
-    const rush=ai?.rush;
-    if (!rush) return false;
-    const lead=this.units.find(ally=>ally.id===rush.lead);
-    if (rush.until<=this.clock || (!rush.follow && (!lead || !this.advancedAvailable(lead)))) {
-      delete ai.rush;
-      return false;
+  advancedTrapDisarmStep(unit,stats,threats,dt) {
+    if (threats.length || this.raid.retreat || this.raid.fightingDanger ||
+        this.advancedSkill(stats,"tools").rank <= 0 || (unit.ready ?? 0) > this.clock || unit.combo) return false;
+    const trap = this.trapStates.find(entry=>!entry.disabled && entry.type !== "needle" && entry.ready <= this.clock &&
+      !this.trapStats(entry.type).turret && MECHANISMS.enabled(this,entry.cell) &&
+      unit.knownTraps?.includes(entry.cell) && !entry.disarmTried?.includes(unit.id) &&
+      this.distance(unit,this.point(entry.cell)) <= 2.6 && this.sight(unit,this.point(entry.cell),true));
+    if (!trap) return false;
+    if (this.distance(unit,this.point(trap.cell)) <= 1.25) {
+      this.advancedDisarmTrap(unit,trap);
+      return true;
     }
-    if (!rush.team.includes(unit.id) || rush.done.includes(unit.id) || !this.advancedAvailable(unit) ||
-        threats.some(entry=>entry.distance<=1.65)) return false;
-    // The trap resolves at the end of the simulation step.
-    if (rush.follow && this.clock<=rush.arrivedAt) return true;
-    if (!rush.follow) {
-      const trap=this.trapStates.find(entry=>entry.cell===rush.cell);
-      const point=this.point(rush.cell);
-      const radius=trap && !["net","pit"].includes(trap.type) ? this.trapStats(trap.type).radius : 0;
-      const exposed=ally=>this.advancedAvailable(ally) && this.distance(ally,point)<=radius && this.sight(point,ally);
-      if (unit!==lead) {
-        if (exposed(unit)) {
-          const here=this.cellAt(unit.x,unit.y);
-          const cover=this.adjacent(here).filter(cell=>cell!==rush.cell && this.advancedSafeRoute(unit,cell))
-            .sort((a,b)=>this.distance(this.point(b),point)-this.distance(this.point(a),point))
-            .find(cell=>this.distance(this.point(cell),point)>this.distance(unit,point)+.1);
-          if (cover!=null && this.walk(unit,cover,dt)) return true;
-        }
-        unit.step=null;
-        return true;
-      }
-      if (this.clock<rush.coverUntil &&
-          this.activeRaiders().some(ally=>ally!==unit && rush.team.includes(ally.id) && exposed(ally))) return true;
-    }
-    const goal=rush.follow ? rush.exit : rush.cell;
-    if (rush.follow && this.distance(unit,this.point(goal))<=.5) {
-      rush.done.push(unit.id);
-      if (rush.done.length===rush.team.length) delete ai.rush;
-      return false;
-    }
-    if (rush.follow) unit.trapHurryUntil=this.clock+dt;
-    return this.walk(unit,goal,dt);
+    return this.walk(unit,trap.cell,dt);
   }
 
   advancedBreakTrap(unit,trap) {
@@ -3552,9 +3530,11 @@ class Dungeon {
       const cover = this.combatPosition(unit,stats,danger.enemy,threats,"engage");
       if (Number.isInteger(cover) && this.walk(unit,cover,dt)) return true;
     }
-    if (unit.layPool > 0 && this.distance(unit,patient)>1.06 && !threats.some(entry=>entry.distance<=1.06) &&
-        this.advancedSafeRoute(unit,this.cellAt(patient.x,patient.y))) {
-      return this.walk(unit,this.cellAt(patient.x,patient.y),dt);
+    if (unit.layPool > 0 && this.distance(unit,patient)>1.06 && this.distance(unit,patient)<=4 &&
+        !threats.some(entry=>entry.distance<=1.25) &&
+        this.advancedSafeRoute(unit,this.cellAt(patient.x,patient.y)) &&
+        this.walk(unit,this.cellAt(patient.x,patient.y),dt)) {
+      return true;
     }
     return false;
   }
@@ -3564,8 +3544,28 @@ class Dungeon {
     const index = ids.indexOf(unit.id);
     const ahead = this.units.find(ally=>ally.id === ids[index-1] && ally.hp > 0) ?? leader;
     const stats = this.advancedProfile(unit);
-    const spacing = index === 1 ? 1.08 : stats.spell || stats.heal || stats.range > 5 ? 1.75 : 1.25;
-    if (this.distance(unit,ahead) > spacing || !this.sight(unit,ahead)) {
+    const spacing = index === 1 ? 1.15 : stats.spell || stats.heal || stats.range > 5 ? 1.85 : 1.35;
+    if (!this.advancedInEmergency(unit,stats)) {
+      const hazard = this.trapStates.find(trap=>{
+        if (trap.disabled || trap.type === "needle" || trap.ready > this.clock || !unit.knownTraps?.includes(trap.cell)) return false;
+        const info = this.trapStats(trap.type);
+        if (info.turret || !MECHANISMS.enabled(this,trap.cell)) return false;
+        const radius = info.radius ?? 0.65;
+        const spot = this.point(trap.cell);
+        const leadDist = this.distance(leader,spot);
+        const selfDist = this.distance(unit,spot);
+        const familiarBusy = this.activeRaiders().some(ally=>ally.familiar?.hp > 0 && ally.familiar.job?.kind === "trap" &&
+          ally.familiar.job.cell === trap.cell);
+        return (familiarBusy || leadDist <= Math.max(1.1,radius + 0.1)) &&
+          selfDist > radius + 0.15 && selfDist <= radius + 1.4 && this.sight(unit,spot);
+      });
+      if (hazard) {
+        unit.step = null;
+        return true;
+      }
+    }
+    if (this.distance(unit,ahead) > spacing || this.distance(unit,leader) > spacing * Math.max(1.5,index) ||
+        !this.sight(unit,ahead)) {
       return this.walk(unit,this.cellAt(ahead.x,ahead.y),dt);
     }
     unit.step = null;
@@ -3584,11 +3584,14 @@ class Dungeon {
         if (this.castSpell("dispel-magic",{caster:unit,slot:dispelSlot+1,event:{zone}}).ok) return true;
       }
     }
-    const patients = this.units.filter(ally=>ally.faction === "raiders" && this.downed(ally) &&
+    const patients = this.units.filter(ally=>ally.faction === "raiders" &&
+      (this.downed(ally) || ally.hp > 0 && ally.hp*2 <= ally.maxHp && !threats.some(entry=>entry.distance<=1.25)) &&
       this.sight(unit,ally)).sort((a,b)=>this.advancedHealOrder(a,b));
     for (const target of patients) {
       for (const id of prepared.filter(id=>SPELL_EFFECTS[id]?.effect === "heal")) {
-        const slot = this.lowestSpellSlot(unit,SPELLS.get(id).level);
+        const spell = SPELLS.get(id);
+        if (!this.downed(target) && target.hp*3 > target.maxHp && spell?.castingTime !== "附赠动作") continue;
+        const slot = this.lowestSpellSlot(unit,spell.level);
         if (slot && this.castSpell(id,{caster:unit,target,point:target,slot}).ok) {
           this.syncHealSlots(unit);
           return true;
@@ -3645,7 +3648,8 @@ class Dungeon {
   }
 
   advancedClearExit(unit,point,profile) {
-    const path = this.advancedSafeRoute(unit,DATA.entrance);
+    const path = this.advancedSafeRoute(unit,DATA.entrance) ??
+      this.route(this.cellAt(unit.x,unit.y),DATA.entrance,null,this.raid.search.tiles,unit);
     const radius = (profile.radius ?? (profile.effect === "thorns" ? 20 : 0)) / DATA.feetPerTile;
     if (!path || !radius) return false;
     return !path.some(cell=>{
@@ -3681,16 +3685,19 @@ class Dungeon {
 
   advancedDeviceCover(unit,stats,threats,dt) {
     if (!stats.range || stats.range <= 5 && (!stats.altAttack || unit.ammo === 0) ||
-        threats.some(entry=>entry.distance<=1.65)) return false;
+        threats.length > 0 || this.raid.fightingDanger) return false;
     const focus = unit.deviceCover;
     if (!focus || focus.until <= this.clock ||
         (focus.type === "relay" ? this.raid.disabledRelays?.includes(focus.cell) :
           !this.trapStates.some(trap=>trap.cell === focus.cell && !trap.disabled))) return false;
     const here = this.cellAt(unit.x,unit.y);
     const point = this.point(focus.cell);
-    if (this.clock >= (unit.ready ?? 0)) return !this.projectilePath(unit,point) && here !== focus.from &&
-      Boolean(this.advancedSafeRoute(unit,focus.from)) && this.walk(unit,focus.from,dt);
-    if (!this.projectilePath(point,unit)) return true;
+    if (this.clock >= (unit.ready ?? 0)) {
+      if (this.facilityWeapon(unit,stats,point,false)) return false;
+      return here !== focus.from && this.distance(unit,this.point(focus.from)) <= 4 &&
+        Boolean(this.advancedSafeRoute(unit,focus.from)) && this.walk(unit,focus.from,dt);
+    }
+    if (!this.projectilePath(point,unit)) return false;
     const cover = this.adjacent(here).find(cell=>WORLD.walkable(this.raid.search.tiles[cell]) &&
       !this.projectilePath(point,this.point(cell)) && !unit.knownTraps?.includes(cell) &&
       !threats.some(({enemy})=>this.distance(enemy,this.point(cell)) < 2));
@@ -3726,12 +3733,14 @@ class Dungeon {
 
   prioritizeLoot(unit, leader, threats, dt) {
     if (this.raid.fightingDanger) return false;
-    if (this.raid.tactics !== "snatch" && this.raid.tactics !== "rush" && !DATA.raiders[unit.type].snatch) return false;
+    const advanced = this.advancedRaid();
+    if (!advanced && this.raid.tactics !== "snatch" && this.raid.tactics !== "rush" && !DATA.raiders[unit.type].snatch) return false;
     if (!leader || unit.combo?.waiting || threats.some(threat => threat.distance < 0.85)) return false;
     const search = this.raid.search;
     const target = search.goal;
     if (target === null || !search.tiles[target]) return false;
     const item = search.vaults.includes(target) || search.drops.some(drop => drop.cell === target);
+    if (advanced && (!item || threats.length)) return false;
     if (!item && this.raid.tactics === "rush" && threats.length && unit.type !== "rogue" && unit.type !== "monk") return false;
     if (item && this.distance(unit, this.point(target)) <= 0.47) return true;
     return this.walk(unit, target, dt);
@@ -3870,9 +3879,11 @@ class Dungeon {
     const slot = this.lowestSpellSlot(unit, 1);
     if (!stats.heal || !slot || unit.bonusUntil > this.clock || unit.slotUntil > this.clock ||
         unit.blindUntil > this.clock || SPELL_RUNTIME.has(this, unit, "blind")) return;
+    const totalSlots = (unit.spellSlots ?? []).reduce((total,count) => total + count, 0);
     const ally = this.units.filter(candidate => candidate.faction === "raiders" &&
       (this.downed(candidate) || (candidate.hp > 0 && candidate.maxHp - candidate.hp >= 5)) &&
-      (!this.advancedRaid() || this.downed(candidate) || candidate.hp*2 <= candidate.maxHp) &&
+      (!this.advancedRaid() || this.downed(candidate) || candidate.hp*2 <= candidate.maxHp ||
+        (totalSlots > 2 && candidate.hp*3 <= candidate.maxHp*2)) &&
       this.distance(unit, candidate) <= 60 / DATA.feetPerTile &&
       this.sight(unit, candidate))
       .sort((a, b) => this.advancedRaid() ? this.advancedHealOrder(a,b) : a.hp / a.maxHp - b.hp / b.maxHp)[0];
@@ -4051,8 +4062,6 @@ class Dungeon {
     const reinforcement=raider && !this.raid.retreat && !unit.fleeing ? this.raiderReinforcement(unit) : null;
     if (raider && this.tryRevive(unit,stats,reinforcement ? 0 : dt)) return;
     if (!raider && unit.orders?.wait && !unit.released) return;
-    if (!raider && this.raid.mechanisms && Object.values(this.raid.mechanisms.signals).some(signal=>signal.holder===unit.id) &&
-        unit.battleOrder?.kind!=="move") return;
     if (!raider && this.entryProtected(this.cellAt(unit.x, unit.y))) return;
     if (unit.swing && this.clock >= unit.swing.impactAt) this.resolveSwing(unit, stats);
     if (unit.hp <= 0) return;
@@ -4102,7 +4111,11 @@ class Dungeon {
       this.noticeTraps(unit, stats);
     }
     let threats = this.visibleEnemies(unit, stats);
-    const closeThreat=raider && !retreating && threats.find(entry=>entry.distance<=1.65);
+    if (!raider && this.raid.mechanisms &&
+        Object.values(this.raid.mechanisms.signals).some(signal=>signal.holder===unit.id) &&
+        unit.battleOrder?.kind!=="move" && !threats.some(entry=>entry.distance<=1.5)) return;
+    const closeThreat=raider && !retreating && (threats.find(entry=>entry.distance<=1.65) ||
+      (this.raid.engaged ? threats[0] : threats.find(entry=>entry.distance<=3.5)));
     if (closeThreat) this.reportRaiderFight(unit,closeThreat.enemy);
     if (raider && MECHANISMS.mainPartyAction(this,unit,leader,threats,dt,reinforcement?.front)) return;
     const fireBreath = !raider && stats.powers?.find(isDragonBreath);
@@ -4130,8 +4143,11 @@ class Dungeon {
       const canAttackFromHere = ({enemy,distance}) => distance <= stats.range / DATA.feetPerTile ||
         (unit.ammo !== 0 && stats.altAttack && distance <= (stats.altAttack.longRange || stats.altAttack.range) / DATA.feetPerTile &&
           this.projectilePath(unit,enemy));
+      const stationDist = orders.station != null ? this.distance(unit,this.point(orders.station)) : 0;
+      const stationLeash = orders.station != null && threats[0] &&
+        this.distance(this.point(orders.station),threats[0].enemy) <= 2.2;
       if (orders.station != null && !fireBreath && !this.finishTargets.has(unit) && !threats.some(canAttackFromHere) &&
-          this.distance(unit,this.point(orders.station)) > .2) {
+          (!stationLeash || stationDist > 1.5) && stationDist > .2) {
         this.walk(unit,orders.station,dt);
         return;
       }
@@ -4140,7 +4156,7 @@ class Dungeon {
     if (raider) this.trySupport(unit, stats, threats);
     if (advanced && !retreating) {
       if (this.advancedSupportMove(unit,stats,threats,dt) ||
-          !reinforcement && (this.advancedRushAction(unit,threats,dt) ||
+          !reinforcement && !threats.length && (this.advancedTrapDisarmStep(unit,stats,threats,dt) ||
           this.advancedDeviceCover(unit,stats,threats,dt))) return;
     }
     if (raider && !retreating) {
@@ -4196,7 +4212,8 @@ class Dungeon {
     unit.target = personal?.enemy.id ?? contact?.id ?? null;
     if (fireBreath && !orderedHold && !finishing && !inReach && !unit.combo && !usedAbility) {
       if (this.moveForFireBreath(unit,stats,fireBreath,breathThreats,contact,dt)) return;
-      if (!finishTarget && unit.orders?.station == null && this.takeCover(unit,stats,breathThreats,dt)) return;
+      if (!finishTarget && unit.orders?.station == null && !threats.some(entry=>entry.distance<=3.5) &&
+          this.takeCover(unit,stats,breathThreats,dt)) return;
     }
     if ((contact || personal) && unit.ready === null) {
       unit.ready = this.clock + Math.max(0.05, (23 - unit.initiative) * 0.065);
@@ -4226,7 +4243,7 @@ class Dungeon {
       if (!this.walk(unit, DATA.entrance, dt) && this.raid.exitGoal!=null) this.walk(unit,this.raid.exitGoal,dt);
       return;
     }
-    if (raider && !advanced && !contact && this.prioritizeLoot(unit,leader,threats,dt)) return;
+    if (raider && !contact && this.prioritizeLoot(unit,leader,threats,dt)) return;
     if (!raider && !order && !inReach && !fireBreath && !finishTarget && this.takeCover(unit,stats,threats,dt)) return;
     if (inReach && (!focus || inReach.enemy === focus)) {
       const breath = advanced && threats.find(({enemy})=> {
@@ -4243,7 +4260,10 @@ class Dungeon {
     }
 
     const support = stats.heal && leader && leader !== unit && DATA.raiders[leader.type].range <= 5;
-    if (contact && (finishing || focus || unit.orders?.station == null)) {
+    const withinStation = unit.orders?.station != null && contact &&
+      this.distance(this.point(unit.orders.station),contact) <= 2.2 &&
+      this.distance(unit,this.point(unit.orders.station)) <= 1.5;
+    if (contact && (finishing || focus || unit.orders?.station == null || withinStation)) {
       const target = focus || personal?.enemy;
       if (!ranged && target && this.approachMelee(unit,target,reach,dt)) return;
       const knownContact = this.cellAt(contact.x, contact.y);
@@ -4434,14 +4454,18 @@ class Dungeon {
       const familiar=this.activeRaiders().map(unit=>unit.familiar).find(pet=>pet?.hp>0 &&
         pet.job?.kind==="trap" && pet.job.cell===trap.cell && this.distance(from,pet)<=.54);
       if (!stepping.length && !familiar) continue;
-      const disarmer = !this.advancedRaid() && stepping.find(unit => DATA.raiders[unit.type].disarm && !trap.disarmTried?.includes(unit.id));
+      const disarmer = stepping.find(unit => (DATA.raiders[unit.type].disarm ||
+        (this.advancedRaid() && this.advancedSkill(this.advancedProfile(unit),"tools").rank > 0)) &&
+        !trap.disarmTried?.includes(unit.id));
       if (disarmer) {
         (trap.disarmTried ??= []).push(disarmer.id);
         const profile = DATA.raiders[disarmer.type];
         const tools = this.unitStats(disarmer.faction,disarmer.type,disarmer.level);
         const roll = this.roll(profile.fastHands ? 20 : 100);
         const toolsRoll = profile.fastHands && disarmer.knownTraps?.includes(trap.cell) ? Math.max(roll,this.roll(20)) : roll;
-        const disarmed = profile.fastHands ? toolsRoll+tools.dex+tools.proficiency >= (stats.dc ?? 12) :
+        const disarmed = this.advancedRaid() ?
+          this.advancedCheck(disarmer,"tools",disarmer.knownTraps?.includes(trap.cell)) >= (stats.dc ?? 12) :
+          profile.fastHands ? toolsRoll+tools.dex+tools.proficiency >= (stats.dc ?? 12) :
           roll <= profile.disarm;
         if (disarmed) {
           trap.disabled = true;

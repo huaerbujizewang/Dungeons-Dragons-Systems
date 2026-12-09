@@ -383,7 +383,7 @@ const MECHANISMS = (() => {
     });
     if (!waiting) { delete state.clueSince; return false; }
     state.clueSince ??= d.clock;
-    return d.clock-state.clueSince<.65;
+    return d.clock-state.clueSince<2.4;
   }
 
   function stagingGoal(d,unit) {
@@ -507,11 +507,12 @@ const MECHANISMS = (() => {
       if (d.raid.retreat && (exit!==c || updateBreachWindow(d,c)?.failed)) continue;
       const path=routeTo(unit,c);
       if (!path?.length) continue;
-      if (job.hp!==target.hp) {
+      const underFire=d.visibleEnemies(unit,d.advancedProfile(unit)).length>0;
+      if (job.hp!==target.hp || underFire) {
         job.hp=target.hp;
         job.started=d.clock;
       }
-      if (!d.raid.retreat && d.clock-job.started>=30) {
+      if (!d.raid.retreat && d.clock-job.started>=45) {
         state.blocked[c]=true;
         delete state.breachJobs[c];
         d.raid.search.planAt=0;
@@ -519,9 +520,11 @@ const MECHANISMS = (() => {
       }
       const shatterSlot=d.unitStats(unit.faction,unit.type,unit.level).prepared?.includes("shatter") ?
         d.lowestSpellSlot(unit,2) : 0;
-      if (shatterSlot && d.distance(unit,target)<=12 && d.sight(unit,target,true) &&
-          !d.livingRaiders().some(ally=>d.distance(ally,target)<=2)) {
-        const res=d.castSpell("shatter",{caster:unit,point:target,slot:shatterSlot});
+      const shatterPoint=shatterSlot && [target,...d.adjacent(c).filter(cell=>WORLD.walkable(tiles[cell])).map(cell=>d.point(cell))]
+        .find(aim=>d.distance(aim,target)<=2 && d.distance(unit,aim)<=12 && d.sight(unit,aim,true) &&
+          !SPELL_RUNTIME.areaTargets(d,unit,aim,SPELL_EFFECTS["shatter"]).some(ally=>ally.faction==="raiders"));
+      if (shatterPoint) {
+        const res=d.castSpell("shatter",{caster:unit,point:shatterPoint,slot:shatterSlot});
         if (res.ok) {
           d.bossCue(unit.type,"special");
           recordDoorAction(d,unit,c,"粉碎音波",isOpen(d,c) ? "门体已破坏" : "造成伤害");
@@ -603,8 +606,9 @@ const MECHANISMS = (() => {
         d.route(d.cellAt(ally.x,ally.y),spot,null,tiles,ally));
       const helper=helpers.find(ally=>power(ally)>power(unit) && spotOf(ally)!=null);
       if (helper) {
-        tries.calledHelper=true;
-        r(d).doorJob={cell:c,helper:helper.id,spot:spotOf(helper),until:d.clock+2};
+        tries.helperCalls=(tries.helperCalls ?? 0)+1;
+        if (tries.helperCalls>=2) tries.calledHelper=true;
+        r(d).doorJob={cell:c,helper:helper.id,spot:spotOf(helper),until:d.clock+4.5};
         return false;
       }
     } else if (!d.raid.retreat && assigned && job.helper!==unit.id) return false;
@@ -735,8 +739,9 @@ const MECHANISMS = (() => {
       const controlled=d.mechanisms.links.filter(link=>link.from===Number(hold[0]));
       const latched=controlled.length && controlled.every(rule=>state.latched[stateKey(rule.to,rule.action)+":"+rule.from]);
       const hit=unit.lastHurtAt>=(hold[1].heldAt ?? d.clock);
-      if (hit || threatened || latched || !others.length ||
-          reinforcing && !holdsPassage(Number(hold[0])) || d.raid.retreat && free(Number(hold[0]))) {
+      const anyFreePartner=others.some(other=>!Object.values(state.signals).some(signal=>signal.holder===other.id));
+      if (hit || threatened || latched || !others.length || !anyFreePartner ||
+          !holdsPassage(Number(hold[0])) || d.raid.retreat && free(Number(hold[0]))) {
         if (hit || threatened) d.doorSay(unit,"letGo",hold[0],hit ? {} : {allowed:[2]});
         else if (d.raid.retreat && others.length) d.doorSay(unit,"returned",hold[0]);
         delete hold[1].holder;
@@ -857,7 +862,7 @@ const MECHANISMS = (() => {
       }
     }
     if (!state.tasks[unit.id] && teamBreachAction(d,unit,dt,requiredGate)) return true;
-    if (!d.advancedRaid() && ready(d,unit) && d.advancedSkill(d.advancedProfile(unit),"tools").rank>0) {
+    if (ready(d,unit) && d.advancedSkill(d.advancedProfile(unit),"tools").rank>0) {
       const plate=Object.keys(state.seenDevices).map(Number).find(c=>trigger(d,c)?.type==="plate" &&
         d.distance(unit,d.point(c))<=1.06 && !state.signals[c].disarmTried && !state.signals[c].on &&
         d.mechanisms.links.some(rule=>rule.from===c && ["close","enable","release"].includes(rule.action)) &&
