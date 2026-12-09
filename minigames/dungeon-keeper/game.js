@@ -1762,6 +1762,30 @@
       root.append(hint);
     }
     if (!dungeon.raid && placement && DATA.monsters[placement.type]) addGuardOrders(root, placement);
+    if (!dungeon.raid && key === "stair" && cell != null) {
+      const pairIndex = dungeon.progress.stairs.findIndex(pair => pair.includes(cell));
+      if (pairIndex >= 0) {
+        const lower = dungeon.progress.stairs[pairIndex][1] === cell;
+        const info = document.createElement("dl");
+        info.className = "attributes";
+        fillAttributes(info, [
+          ["类型", lower ? `上行楼梯（⇩ 返回第 ${pairIndex + 1} 层）` : `下行楼梯（⇧ 前往第 ${pairIndex + 2} 层）`],
+          ["连通楼层", `第 ${pairIndex + 1} 层 ↔ 第 ${pairIndex + 2} 层`]
+        ]);
+        const actions = document.createElement("div");
+        actions.className = "inspect-actions";
+        const move = document.createElement("button");
+        move.type = "button";
+        move.textContent = "移动楼梯";
+        move.onclick = () => {
+          tool = { group: "buildings", key: "stair", source: cell, moving: true };
+          message("请在本层选择空地板调整楼梯位置（也可长按楼梯直接拖动）。");
+          refresh();
+        };
+        actions.append(move);
+        root.append(info, actions);
+      }
+    }
     if (!dungeon.raid && cell != null && (vault || placement)) {
       const isNeedle = placement?.type === "needle";
       const moveGroup = isNeedle ? "traps" : group;
@@ -1924,6 +1948,7 @@
   }
 
   function movable(cell) {
+    if (dungeon.stairAt(cell) != null) return { group: "buildings", key: "stair", cell };
     if (dungeon.vaultAt(cell)) return { group: "buildings", key: "vault", cell };
     const spot = dungeon.occupant(cell);
     if (spot && spot.type !== "needle") return { group: placementGroup(spot), key: spot.type, cell:spot.cell };
@@ -2104,6 +2129,7 @@
     } else if (entry && (!dungeon.raid || DATA.traps[entry.type] || entry.type === "relay" || MECHANISMS.devices[entry.type])) {
       selection = { group: placementGroup(entry), key: entry.type, cell:entry.cell };
     } else if (dungeon.vaultAt(cell)) selection = { group: "buildings", key: "vault", cell };
+    else if (dungeon.stairAt(cell) != null) selection = { group: "buildings", key: "stair", cell };
     else if (cell === DATA.entrance) {
       selection = null;
       message("冒险队从这里进出。入口周围 4 格内禁止布置怪物和机关，双方都在这里停火。");
@@ -2306,6 +2332,11 @@
         const point = dungeon.point(cell);
         ctx.fillStyle = "#6c6144";
         ctx.fillRect(point.x - .44, point.y - .44, .88, .88);
+        if (selection?.key === "stair" && selection.cell === cell) {
+          ctx.strokeStyle = "#fff0bf";
+          ctx.lineWidth = 0.055;
+          ctx.strokeRect(point.x - .44, point.y - .44, .88, .88);
+        }
         tileLabel(point.x, point.y, i ? "⇧" : "⇩", "#ffe1a9");
       });
     }
@@ -3026,9 +3057,14 @@
       const { x, y } = dungeon.point(cursor);
       const stats = tool && DATA.groups[tool.group][tool.key];
       const movingMonster = tool?.moving && tool.group === "monsters";
+      const movingStair = tool?.key === "stair" && tool.source != null;
       const span = movingMonster ? dungeon.unitSpan(stats) : 1;
-      const forbidden = tool?.group === "monsters" && (dungeon.entryProtected(cursor) ||
-        (span > 1 && dungeon.footprint(cursor, span).some(cell => dungeon.entryProtected(cell))));
+      const forbidden = (tool?.group === "monsters" && (dungeon.entryProtected(cursor) ||
+        (span > 1 && dungeon.footprint(cursor, span).some(cell => dungeon.entryProtected(cell))))) ||
+        (movingStair && (WORLD.floorOf(cursor) !== WORLD.floorOf(tool.source) ||
+          dungeon.entryProtected(cursor) || dungeon.tiles[cursor] !== 1 ||
+          cursor === DATA.entrance || (cursor !== tool.source && (dungeon.stairAt(cursor) != null ||
+          Boolean(dungeon.vaultAt(cursor)) || Boolean(dungeon.occupant(cursor))))));
       ctx.fillStyle = forbidden ? "#c45b485a" : stats ? stats.color + "35" : "#dbe9ce20";
       ctx.fillRect(x - 0.49, y - 0.49, span - 0.02, span - 0.02);
       ctx.strokeStyle = forbidden ? "#ff9a80" : stats?.color ?? "#91aa97";

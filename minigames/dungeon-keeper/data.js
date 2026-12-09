@@ -19,7 +19,8 @@ const DATA = (() => {
     ...MECHANISMS.devices,
     vault: { name: "新建宝库", icon: "◆", color: "#ffa969", cost: 15, description: "在可通行的地板上建一座空宝库。每座宝库独立存放宝物，可免费搬迁至已开放的楼层。" },
     hoard: { name: "添置宝物", icon: "✦", color: "#f4be77", cost: 30, value: 30, description: "点选宝库，每次增加 30 点宝藏价值。达到最高来敌档位后，额外宝藏只增加库存。" },
-    sell: { name: "出售布置", icon: "×", color: "#c6a295", cost: 0, description: "出售付费布置通常返还一半造价。免费赠礼只收回库存，不返金币。" }
+    sell: { name: "出售布置", icon: "×", color: "#c6a295", cost: 0, description: "出售付费布置通常返还一半造价。免费赠礼只收回库存，不返金币。" },
+    stair: { name: "楼梯", icon: "⇅", color: "#ffe1a9", cost: 0, description: "连接上下楼层的通道，建造阶段可免费在本层内调整位置。" }
   };
 
   const monsters = {

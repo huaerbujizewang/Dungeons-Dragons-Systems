@@ -900,7 +900,13 @@ class Dungeon {
 
   buildingState() {
     const { gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms } = this;
-    return structuredClone({ gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms });
+    return structuredClone({ gold, vaults, tiles, placements, rooms, nextRoomId, mechanisms, stairs: this.progress.stairs });
+  }
+
+  restoreBuildingState(state) {
+    const { stairs, ...rest } = state;
+    Object.assign(this, rest);
+    if (stairs) this.progress.stairs = stairs;
   }
 
   withdrawVault(cell, amount) {
@@ -962,7 +968,17 @@ class Dungeon {
     } else {
       if (!this.groundCell(cell) || cell === DATA.entrance || this.stairAt(cell) != null) return "入口、楼梯和外缘岩层不可改建。";
 
-      if (tool === "room") {
+      if (tool === "stair") {
+        if (source == null) return "楼梯随开启新楼层生成，只能调整现有楼梯位置。";
+        const pairIndex = this.progress.stairs.findIndex(pair => pair.includes(source));
+        if (pairIndex < 0) return "找不到要移动的楼梯。";
+        const endIndex = this.progress.stairs[pairIndex].indexOf(source);
+        if (WORLD.floorOf(cell) !== WORLD.floorOf(source)) return "楼梯只能在本层内移动。";
+        if (cell === source) return "请选择其他地板。";
+        if (this.entryProtected(cell)) return "入口禁区内不能安置楼梯。";
+        if (spot || vault || this.tiles[cell] !== 1) return "请选择空地板。";
+        this.progress.stairs[pairIndex][endIndex] = cell;
+      } else if (tool === "room") {
         const area = this.rectangle(source, cell);
         if (!this.groundCell(source)) return "房间不能延伸到外缘岩层。";
         let excavated = 0;
@@ -1096,7 +1112,7 @@ class Dungeon {
     }
 
     if (!this.sandbox && cost > this.gold) {
-      Object.assign(this, old);
+      this.restoreBuildingState(old);
       this.normalizeRooms();
       return "金币不足。";
     }
@@ -1104,14 +1120,14 @@ class Dungeon {
       this.placements.every(entry => this.route(DATA.entrance, entry.cell) !== null) &&
       this.progress.stairs.every(pair => this.route(DATA.entrance, pair[1]) !== null);
     if (!reachable) {
-      Object.assign(this, old);
+      this.restoreBuildingState(old);
       this.normalizeRooms();
       return "改建会切断入口与宝库或布置的通路。";
     }
     if (this.placements.some(entry => entry.patrol?.length)) {
       const tiles = this.tiles.map((tile, point) => this.entryProtected(point) ? 0 : tile);
       if (this.placements.some(entry => entry.patrol?.length && !this.patrolPath(entry.cell, entry.patrol, tiles))) {
-        Object.assign(this, old);
+        this.restoreBuildingState(old);
         this.normalizeRooms();
         return "改建会切断巡逻路线，请先调整相关守军的巡逻点。";
       }
@@ -1137,7 +1153,7 @@ class Dungeon {
         if (!overTroop && !overTurret) continue;
         const before = this.deploymentArea(placed.cell,old.tiles,previousRooms.get(placed.cell) ?? null);
         if ([...area].every(point=>before.has(point)) && area.size===before.size) continue;
-        Object.assign(this,old);
+        this.restoreBuildingState(old);
         this.normalizeRooms();
         return overTurret ? "改建会让这个区域的炮台超过数量上限。" : "改建会让这个区域的驻军超过部署上限。";
       }
@@ -1183,7 +1199,7 @@ class Dungeon {
   undo() {
     if (this.campaign?.collection || this.raid || !this.history.length) return;
     const previous = this.history.pop();
-    Object.assign(this, previous);
+    this.restoreBuildingState(previous);
     this.mechanisms = previous.mechanisms ?? MECHANISMS.empty();
     if (!previous.rooms) {
       this.rooms = DATA.starterRooms(this.tiles);
