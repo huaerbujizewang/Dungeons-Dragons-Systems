@@ -7,6 +7,11 @@ const CAMPAIGN = (() => {
   const day2Gifts = { ironDoor: 1, lever: 1 };
   const rewardMonster = "goblinBoss";
   const rewardGuide = "将【地精老大】部署在较深的房间（入口处放置高危单位会直接吓跑低级冒险者）";
+  const roomTutor = [
+    ["茜拉", "normal", "老板，你管这叫地下城？虚线碎成这样、门框里外还套着半截房间，连守军自己都搞不清哪块归哪块管。", ["plan", "wall", "floor"]],
+    ["茜拉", "smile", "先拿【铺地板】和【砌墙】把格局修整利索，再用【规划房间】对角一拉——那玩意儿**免费**，能把整片屋子干净利落地框成一间。", ["plan"]],
+    ["茜拉", "normal", "边角里多余的碎框，直接点一下选【取消划区】清掉；每间屋子用墙围死、再留扇像样的门，才算真正成型的房间——否则你花大钱摆进去的【发报器】也只能干瞪眼传不出信。", ["plan", "wall"]]
+  ];
   const recruitLines = [
     ["茜拉", "normal", "我顺手帮你把【地精老大】的招募权限给开了。往后想招更狠的怪物，都得自己花钱先把门路解锁出来，可别指望那几只瘦猴地精能替你扛一辈子。", ["#tools-tab-monsters"], true],
     ["茜拉", "smile", "外加姐姐私人请客，送你**一次免费雇佣**！白嫖的便宜不占白不占，趁热把它摆进地牢里镇场子吧——", [rewardMonster]],
@@ -116,11 +121,12 @@ const CAMPAIGN = (() => {
       (state.arrears == null || (Number.isSafeInteger(state.arrears) && state.arrears >= 0)) &&
       (state.graceUsed == null || typeof state.graceUsed === "boolean") &&
       (state.loanTerms == null || state.loanTerms === "v0.7") &&
+      (state.roomTutorSeen == null || typeof state.roomTutorSeen === "boolean") &&
       (!rewardStages.includes(state.stage) || state.unlocked.includes(rewardMonster)) && validCollection(state);
   }
 
   const openingWon = raid => raid.killed > 0 && raid.stolen === 0;
 
-  return { daysPerWeek, gifts, day2Gifts, rewardMonster, rewardGuide, rewardStages, scenes, collectionScenes, ending,
+  return { daysPerWeek, gifts, day2Gifts, rewardMonster, rewardGuide, roomTutor, rewardStages, scenes, collectionScenes, ending,
     create, rate, bill, valid, openingWon };
 })();

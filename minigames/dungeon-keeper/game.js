@@ -387,6 +387,7 @@
       renderStoryLine(line, state.stage === "encounter" && state.line === 1 ? "开始探险" : "继续");
       return;
     }
+    if (dungeon.checkRoomTutor()) autoSave();
     const scene = state.mainline.scenes[0];
     if (scene?.news && !dungeon.gazette?.headlines.includes(scene.news)) {
       delete scene.news;

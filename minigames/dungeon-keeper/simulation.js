@@ -189,6 +189,45 @@ class Dungeon {
     return null;
   }
 
+  hasMessyRooms() {
+    if (this.rooms.some(room => /\s·\s\d+$/.test(room.name))) return true;
+    if (this.rooms.filter(room => room.cells.length > 0 && room.cells.length <= 4).length >= 2) return true;
+    if (this.placements.some(entry => entry.type === "relay" && !this.closedRoomAt(entry.cell))) return true;
+    if (this.rooms.filter(room => room.cells.length > 0 && !room.enclosed).length >= 3) return true;
+    const floorsWithRooms = new Set(this.rooms.flatMap(room => room.cells.length ? [WORLD.floorOf(room.cells[0])] : []));
+    const visited = new Set();
+    for (let cell = 0; cell < this.tiles.length; cell++) {
+      if (!floorsWithRooms.has(WORLD.floorOf(cell)) || visited.has(cell) ||
+          !WORLD.walkable(this.tiles[cell]) || this.tiles[cell] === 2 || this.roomAt(cell)) continue;
+      const stack = [cell];
+      visited.add(cell);
+      let size = 0;
+      while (stack.length) {
+        const current = stack.pop();
+        size++;
+        for (const next of this.adjacent(current)) {
+          if (!visited.has(next) && WORLD.walkable(this.tiles[next]) && this.tiles[next] !== 2 && !this.roomAt(next)) {
+            visited.add(next);
+            stack.push(next);
+          }
+        }
+      }
+      if (size >= 16) return true;
+    }
+    return false;
+  }
+
+  checkRoomTutor() {
+    const state = this.campaign;
+    if (!state || this.raid || this.openingDay || state.day < 2 || state.roomTutorSeen ||
+        state.collection || state.mainline?.defeated ||
+        !["done", "rewardDeploy", "rewardDone"].includes(state.stage)) return false;
+    if (!this.hasMessyRooms()) return false;
+    state.roomTutorSeen = true;
+    MAINLINE.enqueue(state.mainline, CAMPAIGN.roomTutor);
+    return true;
+  }
+
   reliefAvailable() {
     return !this.sandbox && !this.giftRemaining("arrows") && this.gold < DATA.traps.arrows.cost && !this.placements.some(entry =>
       (DATA.traps[entry.type] || DATA.monsters[entry.type]) && !this.entryProtected(entry.cell));
@@ -1224,6 +1263,7 @@ class Dungeon {
     this.guardFloor = null;
     this.normalizeRooms();
     this.clearInvalidOrders();
+    this.checkRoomTutor();
     this.history.push(old);
     if (this.history.length > 24) this.history.shift();
     this.onEvent("build", tool);
@@ -5927,6 +5967,7 @@ class Dungeon {
     if (this.campaign) this.advanceCampaign();
     else this.expeditionDay++;
     if (mainline && (previousWave.boss == null || !previousWave.withdrawn || !escaped)) this.advanceMainline(previousWave);
+    this.checkRoomTutor();
     this.updateGazette();
     this.onEvent("end");
   }
