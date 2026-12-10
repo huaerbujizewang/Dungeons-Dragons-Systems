@@ -4,6 +4,7 @@ const CAMPAIGN = (() => {
   const principal = 100000;
   const daysPerWeek = 7;
   const gifts = { goblin: 3, arrows: 1 };
+  const day2Gifts = { ironDoor: 1, lever: 1 };
   const rewardMonster = "goblinBoss";
   const rewardGuide = "将【地精老大】部署在较深的房间（入口处放置高危单位会直接吓跑低级冒险者）";
   const recruitLines = [
@@ -48,6 +49,12 @@ const CAMPAIGN = (() => {
     ],
     rewardPlacedNear: [
       ["茜拉", "normal", "喂喂，真摆这么靠前啊？行吧，地牢你说了算——"]
+    ],
+    day2Tutor: [
+      ["茜拉", "normal", "别急着把这点赏金全拿去喂杂兵。昨天那俩只是连门闩都摸不清的穷鬼，往后带着重锤和撬锁铁丝的家伙上门，光靠破木门可撑不了几下。", ["#tools-tab-mechanisms"], true],
+      ["茜拉", "smile", "算了，好人做到底——虽然姐姐不是人。再记一笔‘防线升级预支’，白送你一扇**铁门**和一个**普通拉杆**，就放在**联动**栏里，趁热摆出来试试。", ["ironDoor", "lever"]],
+      ["茜拉", "normal", "铁门耐砸得多；要是再用**拉杆**连成**机关封闭**，连盗贼都没地方插撬棍。点选拉杆就能把它联动到门或陷阱上，放进来还是关门憋死，全看你何时扳手。", ["ironDoor", "lever"]],
+      ["茜拉", "smile", "记住咯，机关可不止对面会用——开战后**选中守军再去右键拉杆或压力板**，就能叫自家守军去拉闸、踩板、把高阶小队压在踏板上的**石头**踢开，或者顺手拍死法师放出来的**魔宠**。不过**智力 5 及以下**的蠢货（比如巨蜥蜴、食人魔、山丘巨人、白龙雏龙）可使唤不动，它们只认打架。", ["lever"]]
     ]
   };
 
@@ -100,7 +107,7 @@ const CAMPAIGN = (() => {
   }
 
   function valid(state) {
-    const stages = ["opening", "deploy", "ready", "start", "encounter", "battle", "report", "retry", "debrief", "done", ...rewardStages];
+    const stages = ["opening", "deploy", "ready", "start", "encounter", "battle", "report", "retry", "debrief", "day2Tutor", "done", ...rewardStages];
     return state && Number.isSafeInteger(state.principal) && state.principal >= 0 &&
       Number.isSafeInteger(state.day) && state.day >= 1 &&
       Array.isArray(state.unlocked) && state.unlocked.every(key => Object.hasOwn(DATA.monsters, key)) &&
@@ -114,6 +121,6 @@ const CAMPAIGN = (() => {
 
   const openingWon = raid => raid.killed > 0 && raid.stolen === 0;
 
-  return { daysPerWeek, gifts, rewardMonster, rewardGuide, rewardStages, scenes, collectionScenes, ending,
+  return { daysPerWeek, gifts, day2Gifts, rewardMonster, rewardGuide, rewardStages, scenes, collectionScenes, ending,
     create, rate, bill, valid, openingWon };
 })();

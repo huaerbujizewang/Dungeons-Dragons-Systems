@@ -270,7 +270,8 @@ class Dungeon {
 
   availableTool(key) {
     const mechanism = MECHANISMS.doors[key] ?? MECHANISMS.devices[key];
-    if (mechanism) return MECHANISMS.available(this,mechanism) && (key!=="stoneGate" || MECHANISMS.stoneLimit(this)>0);
+    if (mechanism) return (MECHANISMS.available(this,mechanism) || this.giftRemaining(key) > 0) &&
+      (key!=="stoneGate" || MECHANISMS.stoneLimit(this)>0);
     const monster = WORLD.packFor(WORLD.monsterPacks, key);
     const trap = WORLD.packFor(WORLD.trapPacks, key);
     return (!monster || (!this.monsterPackLocked(monster) && this.progress.owned.includes(monster))) &&
@@ -526,9 +527,18 @@ class Dungeon {
 
   giftRemaining(type) {
     if (!this.campaign) return 0;
+    const day2Ready = this.campaign.day >= 2 && !this.openingDay &&
+      !["report", "retry"].includes(this.campaign.stage);
     const total = type === CAMPAIGN.rewardMonster && CAMPAIGN.rewardStages.includes(this.campaign.stage) ?
-      1 : CAMPAIGN.gifts[type] ?? 0;
+      1 : CAMPAIGN.gifts[type] ?? (day2Ready ? CAMPAIGN.day2Gifts?.[type] : 0) ?? 0;
     if (!total) return 0;
+    if (MECHANISMS.doors[type]) {
+      const deployed = Object.entries(this.mechanisms.doors).filter(([cell, door]) => {
+        const index = Number(cell);
+        return door.type === type && door.gift && this.tiles[index] === 2 && !this.entryProtected(index);
+      }).length;
+      return Math.max(0, total - deployed);
+    }
     const deployed = new Set(this.placements.filter(entry => entry.type === type && entry.gift &&
       [1,6].includes(this.tiles[entry.cell]) && !this.entryProtected(entry.cell)).map(entry=>entry.cell));
     return Math.max(0, total - deployed.size);
@@ -672,11 +682,20 @@ class Dungeon {
       ...this.point(cell), hp: this.relayHp(cell), ac: 12 };
   }
 
+  familiarTarget(ownerId) {
+    const owner = this.units.find(other => other.id === ownerId && other.hp > 0);
+    const pet = owner?.familiar;
+    if (!pet || pet.hp <= 0) return null;
+    return { kind: "familiar", isObject: true, id: "familiar:" + owner.id, ownerId: owner.id,
+      x: pet.x, y: pet.y, hp: pet.hp, maxHp: 1, ac: 11 };
+  }
+
   objectTarget(ref) {
     if (!ref) return null;
     if (ref.doorCell != null || ref.kind === "door") return MECHANISMS.attackTarget(this, ref.doorCell ?? ref.cell);
     if (ref.turretCell != null || ref.kind === "turret") return this.turretTarget(ref.turretCell ?? ref.cell);
     if (ref.relayCell != null || ref.kind === "relay") return this.relayTarget(ref.relayCell ?? ref.cell);
+    if (ref.ownerId != null || ref.kind === "familiar") return this.familiarTarget(ref.ownerId);
     return null;
   }
 
@@ -695,6 +714,10 @@ class Dungeon {
         const relay = this.relayTarget(entry.cell);
         if (relay) objects.push(relay);
       }
+    }
+    for (const unit of this.livingRaiders()) {
+      const fam = this.familiarTarget(unit.id);
+      if (fam) objects.push(fam);
     }
     return objects;
   }
@@ -749,6 +772,24 @@ class Dungeon {
         this.writeLog((unit && !this.advancedRaid() && !DATA.raiders[unit.type]?.special ? "魔契师" : name) + "打坏了发报器，本轮停止收发。", "loss");
         if (unit) this.speak(unit, "warlockRelay", { key: "brokenRelay." + live.cell, priority: 3 });
       }
+      return;
+    }
+    if (live.kind === "familiar") {
+      if (!result.hit || total <= 0) {
+        this.combatText(live, result.hit ? "魔宠未受损" : "未命中");
+        return;
+      }
+      const owner = this.units.find(other => other.id === live.ownerId);
+      const pet = owner?.familiar;
+      if (!pet || pet.hp <= 0) return;
+      pet.hp = 0;
+      delete pet.job;
+      for (const signal of Object.values(this.raid?.mechanisms?.signals ?? {})) {
+        if (signal.petHolder === owner.id) delete signal.petHolder;
+      }
+      this.combatText(live, "击杀魔宠", "#cbb7e5");
+      this.onEvent("sound", "impact");
+      this.writeLog(`${DATA.monsters[unit?.type]?.name ?? "守军"}击杀了${DATA.raiders[owner.type].name}的魔宠。`);
     }
   }
 
@@ -932,8 +973,12 @@ class Dungeon {
     const { monsters, traps, buildings } = DATA;
     const item = tool === "sellDoor" ? buildings.sell : monsters[tool] || traps[tool] || buildings[tool];
     if (!item) return "请选择建造项目。";
-    if (!this.availableTool(tool === "sellDoor" ? "sell" : tool) && !(source != null && monsters[tool] &&
-        this.placements.some(entry => entry.cell === source && entry.type === tool))) return "请先购买对应组合包。";
+    if (!this.availableTool(tool === "sellDoor" ? "sell" : tool) && !(source != null && (
+        (monsters[tool] && this.placements.some(entry => entry.cell === source && entry.type === tool)) ||
+        (MECHANISMS.devices[tool] && this.placements.some(entry => entry.cell === source && entry.type === tool)) ||
+        (MECHANISMS.doors[tool] && this.tiles[source] === 2 && MECHANISMS.installed(this, source)?.type === tool)))) {
+      return "请先购买对应组合包。";
+    }
     const crossFloor = source != null && WORLD.floorOf(source) !== WORLD.floorOf(cell);
     if (crossFloor && ["room","plan"].includes(tool)) return "请选择同一楼层上的目标。";
     const gift = source === null && this.giftRemaining(tool) > 0;
@@ -998,7 +1043,8 @@ class Dungeon {
       } else if (tool === "sellDoor") {
         if (this.tiles[cell] !== 2) return "这里没有可出售的门。";
         const needle = this.placements.find(entry => entry.cell === cell && entry.type === "needle");
-        cost = -Math.floor(MECHANISMS.profile(this, cell).cost / 2) -
+        const doorData = MECHANISMS.installed(this, cell);
+        cost = (doorData?.gift ? 0 : -Math.floor(MECHANISMS.profile(this, cell).cost / 2)) -
           (needle ? Math.floor(traps.needle.cost / 2) : 0);
         if (needle) this.placements = this.placements.filter(entry => entry !== needle);
         MECHANISMS.relocate(this, cell);
@@ -1015,7 +1061,8 @@ class Dungeon {
           cost = -Math.floor(buildings.vault.cost / 2);
           this.vaults = this.vaults.filter(item => item !== vault);
         } else if (this.tiles[cell] === 2) {
-          cost = -Math.floor(MECHANISMS.profile(this,cell).cost / 2);
+          const doorData = MECHANISMS.installed(this, cell);
+          cost = doorData?.gift ? 0 : -Math.floor(MECHANISMS.profile(this,cell).cost / 2);
           MECHANISMS.relocate(this,cell);
           this.tiles[cell] = 1;
         } else return "这里没有可出售的布置。";
@@ -1097,12 +1144,13 @@ class Dungeon {
         } else if (this.tiles[cell] === 2) {
           const current = MECHANISMS.installed(this, cell);
           if (current.type === tool) return "这里已经安装了这种门。";
-          cost -= Math.floor(MECHANISMS.profile(this, cell).cost / 2);
-          this.mechanisms.doors[cell] = { ...current, type: tool };
+          if (!gift && !current.gift) cost -= Math.floor(MECHANISMS.profile(this, cell).cost / 2);
+          this.mechanisms.doors[cell] = { ...current, type: tool, ...(gift ? { gift: true } : {}) };
+          if (!gift) delete this.mechanisms.doors[cell].gift;
         } else {
           if (this.tiles[cell] !== 1) return "请先挖开并铺设普通地板。";
           this.tiles[cell] = 2;
-          this.mechanisms.doors[cell] = { type: tool };
+          this.mechanisms.doors[cell] = { type: tool, ...(gift ? { gift: true } : {}) };
         }
       } else {
         const tile = { floor: 1, wall: 0, water: 6 }[tool];
@@ -2082,18 +2130,56 @@ class Dungeon {
     return this.movement.get(unit);
   }
 
+  guardInteractCells(unit, targetCell, tiles = this.guardTerrain()) {
+    const here = this.cellAt(unit.x, unit.y);
+    const span = this.unitSpan(DATA.monsters[unit.type]);
+    const targetPoint = this.point(targetCell);
+    const candidates = [targetCell, ...this.adjacent(targetCell)];
+    return candidates.filter(cell => this.fitsAt(cell, span, tiles) &&
+      this.distance(this.point(cell), targetPoint) <= 1.09 &&
+      this.sight(this.point(cell), targetPoint, true) &&
+      this.route(here, cell, null, tiles, unit) !== null);
+  }
+
   commandGuard(id, kind, target = null) {
     const unit = this.units.find(other=>other.id === id && other.faction === "monsters" && other.hp > 0);
     if (!this.raid || this.raid.finishedAt || !unit) return "没有可指挥的守军。";
+    const span = this.unitSpan(DATA.monsters[unit.type]);
+    const tiles = this.guardTerrain();
     if (kind === "move") {
-      const span = this.unitSpan(DATA.monsters[unit.type]);
-      const tiles = this.guardTerrain();
       if (!Number.isInteger(target) || !this.fitsAt(target,span,tiles) ||
           !this.route(this.cellAt(unit.x,unit.y),target,null,tiles,unit)) return "守军无法到达这格。";
+      if (MECHANISMS.trigger(this, target)?.type === "plate" && !MECHANISMS.canOperate(this, unit)) {
+        return "智力 5 及以下的守军无法主动踩踏板。";
+      }
     } else if (kind === "focus") {
       const enemy = this.units.find(other=>other.id === target && other.faction === "raiders" && other.hp > 0);
       if (!enemy || !this.canFight(enemy) || this.distance(unit,enemy) === Infinity) return "请选择同层的可攻击目标。";
+    } else if (kind === "focusFamiliar") {
+      const pet = this.familiarTarget(target);
+      if (!pet || !this.canFight(pet) || this.distance(unit, pet) === Infinity) return "请选择同层的敌方魔宠。";
+    } else if (kind === "lever") {
+      if (!MECHANISMS.canOperate(this, unit)) return "智力 5 及以下的守军无法操作拉杆。";
+      const setup = MECHANISMS.trigger(this, target);
+      const signal = this.raid.mechanisms?.signals[target];
+      if (!setup || !["lever", "holdLever"].includes(setup.type) || !signal || signal.disabled) {
+        return "请选择可用的拉杆或持续拉杆。";
+      }
+      if (!this.guardInteractCells(unit, target, tiles).length) return "守军无法到达该拉杆附近。";
+    } else if (kind === "clearWeight") {
+      if (!MECHANISMS.canOperate(this, unit)) return "智力 5 及以下的守军无法移开重物。";
+      const setup = MECHANISMS.trigger(this, target);
+      const signal = this.raid.mechanisms?.signals[target];
+      if (setup?.type !== "plate" || !signal?.weight || signal.disabled) return "这里没有需要移开的重物。";
+      if (!this.guardInteractCells(unit, target, tiles).length) return "守军无法到达该压力板附近。";
     } else if (kind !== "hold" && kind !== "auto") return "无效的战斗指令。";
+    if (kind !== "hold") {
+      for (const [c, signal] of Object.entries(this.raid.mechanisms?.signals ?? {})) {
+        if (signal.holder === unit.id && !(kind === "lever" && Number(c) === target)) {
+          delete signal.holder;
+        }
+      }
+    }
     if (kind === "auto") delete unit.battleOrder;
     else unit.battleOrder = {kind,target};
     unit.step = null;
@@ -3233,7 +3319,7 @@ class Dungeon {
     unit.facing = angle;
     Object.assign(unit,{attackFacing:angle,attackFacingUntil:this.clock+.20});
     if (unit.combo) unit.combo.waiting = true;
-    const objectRef = enemy.isObject ? {kind:enemy.kind,cell:enemy.cell,doorCell:enemy.doorCell} : null;
+    const objectRef = enemy.isObject ? {kind:enemy.kind,cell:enemy.cell,doorCell:enemy.doorCell,ownerId:enemy.ownerId} : null;
     if (!(stats.ranged ?? stats.range > 5)) {
       const second = Boolean(stats.secondStrike && unit.combo?.remaining === 0);
       const windup = stats.weapon === "mace" ? 0.25 : stats.weapon === "claw" ? 0.17 : 0.21;
@@ -4575,6 +4661,11 @@ class Dungeon {
       delete unit.battleOrder;
       order = null;
     }
+    const focusFamiliar = order?.kind === "focusFamiliar" ? this.familiarTarget(order.target) : null;
+    if (order?.kind === "focusFamiliar" && (!focusFamiliar || !this.canFight(focusFamiliar))) {
+      delete unit.battleOrder;
+      order = null;
+    }
     const orderedPosition = order?.kind === "move" ? order.target : null;
     const orderedHold = order?.kind === "hold" || orderedPosition != null;
     const retreating = raider && (this.raid.retreat || unit.fleeing);
@@ -4611,9 +4702,11 @@ class Dungeon {
       this.noticeTraps(unit, stats);
     }
     let threats = this.visibleEnemies(unit, stats);
-    if (!raider && this.raid.mechanisms &&
-        Object.values(this.raid.mechanisms.signals).some(signal=>signal.holder===unit.id) &&
-        unit.battleOrder?.kind!=="move" && !threats.some(entry=>entry.distance<=1.5)) return;
+    const heldLeverEntry = !raider && this.raid.mechanisms ?
+      Object.entries(this.raid.mechanisms.signals).find(([,signal]) => signal.holder === unit.id) : null;
+    if (heldLeverEntry &&
+        (!order || order.kind === "hold" || (order.kind === "lever" && order.target === Number(heldLeverEntry[0]))) &&
+        !threats.some(entry=>entry.distance<=1.5)) return;
     const closeThreat=raider && !retreating && (threats.find(entry=>entry.distance<=1.65) ||
       (this.raid.engaged ? threats[0] : threats.find(entry=>entry.distance<=3.5)));
     if (closeThreat) this.reportRaiderFight(unit,closeThreat.enemy);
@@ -4742,6 +4835,90 @@ class Dungeon {
         this.walk(unit,orderedPosition,dt);
       } else unit.step = null;
       return;
+    }
+    if (!raider && order && (order.kind === "lever" || order.kind === "clearWeight")) {
+      const signal = this.raid.mechanisms?.signals[order.target];
+      const setup = MECHANISMS.trigger(this, order.target);
+      const valid = signal && !signal.disabled && MECHANISMS.canOperate(this, unit) &&
+        (order.kind === "lever" ? setup && ["lever", "holdLever"].includes(setup.type) :
+          setup?.type === "plate" && signal.weight);
+      if (!valid) {
+        delete unit.battleOrder;
+        order = null;
+      } else {
+        const point = this.point(order.target);
+        if (order.kind === "lever" && signal.holder === unit.id) {
+          unit.step = null;
+          unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
+          return;
+        }
+        if (this.distance(unit, point) <= 1.09 && this.sight(unit, point, true)) {
+          const acted = order.kind === "lever" ? MECHANISMS.operate(this, unit, order.target) :
+            MECHANISMS.clearWeight(this, unit, order.target);
+          if (acted && (order.kind === "clearWeight" || setup.type === "lever")) delete unit.battleOrder;
+          unit.step = null;
+          unit.facing = Math.atan2(point.y - unit.y, point.x - unit.x);
+          return;
+        }
+        const cells = this.guardInteractCells(unit, order.target);
+        const approach = cells.sort((a, b) => this.distance(unit, this.point(a)) - this.distance(unit, this.point(b)))[0];
+        if (approach != null) {
+          this.walk(unit, approach, dt);
+          return;
+        }
+        delete unit.battleOrder;
+        order = null;
+      }
+    }
+    if (!raider && focusFamiliar) {
+      const alt = unit.ammo === 0 ? null : stats.altAttack;
+      const petDist = this.combatDistance(unit, focusFamiliar);
+      const petWeapon = !(stats.ranged ?? stats.range > 5) && petDist <= stats.range / DATA.feetPerTile + 0.06 &&
+        !this.closedGratingBetween(unit, focusFamiliar) ? stats :
+        ((stats.ranged ?? stats.range > 5) ? stats : alt ? { ...stats, ...alt } : null);
+      const petRanged = Boolean(petWeapon && (petWeapon.ranged ?? petWeapon.range > 5));
+      const petReach = petWeapon ? (petWeapon.longRange || petWeapon.range) / DATA.feetPerTile + (petRanged ? 0 : 0.06) : 0;
+      const canHitPet = Boolean(petWeapon && petDist <= petReach &&
+        (petRanged ? this.projectilePath(unit, focusFamiliar) : this.sight(unit, focusFamiliar) && !this.closedGratingBetween(unit, focusFamiliar)));
+      if (canHitPet) {
+        if (this.attackReady(unit)) this.attackTurn(unit, focusFamiliar, petWeapon, []);
+        unit.step = null;
+        unit.facing = Math.atan2(focusFamiliar.y - unit.y, focusFamiliar.x - unit.x);
+        return;
+      }
+      const pos = this.combatPosition(unit, stats, focusFamiliar, [], "engage") ?? this.cellAt(focusFamiliar.x, focusFamiliar.y);
+      this.walk(unit, pos, dt);
+      return;
+    }
+    if (!raider && !order && !finishing && !threats.length) {
+      const petEntries = this.livingRaiders().map(owner => {
+        const target = this.familiarTarget(owner.id);
+        if (!target || !this.canFight(target) || !this.sight(unit, target)) return null;
+        const dist = this.combatDistance(unit, target);
+        if (dist > stats.sight) return null;
+        return { owner, target, dist, busy: Boolean(owner.familiar?.job) };
+      }).filter(Boolean).sort((a, b) => Number(b.busy) - Number(a.busy) || a.dist - b.dist);
+      const petPick = petEntries[0];
+      if (petPick) {
+        const alt = unit.ammo === 0 ? null : stats.altAttack;
+        const petWeapon = !(stats.ranged ?? stats.range > 5) && petPick.dist <= stats.range / DATA.feetPerTile + 0.06 &&
+          !this.closedGratingBetween(unit, petPick.target) ? stats :
+          ((stats.ranged ?? stats.range > 5) ? stats : alt ? { ...stats, ...alt } : null);
+        const petRanged = Boolean(petWeapon && (petWeapon.ranged ?? petWeapon.range > 5));
+        const petReach = petWeapon ? (petWeapon.longRange || petWeapon.range) / DATA.feetPerTile + (petRanged ? 0 : 0.06) : 0;
+        if (petWeapon && petPick.dist <= petReach &&
+            (petRanged ? this.projectilePath(unit, petPick.target) : !this.closedGratingBetween(unit, petPick.target))) {
+          if (this.attackReady(unit)) this.attackTurn(unit, petPick.target, petWeapon, []);
+          unit.step = null;
+          unit.facing = Math.atan2(petPick.target.y - unit.y, petPick.target.x - unit.x);
+          return;
+        }
+        if (petPick.busy && !orderedHold && !unit.orders?.wait && (!unit.orders?.ambush || unit.ambushTriggered) &&
+            (unit.orders?.station == null || this.distance(this.point(unit.orders.station), petPick.target) <= 2.2)) {
+          const pos = this.combatPosition(unit, stats, petPick.target, [], "engage") ?? this.cellAt(petPick.target.x, petPick.target.y);
+          if (this.walk(unit, pos, dt)) return;
+        }
+      }
     }
     if (retreating) {
       if (advanced && this.advancedWithdraw(unit,stats,threats,dt)) return;

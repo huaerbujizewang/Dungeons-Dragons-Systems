@@ -75,7 +75,8 @@ const MECHANISMS = (() => {
         (setup.hidden && !existing.hidden ? 10 : 0);
       if (!d.sandbox && fee>d.gold) return "金币不足。";
       if (!d.sandbox) d.gold -= fee;
-      d.mechanisms.doors[c] = {type:existing.type,lock:setup.lock,hidden:Boolean(setup.hidden),open:Boolean(setup.open)};
+      const gift = existing.gift ? {gift:true} : {};
+      d.mechanisms.doors[c] = {type:existing.type,lock:setup.lock,hidden:Boolean(setup.hidden),open:Boolean(setup.open),...gift};
     } else if (device) {
       const {faction,count,room,guard,sticky} = setup;
       if (!["raiders","monsters","all"].includes(faction) || !Number.isInteger(count) || count<1 || count>12 ||
@@ -148,6 +149,8 @@ const MECHANISMS = (() => {
     }
   }
 
+  const intScore = (d,unit) => DATA.groups[unit?.faction]?.[unit?.type]?.abilities?.[3] ?? 10;
+  const canOperate = (d,unit) => Boolean(unit && (unit.faction!=="monsters" || intScore(d,unit)>5));
   const able = (d,unit) => unit?.hp>0 && !SPELL_RUNTIME.incapacitated(d,unit) && !d.prone(unit) &&
     !SPELL_RUNTIME.restraint(d,unit) && !(unit.restrainedUntil>d.clock) && !(unit.confusedUntil>d.clock);
   const ready = (d,unit) => able(d,unit) && !(unit.ready>d.clock) && !unit.combo && !unit.swing;
@@ -156,7 +159,7 @@ const MECHANISMS = (() => {
   function operate(d,unit,c) {
     const signal = r(d)?.signals[c];
     const setup = trigger(d,c);
-    if (!signal || signal.disabled || !setup || !ready(d,unit) ||
+    if (!signal || signal.disabled || !setup || !ready(d,unit) || !canOperate(d,unit) ||
         d.distance(unit,d.point(c))>1.09 || !d.sight(unit,d.point(c),true)) return false;
     if (setup.type==="lever") signal.on=!signal.on;
     else if (setup.type==="holdLever") {
@@ -167,6 +170,18 @@ const MECHANISMS = (() => {
     unit.ready=d.clock+DATA.round;
     d.combatText(unit,setup.type==="holdLever" && signal.holder==null ? "松开拉杆" : "操作拉杆");
     if (setup.type==="holdLever" && signal.holder===unit.id) d.doorSay(unit,"hold",c);
+    return true;
+  }
+
+  function clearWeight(d,unit,c) {
+    const signal = r(d)?.signals[c];
+    const setup = trigger(d,c);
+    if (!signal || !signal.weight || signal.disabled || setup?.type!=="plate" ||
+        !ready(d,unit) || !canOperate(d,unit) ||
+        d.distance(unit,d.point(c))>1.09 || !d.sight(unit,d.point(c),true)) return false;
+    delete signal.weight;
+    unit.ready=d.clock+DATA.round;
+    d.combatText(unit,"移开重物","#e7d29d");
     return true;
   }
 
@@ -215,7 +230,7 @@ const MECHANISMS = (() => {
         continue;
       }
       if (job.until<=d.clock) { delete pet.job; continue; }
-      const next=job.route[0] ?? job.cell;
+      const next=job.route?.[0] ?? job.cell;
       if (d.tiles[next]===2 && !d.doorOpen(next)) { delete pet.job; continue; }
       const point=d.point(next);
       const distance=d.distance(pet,point);
@@ -226,7 +241,7 @@ const MECHANISMS = (() => {
         pet.y+=(point.y-pet.y)*ratio;
         continue;
       }
-      if (job.route.length) { job.route.shift(); continue; }
+      if (job.route?.length) { job.route.shift(); continue; }
       if (job.kind==="trap") continue;
       const signal=state.signals[job.cell];
       if (!signal || signal.disabled) { delete pet.job; continue; }
@@ -256,7 +271,10 @@ const MECHANISMS = (() => {
         d.units.some(unit=>unit.hp>0 && matches(unit,setup.faction) && d.cellAt(unit.x,unit.y)===c));
       if (setup.type==="holdLever") {
         const unit=d.units.find(entry=>entry.id===signal.holder);
-        if (!able(d,unit) || d.distance(unit,d.point(c))>1.09 || unit.battleOrder?.kind==="move") {
+        const orderKind=unit?.battleOrder?.kind;
+        const movedOff=["move","focus","focusFamiliar","clearWeight"].includes(orderKind) ||
+          (orderKind==="lever" && unit.battleOrder.target!==c);
+        if (!able(d,unit) || d.distance(unit,d.point(c))>1.09 || movedOff) {
           if (unit?.hp>0 && !able(d,unit)) d.doorSay(unit,"letGo",c,
             unit.lastHurtAt>=(signal.heldAt ?? d.clock) ? {} : {allowed:[2]});
           delete signal.holder;
@@ -996,7 +1014,7 @@ const MECHANISMS = (() => {
   }
 
   return {doors,devices,actionsAt,labels,empty,capacity,stoneLimit,installed,profile,trigger,target,label,condition,doorActivity,
-    available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,observe,cross,blocks,
+    available,configure,link,relocate,initialize,door,isOpen,isHidden,bars,tick,operate,clearWeight,canOperate,observe,cross,blocks,
     enabled,attackTarget,damageDoor,resolveDoorCell,canKnock,applyKnock,mainPartyAction,waitForClue,stagingGoal,isHolding,validate,valid,stateKey,inputs,requiresHolder,familiarTrap,
     retreatAction,escapeBreachStatus};
 })();

@@ -323,11 +323,17 @@
     const campaign = dungeon.campaign;
     const deployment = campaign && (campaign.stage === "deploy" ||
       (campaign.stage === "start" && !dungeon.giftsPlaced()));
+    const day2Guide = campaign && !dungeon.openingDay && !dungeon.raid &&
+      (campaign.stage === "day2Tutor" ||
+       (campaign.stage === "done" && (dungeon.giftRemaining("ironDoor") > 0 || dungeon.giftRemaining("lever") > 0)));
     const recruit = campaign?.stage === "rewardDeploy";
-    el("guide").hidden = !deployment && !recruit;
+    el("guide").hidden = !deployment && !day2Guide && !recruit;
     if (deployment) {
       setText("guide", `待布置 · 地精喽啰 ${dungeon.giftRemaining("goblin")} · 箭雨机关 ${dungeon.giftRemaining("arrows")}`);
       if (!el("story").open) highlightStory(["goblin", "arrows"]);
+    } else if (day2Guide) {
+      setText("guide", `第 2 天赠礼 · 免费铁门 ${dungeon.giftRemaining("ironDoor")} · 免费拉杆 ${dungeon.giftRemaining("lever")}（战时可选中智力>5的守军右键机关互动）`);
+      if (!el("story").open && campaign.stage === "day2Tutor") highlightStory(["ironDoor", "lever"]);
     } else if (recruit) {
       const full = dungeon.capacityUsed()[0] >= WORLD.capacity[dungeon.progress.population][0];
       setText("guide", CAMPAIGN.rewardGuide + (full ?
@@ -461,7 +467,7 @@
     const previous = state.stage;
     state.line = 0;
     state.stage = {
-      opening: "deploy", ready: "start", encounter: "start", debrief: "done",
+      opening: "deploy", ready: "start", encounter: "start", debrief: "day2Tutor", day2Tutor: "done",
       reward: "rewardDeploy", rewardLate: "rewardDeploy", rewardPlaced: "rewardDone", rewardPlacedNear: "rewardDone"
     }[previous];
     el("story").close();
@@ -1486,13 +1492,48 @@
 
   function mechanismInspector(root,cell,unit) {
     if (unit?.faction==="monsters" && dungeon.raid?.mechanisms) {
-      for (const entry of dungeon.placements.filter(entry=>["lever","holdLever"].includes(entry.type) &&
-          dungeon.distance(unit,dungeon.point(entry.cell))<=1.09 && dungeon.sight(unit,dungeon.point(entry.cell),true))) {
-        const held=dungeon.raid.mechanisms.signals[entry.cell]?.holder===unit.id;
-        mechanismButton(root,held ? "松开持续拉杆" : "操作"+MECHANISMS.devices[entry.type].name,()=>{
-          if (!MECHANISMS.operate(dungeon,unit,entry.cell)) message("该守军目前无法操作。");
-          else { MECHANISMS.tick(dungeon); refresh(); autoSave(); }
-        });
+      const smart = MECHANISMS.canOperate(dungeon, unit);
+      if (!smart) {
+        if (dungeon.placements.some(entry => ["lever", "holdLever"].includes(entry.type) ||
+            (entry.type === "plate" && dungeon.raid.mechanisms.signals[entry.cell]?.weight))) {
+          const note = document.createElement("small");
+          note.textContent = "智力 5 及以下，无法主动操作拉杆/踏板。";
+          root.append(note);
+        }
+      } else {
+        for (const entry of dungeon.placements.filter(entry => ["lever", "holdLever"].includes(entry.type) &&
+            WORLD.floorOf(entry.cell) === WORLD.floorOf(dungeon.cellAt(unit.x, unit.y)))) {
+          const signal = dungeon.raid.mechanisms.signals[entry.cell];
+          if (signal?.disabled) continue;
+          const near = dungeon.distance(unit, dungeon.point(entry.cell)) <= 1.09 &&
+            dungeon.sight(unit, dungeon.point(entry.cell), true);
+          const held = signal?.holder === unit.id;
+          mechanismButton(root, held ? "松开持续拉杆" :
+              (near ? "操作" : "前往操作") + MECHANISMS.devices[entry.type].name, () => {
+            if (near && MECHANISMS.operate(dungeon, unit, entry.cell)) {
+              MECHANISMS.tick(dungeon); refresh(); autoSave();
+            } else {
+              const err = dungeon.commandGuard(unit.id, "lever", entry.cell);
+              if (err) message(err);
+              else { refresh(); autoSave(); }
+            }
+          });
+        }
+        for (const entry of dungeon.placements.filter(entry => entry.type === "plate" &&
+            dungeon.raid.mechanisms.signals[entry.cell]?.weight &&
+            WORLD.floorOf(entry.cell) === WORLD.floorOf(dungeon.cellAt(unit.x, unit.y)))) {
+          const near = dungeon.distance(unit, dungeon.point(entry.cell)) <= 1.09 &&
+            dungeon.sight(unit, dungeon.point(entry.cell), true);
+          mechanismButton(root, near ? "移开踏板重物" : "前往移开踏板重物", () => {
+            if (near && MECHANISMS.clearWeight(dungeon, unit, entry.cell)) {
+              MECHANISMS.tick(dungeon); refresh(); autoSave();
+            } else {
+              const err = dungeon.commandGuard(unit.id, "clearWeight", entry.cell);
+              if (err) message(err);
+              else { refresh(); autoSave(); }
+            }
+          });
+        }
       }
     }
     if (cell==null || MECHANISMS.isHidden(dungeon,cell)) return;
@@ -1520,7 +1561,8 @@
     }
     if (device && dungeon.raid) {
       const status=document.createElement("small");
-      status.textContent=dungeon.raid.mechanisms?.signals[cell]?.on ? "已触发" : "未触发";
+      const signal = dungeon.raid.mechanisms?.signals[cell];
+      status.textContent=(signal?.on ? "已触发" : "未触发") + (signal?.weight ? " · 压有重物" : "");
       root.append(status);
     }
     if (dungeon.raid || dungeon.campaign?.collection) return;
@@ -1627,6 +1669,9 @@
       selection={group:"raiders",key:owner.type,id:owner.id};
       refreshInspector();
     });
+    if (dungeon.raid && pet.hp > 0 && selectedGuards().length) {
+      mechanismButton(actions,"集火魔宠",()=>issueBattleOrder("focusFamiliar",owner.id));
+    }
     body.append(title,stats,actions);
     root.replaceChildren(body);
   }
@@ -1695,7 +1740,7 @@
       hint.textContent = "左键拖框冒险者、点「集火/移动」或直接右键目标，可集体下令。";
       const list = document.createElement("div");
       list.className = "inspect-actions";
-      const orderNames = { move: "移动", focus: "集火", hold: "坚守" };
+      const orderNames = { move: "移动", focus: "集火", focusFamiliar: "打魔宠", hold: "坚守", lever: "拉杆", clearWeight: "移重物" };
       for (const guard of guards) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -2002,7 +2047,8 @@
       if (el("box-attack")) el("box-attack").setAttribute("aria-pressed", Boolean(boxAttackPick));
       return;
     }
-    const labels = {move:"移动，到达后守住目标格",focus:"集火",hold:"原地坚守",auto:"自动战斗"};
+    const labels = {move:"移动，到达后守住目标格",focus:"集火",focusFamiliar:"追击敌方魔宠",
+      lever:"前往操作拉杆",clearWeight:"前往移开踏板重物",hold:"原地坚守",auto:"自动战斗"};
     setText("battle-order-status",
       battleOrderPick === "move" ? "点击目标格，Esc 取消。" :
       battleOrderPick === "focus" ? "点击或拖框要集火的冒险者，Esc 取消。" :
@@ -2034,13 +2080,13 @@
     audio.play("confirm");
   }
 
-  function issueBoxFocus(guards, enemies) {
+  function issueBoxFocus(guards, enemies, kind = "focus") {
     if (!guards.length || !enemies.length) return;
     let ok = 0;
     let lastError = null;
     for (const guard of guards) {
       const target = enemies.slice().sort((a, b) => dungeon.distance(guard, a) - dungeon.distance(guard, b))[0];
-      const error = dungeon.commandGuard(guard.id, "focus", target.id);
+      const error = dungeon.commandGuard(guard.id, kind, kind === "focusFamiliar" ? target.ownerId : target.id);
       if (!error) ok++;
       else lastError = error;
     }
@@ -2051,7 +2097,7 @@
     refreshInspector();
     autoSave();
     audio.play("confirm");
-    message(`已下令 ${ok} 名守军攻击框选目标。`);
+    message(`已下令 ${ok} 名守军${kind === "focusFamiliar" ? "攻击魔宠" : "攻击框选目标"}。`);
   }
 
   function unitAtPointer(cell, point) {
@@ -2066,6 +2112,14 @@
     if (cell < 0 || cell >= dungeon.tiles.length || WORLD.floorOf(cell) !== floorView) return;
     if (linkPick!=null && !dungeon.raid) { openLink(linkPick,cell); return; }
     if (battleOrderPick) {
+      if (battleOrderPick === "focus") {
+        const petOwner = dungeon.units.find(unit => unit.hp > 0 && unit.familiar?.hp > 0 &&
+          unit.familiar.job && dungeon.distance(unit.familiar, worldPoint) < 0.25);
+        if (petOwner) {
+          issueBattleOrder("focusFamiliar", petOwner.id);
+          return;
+        }
+      }
       issueBattleOrder(battleOrderPick,battleOrderPick === "move" ? cell : unitAtPointer(cell,worldPoint)?.id);
       return;
     }
@@ -2526,6 +2580,7 @@
         const state=dungeon.raid?.mechanisms?.signals[entry.cell];
         circle(x,y,.26,state?.on ? "#485844" : "#34332a",state?.on ? "#a3d8a4" : device.color);
         tileLabel(x,y,state?.disabled ? "×" : device.icon,device.color);
+        if (state?.weight) circle(x + .14, y - .14, .11, "#9aa0a6", "#31363b", .035);
       } else if (stats) {
         const state = dungeon.trapStates.find(trap => trap.cell === entry.cell);
         const ready = !dungeon.raid || !state || (!state.disabled && state.ready <= dungeon.clock &&
@@ -2678,8 +2733,9 @@
     for (const guard of selectedGuards()) {
       const order = guard.battleOrder;
       if (!order) continue;
-      const enemy = order.kind === "focus" && dungeon.units.find(unit=>unit.id === order.target && unit.hp > 0);
-      const point = order.kind === "move" ? dungeon.point(order.target) : enemy;
+      const enemy = order.kind === "focus" ? dungeon.units.find(unit=>unit.id === order.target && unit.hp > 0) :
+        order.kind === "focusFamiliar" ? dungeon.familiarTarget(order.target) : null;
+      const point = ["move","lever","clearWeight"].includes(order.kind) ? dungeon.point(order.target) : enemy;
       if (!point || WORLD.rowFloor(point.y) !== floorView) continue;
       const size = order.kind === "move" ? dungeon.unitSpan(DATA.monsters[guard.type]) : 1;
       ctx.save();
@@ -3243,9 +3299,19 @@
     if (state.boxing && state.boxStart && state.boxEnd) {
       const guardsInBox = unitsInBox("monsters", state.boxStart, state.boxEnd);
       const raidersInBox = unitsInBox("raiders", state.boxStart, state.boxEnd);
+      const left = Math.min(state.boxStart.x, state.boxEnd.x);
+      const right = Math.max(state.boxStart.x, state.boxEnd.x);
+      const top = Math.min(state.boxStart.y, state.boxEnd.y);
+      const bottom = Math.max(state.boxStart.y, state.boxEnd.y);
+      const familiarsInBox = dungeon.livingRaiders()
+        .filter(u => u.familiar?.hp > 0 && WORLD.rowFloor(u.familiar.y) === floorView &&
+          u.familiar.x >= left - 0.3 && u.familiar.x <= right + 0.3 &&
+          u.familiar.y >= top - 0.3 && u.familiar.y <= bottom + 0.3)
+        .map(u => dungeon.familiarTarget(u.id)).filter(Boolean);
       const selected = selectedGuards();
-      if (battleOrderPick === "focus" && selected.length && raidersInBox.length) {
-        issueBoxFocus(selected, raidersInBox);
+      if (battleOrderPick === "focus" && selected.length && (raidersInBox.length || familiarsInBox.length)) {
+        if (raidersInBox.length) issueBoxFocus(selected, raidersInBox, "focus");
+        else issueBoxFocus(selected, familiarsInBox, "focusFamiliar");
       } else if (guardsInBox.length) {
         selection = guardsInBox.length === 1 ?
           { group: "monsters", key: guardsInBox[0].type, id: guardsInBox[0].id } :
@@ -3296,9 +3362,31 @@
       const point = pointerWorld(event);
       const cell = dungeon.cellAt(point.x,point.y);
       if (cell >= 0 && WORLD.floorOf(cell) === floorView) {
+        const petOwner = dungeon.units.find(unit => unit.hp > 0 && unit.familiar?.hp > 0 &&
+          unit.familiar.job && dungeon.distance(unit.familiar, point) < 0.28);
+        if (petOwner) {
+          issueBattleOrder("focusFamiliar", petOwner.id);
+          return;
+        }
         const unit = unitAtPointer(cell,point);
-        issueBattleOrder(unit?.faction === "raiders" && unit.hp > 0 ? "focus" : "move",
-          unit?.faction === "raiders" && unit.hp > 0 ? unit.id : cell);
+        if (unit?.faction === "raiders" && unit.hp > 0) {
+          issueBattleOrder("focus", unit.id);
+          return;
+        }
+        const setup = MECHANISMS.trigger(dungeon, cell);
+        if (setup && ["lever", "holdLever"].includes(setup.type)) {
+          issueBattleOrder("lever", cell);
+          return;
+        }
+        if (setup?.type === "plate" && dungeon.raid?.mechanisms?.signals[cell]?.weight) {
+          issueBattleOrder("clearWeight", cell);
+          return;
+        }
+        issueBattleOrder("move", cell);
+        if (setup?.type === "plate" && setup.faction === "raiders" &&
+            selectedGuards().some(g => MECHANISMS.canOperate(dungeon, g))) {
+          message("守军已前往踩住压力板（注意：该踏板当前设为仅由冒险者触发）。");
+        }
         return;
       }
     }
