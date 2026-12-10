@@ -4,7 +4,7 @@
         ['players','玩家与资金','backpack'],['approvals','待办审批','scroll-text'],
         ['shop','商城供货','layout-grid'],['economy','时间与经济','gem'],['territories','领地分派','box'],['factions','势力关系','shield'],
         ['checkins','打卡与赛事','circle'],['personnel','人员档案','box'],
-        ['monsters','怪物图鉴','swords'],['wanted','通缉令','shield'],
+        ['monsters','怪物图鉴','swords'],['minigames','地牢战绩','swords'],['wanted','通缉令','shield'],
         ['research','科研工程','wand'],['images','图像素材','layout-grid']
     ];
     let active='players',mounted=false;
@@ -30,13 +30,13 @@
             host.append(page);
             const button=document.createElement('button');button.type='button';button.dataset.adminTarget=id;button.setAttribute('aria-controls',page.id);
             button.innerHTML=root.ShopShelf.icon(icon);const name=document.createElement('span');name.textContent=label;button.append(name);
-            button.onclick=()=>select(id);nav.append(button);
+            button.onclick=()=>{select(id);if(id==='minigames')root.DMDungeonStats?.onTabOpen?.();};nav.append(button);
             const option=document.createElement('option');option.value=id;option.textContent=label;mobile.append(option);
         }
         // Move, never clone: existing IDs, handlers, selections and form drafts survive.
         document.getElementById('admin-target-slot').append(document.getElementById('adm-user-list'));
         document.getElementById('admin-legacy-layout').hidden=true;
-        mobile.addEventListener('change',()=>select(mobile.value));
+        mobile.addEventListener('change',()=>{select(mobile.value);if(mobile.value==='minigames')root.DMDungeonStats?.onTabOpen?.();});
         select(active);
     }
     root.AdminConsole={mount,select,open:mount,pages};

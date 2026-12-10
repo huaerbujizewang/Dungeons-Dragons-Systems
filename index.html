@@ -42,8 +42,9 @@
     <script src="shop-source-books.js?v=20261023-polish1"></script>
     <link rel="stylesheet" href="shop-source-books.css?v=20261021-books">
     <link rel="stylesheet" href="shop-scene.css?v=20261023-polish1">
-    <link rel="stylesheet" href="admin-console.css?v=20261022-discounts1">
-    <script src="admin-console.js?v=20261118-factions1"></script>
+    <link rel="stylesheet" href="admin-console.css?v=20261210-dmstats1">
+    <script src="admin-console.js?v=20261210-dmstats1"></script>
+    <script src="dm-dungeon-stats.js?v=20261210-dmstats1"></script>
     <script src="shop-supply.js?v=20261024-addiction1"></script>
     <script src="shop-discounts.js?v=20261022-discounts1"></script>
     <script src="shop-scene.js?v=20261022-dialogue-smile1" defer></script>
@@ -3434,6 +3435,46 @@
         <button onclick="uploadPoolStand()">上传立绘</button>
     </div>
 </div>
+
+            <div class="admin-box" data-admin-page="minigames" id="dm-dungeon-stats-box" style="border:1px solid #397459; padding:15px; border-radius:8px; background:#f8fbf9;">
+                <h3 style="margin-top:0; color:#274e3a;">🏰 地牢营造 · 玩家角色战绩</h3>
+                <div class="dm-dungeon-toolbar">
+                    <select id="dm-dungeon-account-filter" aria-label="按账号筛选"></select>
+                    <input id="dm-dungeon-search" type="text" placeholder="搜索玩家角色名或账号邮箱...">
+                    <select id="dm-dungeon-sort" aria-label="排序方式">
+                        <option value="bosses">按击败主线关数</option>
+                        <option value="day">按最高经营天数</option>
+                        <option value="updated">按最近保存时间</option>
+                        <option value="name">按角色名称</option>
+                    </select>
+                    <label><input id="dm-dungeon-only-saved" type="checkbox"> 只看已有存档</label>
+                    <button type="button" id="dm-dungeon-follow-target">筛选当前目标账号</button>
+                    <button type="button" id="dm-dungeon-refresh">刷新战绩</button>
+                </div>
+                <div class="dm-dungeon-meta-bar">
+                    <span id="dm-dungeon-count">—</span>
+                    <span id="dm-dungeon-status" role="status">等待加载</span>
+                </div>
+                <div class="dm-dungeon-table-wrap">
+                    <table class="dm-dungeon-table">
+                        <thead>
+                            <tr>
+                                <th>玩家角色</th>
+                                <th>所属账号</th>
+                                <th>主线通关进度</th>
+                                <th>最高天数</th>
+                                <th>存档槽概览</th>
+                                <th>最近云端同步</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dm-dungeon-list-body">
+                            <tr><td colspan="7" class="dm-dungeon-empty">打开本页后自动加载。</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div id="dm-dungeon-detail"></div>
+            </div>
 
             <div class="admin-box" data-admin-page="personnel" style="border:1px solid #822000; padding:15px; border-radius:8px; background:#fffcf0;">
                 <h3 style="margin-top:0; color:#822000;">📜 人员 / 社会连结 JSON</h3>
@@ -8048,6 +8089,7 @@ async function loadGold() {
             AdminConsole.open();
             ShopSupply.open(supabaseClient, myId, () => selectedUserId);
             ShopDiscounts.open(supabaseClient, myId, () => selectedUserId);
+            window.DMDungeonStats?.open(supabaseClient, myId, () => selectedUserId, () => currentUserRole);
             initNewEmployeeForm();
             if (typeof loadPendingRequests === 'function') {
                 loadPendingRequests(); 

@@ -83,3 +83,48 @@
     #admin-panel .admin-supply-categories { grid-template-columns:1fr 1fr; }
     #admin-panel .restock-grid { grid-template-columns:minmax(0,1fr) 60px 60px; }
 }
+#admin-panel .dm-dungeon-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:12px; }
+#admin-panel .dm-dungeon-toolbar select,#admin-panel .dm-dungeon-toolbar input[type='text'] { min-width:150px; }
+#admin-panel .dm-dungeon-toolbar label { display:inline-flex; align-items:center; gap:5px; font-size:13px; }
+#admin-panel .dm-dungeon-toolbar button,#admin-panel .dm-dungeon-inspect-btn,#admin-panel #dm-dungeon-export-btn { padding:7px 12px; border:1px solid #8ca799; border-radius:4px; background:#fff; color:#274e3a; font-size:12px; font-weight:700; }
+#admin-panel #dm-dungeon-refresh { background:#326b4f; color:#fff; border-color:#326b4f; }
+#admin-panel .dm-dungeon-meta-bar { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:12px; color:#55675c; margin-bottom:10px; }
+#admin-panel .dm-dungeon-table-wrap { overflow:auto; max-height:320px; border:1px solid #dce4df; border-radius:4px; background:#fff; }
+#admin-panel .dm-dungeon-table { width:100%; min-width:740px; border-collapse:collapse; font-size:12px; }
+#admin-panel .dm-dungeon-table th { position:sticky; top:0; background:#edf4ef; z-index:1; text-align:left; padding:9px 10px; border-bottom:1px solid #dce4df; color:#274e3a; }
+#admin-panel .dm-dungeon-table td { padding:8px 10px; border-bottom:1px solid #eef2ef; vertical-align:middle; }
+#admin-panel .dm-dungeon-row.is-selected { background:#eaf4ee; }
+#admin-panel .dm-dungeon-slots-cell { max-width:260px; color:#4c6255; }
+#admin-panel .dm-dungeon-pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; background:#eef2ef; color:#496052; font-weight:700; white-space:nowrap; }
+#admin-panel .dm-dungeon-pill.is-progress { background:#fff3d6; color:#9a6500; }
+#admin-panel .dm-dungeon-pill.is-clear { background:#d8f1e3; color:#19623d; }
+#admin-panel #dm-dungeon-detail { margin-top:18px; border:1px solid #dce4df; border-radius:6px; padding:16px; background:#fafcfb; }
+#admin-panel .dm-dungeon-detail-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
+#admin-panel .dm-dungeon-detail-head h4 { margin:0 0 4px; font-size:17px; color:#274e3a; }
+#admin-panel .dm-dungeon-detail-head small { color:#617169; font-size:12px; }
+#admin-panel .dm-dungeon-slot-tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px; }
+#admin-panel .dm-dungeon-slot-tab { padding:6px 12px; border:1px solid #c6d0ca; border-radius:4px; background:#fff; color:#496052; font-size:12px; }
+#admin-panel .dm-dungeon-slot-tab.is-active { background:#326b4f; color:#fff; border-color:#326b4f; font-weight:700; }
+#admin-panel .dm-dungeon-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:14px; }
+#admin-panel .dm-dungeon-kpi { background:#fff; border:1px solid #dce4df; border-radius:4px; padding:10px 12px; }
+#admin-panel .dm-dungeon-kpi small { display:block; font-size:11px; color:#617169; margin-bottom:4px; }
+#admin-panel .dm-dungeon-kpi strong { font-size:14px; color:#194e3d; }
+#admin-panel .dm-dungeon-section { margin-top:14px; padding-top:14px; border-top:1px solid #e4e9e5; }
+#admin-panel .dm-dungeon-section h5 { margin:0 0 10px; font-size:14px; color:#274e3a; }
+#admin-panel .dm-dungeon-boss-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; }
+#admin-panel .dm-dungeon-boss-card { border:1px solid #dce4df; border-radius:4px; background:#fff; padding:10px 12px; display:flex; flex-direction:column; gap:4px; font-size:12px; }
+#admin-panel .dm-dungeon-boss-card.is-clear { border-color:#78be97; background:#f2fbf6; }
+#admin-panel .dm-dungeon-boss-card.is-progress { border-color:#e6c471; background:#fffcf2; }
+#admin-panel .dm-dungeon-boss-card.is-warn { border-color:#e59866; background:#fff7f0; }
+#admin-panel .dm-dungeon-boss-card small { color:#617169; }
+#admin-panel .dm-dungeon-boss-card span { font-weight:700; color:#274e3a; }
+#admin-panel .dm-dungeon-meta-line { font-size:13px; line-height:1.7; color:#293c35; margin-bottom:8px; }
+#admin-panel .dm-dungeon-roster-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-top:8px; }
+#admin-panel .dm-dungeon-roster-grid small { display:block; font-size:12px; font-weight:700; color:#496052; margin-bottom:6px; }
+#admin-panel .dm-dungeon-chip { display:inline-block; margin:2px 4px 2px 0; padding:2px 8px; border-radius:4px; background:#edf4ef; border:1px solid #d2e0d7; font-size:12px; color:#274e3a; }
+#admin-panel .dm-dungeon-muted { color:#748277; font-size:12px; }
+#admin-panel .dm-dungeon-empty { text-align:center; padding:18px; color:#617169; font-size:13px; }
+#admin-panel .dm-dungeon-alert { padding:8px 12px; border-radius:4px; background:#fff8e6; border:1px solid #f0d58c; color:#805b00; font-size:12px; margin-bottom:10px; }
+#admin-panel .dm-dungeon-alert.is-danger { background:#fdecea; border-color:#e6a39c; color:#9b2c23; }
+#admin-panel .dm-dungeon-logs { max-height:170px; overflow:auto; border:1px solid #dce4df; border-radius:4px; background:#fff; padding:8px 10px; font-size:12px; line-height:1.6; }
+#admin-panel .dm-dungeon-logs small { color:#748277; font-family:monospace; margin-right:6px; }
