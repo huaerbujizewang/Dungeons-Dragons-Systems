@@ -1,11 +1,16 @@
 * { box-sizing: border-box; }
 body { margin: 0; color: #292b30; background: #f5f6f8; font: 15px/1.5 system-ui,sans-serif; }
-.bar { display:flex; align-items:center; gap:14px; padding:10px 20px; flex-wrap:wrap; border-bottom:1px solid #ccd0d6; background:white; }
+.bar { display:flex; align-items:center; gap:10px; padding:10px 18px; flex-wrap:wrap; border-bottom:1px solid #ccd0d6; background:white; }
 h1 { font-size:19px; margin:0; } h2 { font-size:24px; }
-a { color:#375b72; } #identity { font-weight:600; } #save-status { flex:1; font-size:13px; }
-button { padding:9px 14px; border:1px solid #bfc4cd; border-radius:5px; background:white; color:inherit; cursor:pointer; font:inherit; }
+a { color:#375b72; } #identity { font-weight:600; } #save-status { flex:1; font-size:13px; min-width:120px; }
+button, select { padding:8px 12px; border:1px solid #bfc4cd; border-radius:5px; background:white; color:inherit; font:inherit; }
+button { cursor:pointer; }
 button:hover { background:#e9edf2; } button:disabled { cursor:wait; opacity:.6; }
-button:focus-visible,a:focus-visible { outline:3px solid #40789b; outline-offset:3px; }
+button:focus-visible,a:focus-visible,select:focus-visible { outline:3px solid #40789b; outline-offset:2px; }
+.danger-btn { color:#a6362c; border-color:#dca8a3; background:#fff7f6; }
+.danger-btn:hover { background:#fdeae8; }
+.primary-btn { background:#2f637e; color:#fff; border-color:#2f637e; }
+.primary-btn:hover { background:#255168; }
 #lobby { max-width:1000px; margin:40px auto; padding:0 24px; }
 .characters { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:16px; margin:24px 0; }
 .character { display:flex; gap:14px; align-items:center; text-align:left; min-height:88px; }
@@ -13,4 +18,22 @@ button:focus-visible,a:focus-visible { outline:3px solid #40789b; outline-offset
 .actions { display:flex; flex-wrap:wrap; gap:12px; }
 #game-host iframe { width:100%; height:calc(100dvh - 65px); display:block; border:0; background:#15191b; }
 [hidden] { display:none !important; }
-@media(max-width:600px) { .bar { gap:9px; padding:10px; } #save-status { flex-basis:100%; } #lobby { margin:24px auto; } #game-host iframe { height:calc(100dvh - 130px); } }
+#storage-modal { width:min(860px, 94vw); max-height:88vh; border:1px solid #bfc4cd; border-radius:8px; padding:18px 20px; background:#fff; color:#292b30; }
+#storage-modal::backdrop { background:rgba(15, 23, 30, 0.55); }
+#storage-modal .modal-head { display:flex; justify-content:space-between; align-items:center; gap:12px; padding-bottom:10px; border-bottom:1px solid #e4e7ec; }
+#storage-modal .modal-head h2 { margin:0; font-size:19px; }
+#storage-modal .modal-status { min-height:20px; margin:8px 0; font-size:13px; color:#2f637e; }
+#storage-modal .storage-section { margin-top:14px; padding-top:12px; border-top:1px solid #eceff3; }
+#storage-modal .section-head { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+#storage-modal .section-head h3 { margin:0; font-size:15px; }
+#storage-modal .section-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+#storage-modal .summary-bar { font-size:13px; color:#525866; background:#f7f8fa; border:1px solid #e4e7ec; border-radius:5px; padding:8px 10px; margin-bottom:8px; }
+#storage-modal .storage-list { display:flex; flex-direction:column; gap:8px; max-height:240px; overflow:auto; }
+#storage-modal .storage-card { border:1px solid #dfe3ea; border-radius:6px; padding:10px 12px; background:#fafbfc; font-size:13px; }
+#storage-modal .storage-card-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px; }
+#storage-modal .storage-card-meta { color:#5a6270; font-size:12px; line-height:1.6; }
+#storage-modal .slot-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+#storage-modal .slot-chip { background:#eef3f7; border:1px solid #d5e0ea; border-radius:4px; padding:2px 7px; font-size:12px; }
+#storage-modal details { margin-top:6px; }
+#storage-modal pre { margin:6px 0 0; padding:8px; background:#1e2329; color:#e6edf3; border-radius:4px; font-size:12px; max-height:160px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+@media(max-width:600px) { .bar { gap:8px; padding:10px; } #save-status { flex-basis:100%; } #lobby { margin:24px auto; } #game-host iframe { height:calc(100dvh - 160px); } }

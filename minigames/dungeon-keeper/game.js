@@ -102,10 +102,12 @@
     return WORLD.migrate(migrated);
   }
 
-  function makeSave() {
+  function makeSave(includeHistory = true) {
+    const state = dungeon.snapshot();
+    if (!includeHistory) state.history = [];
     return {
       format: 2, mode: sandbox ? "sandbox" : "campaign",
-      date: new Date().toISOString(), state: dungeon.snapshot(), known: [...known], seenRaiders,
+      date: new Date().toISOString(), state, known: [...known], seenRaiders,
       doors:[...doorDirections]
     };
   }
@@ -120,8 +122,8 @@
 
   function checkpointDay() {
     if (!activeSlot) return;
-    const recent = (read(modeKey("days")) ?? []).filter(entry => entry.day < dungeon.raidDay).slice(-2);
-    const save = makeSave();
+    const recent = (read(modeKey("days")) ?? []).filter(entry => entry.day < dungeon.raidDay).slice(-1);
+    const save = makeSave(false);
     if (dungeon.openingDay && save.state.campaign.stage === "battle") {
       save.state.campaign = {...save.state.campaign,stage:"start",line:0};
     }
@@ -137,7 +139,7 @@
         `重新开始第 ${target.day} 天？其后的进度会从当前自动档撤回。` :
         `回到第 ${target.day} 天出征前？其后的进度会从当前自动档撤回。`)) return;
     const days = read(modeKey("days")) ?? [];
-    if (!fileReady(target.save) || !write(modeKey("beforeRewind"),{...makeSave(),days,discoveries}) ||
+    if (!fileReady(target.save) || !write(modeKey("beforeRewind"),{...makeSave(false),days,discoveries}) ||
         !write(modeKey("auto"),target.save)) {
       message("无法读取回退档或保留当前进度。");
       return;
@@ -3739,7 +3741,7 @@
     el("save").showModal();
   };
   el("save-now").onclick = () => {
-    const saved = write(modeKey("manual"), makeSave());
+    const saved = write(modeKey("manual"), makeSave(false));
     el("load-now").disabled = !saved && !payload(read(modeKey("manual")));
     setText("save-status", saved ? "已保存手动存档。" : "浏览器存储不可用，可以导出存档。");
   };

@@ -4,16 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>小游戏</title>
-  <link rel="stylesheet" href="minigames.css">
+  <link rel="stylesheet" href="minigames.css?v=20261211-storage2">
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="minigame-storage.js"></script>
-  <script defer src="minigames.js?v=0.14.6-breach-timeout"></script>
+  <script defer src="minigame-storage.js?v=20261211-storage2"></script>
+  <script defer src="minigames.js?v=20261211-storage2"></script>
 </head>
 <body>
   <header class="bar">
     <a href="index.html">返回系统</a><h1>小游戏</h1>
     <span id="identity"></span><span id="save-status" role="status" aria-live="polite"></span>
-    <button id="sync" hidden>保存到云端</button><button id="switch" hidden>切换角色</button>
+    <button id="sync" hidden>保存到云端</button>
+    <button id="reload-db" hidden>读取数据库</button>
+    <button id="switch" hidden>切换角色</button>
+    <button id="storage-open" type="button">查看本机/云端存档</button>
+    <button id="reset-local" type="button" class="danger-btn">重置本机存储</button>
   </header>
   <main id="lobby">
     <h2>地牢营造</h2>
@@ -23,5 +27,38 @@
       <button id="backup" hidden>下载本机备份</button><button id="cloud" hidden>读取云端存档</button></div>
   </main>
   <div id="game-host"></div>
+
+  <dialog id="storage-modal" aria-labelledby="storage-modal-title">
+    <div class="modal-head">
+      <h2 id="storage-modal-title">存储与数据库存档管理</h2>
+      <button id="storage-close" type="button">关闭</button>
+    </div>
+    <div id="storage-modal-status" class="modal-status" role="status"></div>
+
+    <section class="storage-section">
+      <div class="section-head">
+        <h3>1. 本机缓存（localStorage + IndexedDB）</h3>
+        <div class="section-actions">
+          <button id="modal-refresh-local" type="button">刷新本机状态</button>
+          <button id="modal-reset-local" type="button" class="danger-btn">一键清空本机小游戏缓存</button>
+        </div>
+      </div>
+      <div id="local-storage-summary" class="summary-bar"></div>
+      <div id="local-storage-list" class="storage-list"></div>
+    </section>
+
+    <section class="storage-section">
+      <div class="section-head">
+        <h3>2. 数据库云端存档（Supabase）</h3>
+        <div class="section-actions">
+          <select id="db-character-select" aria-label="选择要查看的角色"></select>
+          <button id="modal-load-db" type="button">读取数据库内容</button>
+          <button id="modal-apply-db" type="button" class="primary-btn" hidden>用数据库存档重开当前角色</button>
+        </div>
+      </div>
+      <div id="db-storage-summary" class="summary-bar">点击「读取数据库内容」可查看该角色目前在云端保存的存档详情。</div>
+      <div id="db-storage-detail" class="storage-list"></div>
+    </section>
+  </dialog>
 </body>
 </html>
