@@ -4172,7 +4172,7 @@ class Dungeon {
     const point = this.point(focus.cell);
     const allies = this.livingRaiders();
     if (this.clock >= (unit.ready ?? 0)) {
-      if (this.facilityWeapon(unit,stats,point,false)) return false;
+      if (this.distance(unit, point) <= stats.sight && this.facilityWeapon(unit,stats,point,false)) return false;
       const fromBlocked = here !== focus.from && this.allyCellClaimed(unit, focus.from, allies);
       if (fromBlocked || !this.advancedSafeRoute(unit,focus.from) || this.distance(unit,this.point(focus.from)) > 4) {
         let altFrom = null;
@@ -4182,7 +4182,8 @@ class Dungeon {
           const { cell } = entry;
           if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
           if (cell !== here && this.allyCellClaimed(unit, cell, allies)) continue;
-          if (this.facilityWeapon(unit, stats, point, false, this.point(cell))) {
+          const spot = this.point(cell);
+          if (this.distance(spot, point) <= stats.sight && this.facilityWeapon(unit, stats, point, false, spot)) {
             altFrom = cell;
             break;
           }
@@ -4285,7 +4286,7 @@ class Dungeon {
     const allies = this.livingRaiders();
     const spotted = target => allies.some(ally =>
       ally.deviceCover?.cell === target.cell ||
-      (this.sight(ally, target) && this.distance(ally, target) <= DATA.raiders[ally.type].sight + 1));
+      (this.sight(ally, target) && this.distance(ally, target) <= DATA.raiders[ally.type].sight));
     const facilities = [
       ...this.trapStates.map(trap => this.turretTarget(trap.cell)).filter(t => t && this.canFight(t)),
       ...((stats.sabotage || (advanced && ranged)) ?
@@ -4336,9 +4337,9 @@ class Dungeon {
     const holdingScore = holding ? facilityCellScore(here, 0, holding, holdingRanged, allyPoints) : Infinity;
     const motion = this.stateFor(unit);
     const reachable = this.reachableCells(here, null, tiles, unit);
-    let sawFacility = Boolean(holding);
+    let sawFacility = null;
     for (const target of facilities) {
-      if (this.sight(unit, target) && this.distance(unit, target) <= stats.sight + 2) sawFacility = true;
+      if (!sawFacility && this.sight(unit, target) && this.distance(unit, target) <= stats.sight) sawFacility = target;
       let best = null;
       let bestScore = Infinity;
       for (const entry of reachable) {
@@ -4347,6 +4348,7 @@ class Dungeon {
         if (!WORLD.walkable(tiles[cell]) || unit.knownTraps?.includes(cell)) continue;
         if ((cell !== here || sharingTile) && this.allyCellClaimed(unit, cell, allies)) continue;
         const point = this.point(cell);
+        if (this.distance(point, target) > stats.sight) continue;
         const weapon = this.facilityWeapon(unit, stats, target, target.kind === "turret", point);
         if (!weapon) continue;
         const isRanged = weapon.ranged ?? weapon.range > 5;
@@ -4370,9 +4372,14 @@ class Dungeon {
       unit.facing = Math.atan2(holding.y - unit.y, holding.x - unit.x);
       return true;
     }
-    if (sawFacility && allies.length > 1) {
+    const allyEngaging = sawFacility && allies.some(ally => ally !== unit && (
+      ally.deviceCover?.cell === sawFacility.cell ||
+      (this.sight(ally, sawFacility) && this.distance(ally, sawFacility) <= DATA.raiders[ally.type].sight &&
+        this.facilityWeapon(ally, this.unitStats("raiders", ally.type, ally.level), sawFacility, sawFacility.kind === "turret"))
+    ));
+    if (sawFacility && allies.length > 1 && allyEngaging) {
       unit.step = null;
-      unit.facing = Math.atan2(facilities[0].y - unit.y, facilities[0].x - unit.x);
+      unit.facing = Math.atan2(sawFacility.y - unit.y, sawFacility.x - unit.x);
       return true;
     }
     return false;
@@ -5470,7 +5477,7 @@ class Dungeon {
     const activeContact = [...this.contacts.values()].some(contact => contact.until > this.clock);
     const activeTurret = this.trapStates.some(trap => !trap.disabled && this.trapStats(trap.type).turret &&
       this.livingRaiders().some(ally => ally.deviceCover?.cell === trap.cell ||
-        (this.sight(ally, this.point(trap.cell)) && this.distance(ally, this.point(trap.cell)) <= DATA.raiders[ally.type].sight + 1)));
+        (this.sight(ally, this.point(trap.cell)) && this.distance(ally, this.point(trap.cell)) <= DATA.raiders[ally.type].sight)));
     if (!activeContact && !activeTurret && !MECHANISMS.waitForClue(this,leader)) this.retreat("视野已扫过所有可达区域，冒险队开始撤离。");
   }
 
@@ -5889,7 +5896,7 @@ class Dungeon {
     if (progressed) return;
     const fightingFacility = !raid.retreat && survivors.some(unit => unit.deviceCover?.until > this.clock ||
       this.trapStates.some(trap => !trap.disabled && this.trapStats(trap.type).turret &&
-        this.sight(unit, this.point(trap.cell)) && this.distance(unit, this.point(trap.cell)) <= DATA.raiders[unit.type].sight + 1));
+        this.sight(unit, this.point(trap.cell)) && this.distance(unit, this.point(trap.cell)) <= DATA.raiders[unit.type].sight));
     if (stalledFor >= 3 && !recovery.replanned && !fightingFacility) {
       recovery.replanned = true;
       raid.search.planAt = 0;
