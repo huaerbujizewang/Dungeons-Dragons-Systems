@@ -24,6 +24,7 @@
     <script src="character-equipment.js?v=20261102-equipment2"></script>
     <link rel="stylesheet" href="character-equipment.css?v=20261102-equipment2">
     <script src="stocks.js?v=20261020-ledger"></script>
+    <script src="kafari-campaign.js?v=1"></script>
     <script src="assets/vendor/marked/marked.umd.js?v=17.0.5"></script>
     <script src="shop-loading.js?v=20261022-loading1"></script>
     <script src="shop-item-details.js?v=20261023-polish1"></script>
@@ -612,6 +613,21 @@
         .checkin-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:10px; }
         .checkin-card { border:1px solid #e0e6e4; border-radius:8px; padding:12px; background:#fff; min-height:104px; box-shadow:0 3px 10px rgba(0,0,0,0.035); }
         .checkin-card.done { border-color:#16a085; background:#f4fffb; }
+        .checkin-card-link { display:block; color:inherit; text-decoration:none; }
+        .checkin-card-link:hover,.checkin-card-link:focus-visible { border-color:#168374; }
+        .kafari-dialog { box-sizing:border-box; width:min(1500px,100% - 20px); height:calc(100% - 20px); max-width:none; max-height:none; padding:0; border:1px solid #687c87; border-radius:8px; }
+        .kafari-dialog[open] { display:grid; grid-template-rows:auto minmax(0,1fr); }
+        .kafari-dialog::backdrop { background:#0b1824b8; }
+        .kafari-dialog > header { padding:8px 12px; display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; background:#eef6f5; color:#14343c; }
+        .kafari-actions { margin-left:auto; display:flex; gap:6px; }
+        .kafari-dialog button { padding:6px 10px; border:1px solid #709390; border-radius:5px; background:#fff; color:#18353d; cursor:pointer; }
+        .kafari-body { min-height:0; overflow:auto; }
+        .kafari-body iframe { display:block; width:100%; height:100%; border:0; }
+        .kafari-body iframe[hidden] { display:none; }
+        .kafari-roster { width:min(620px,100%); box-sizing:border-box; padding:16px; margin:auto; }
+        .kafari-roster-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:8px 16px; margin:16px 0; }
+        .kafari-roster label { display:flex; align-items:center; gap:6px; overflow-wrap:anywhere; }
+        .kafari-roster button + button { margin-left:6px; }
         .checkin-card-head { display:flex; justify-content:space-between; gap:8px; align-items:flex-start; }
         .checkin-no { color:#7f8c8d; font-size:0.78em; font-weight:bold; }
         .checkin-place { font-weight:bold; font-size:1.08em; color:#25322f; }
@@ -5485,8 +5501,12 @@ const COC7TH_SPELLCASTER_TEMPLATE = {
             const stamp = done && checkedDate
                 ? formatWorldDate(checkedDate)
                 : '未打卡';
+            const cardClass = `checkin-card ${done ? 'done' : ''}`;
+            const start = point.no === 19
+                ? `<a class="${cardClass} checkin-card-link" href="#kafari" onclick="event.preventDefault(); openKafariMap()" aria-label="打开卡法瑞航海图">`
+                : `<div class="${cardClass}">`;
             return `
-                <div class="checkin-card ${done ? 'done' : ''}">
+                ${start}
                     <div class="checkin-card-head">
                         <div>
                             <div class="checkin-no">#${point.no}</div>
@@ -5495,7 +5515,7 @@ const COC7TH_SPELLCASTER_TEMPLATE = {
                         </div>
                         <div class="checkin-stamp ${done ? '' : 'pending'}">${escapeHTML(stamp)}</div>
                     </div>
-                </div>
+                ${point.no === 19 ? '</a>' : '</div>'}
             `;
         }).join('');
     }
@@ -7698,6 +7718,41 @@ async function login() {
 
 let currentDate = { year: 1494, month: 2, day: 12 }; // 默认值
 
+    const kafariCampaign = KafariCampaign.create({
+        client: supabaseClient,
+        prepare: prepareKafariDateChange,
+        settleStocks: (account, previous, next) => applyStockDateChange(previous, next, account),
+        financeClient: date => FinanceLedger.withContext(supabaseClient, {
+            source:'city_settlement', title:'卡法瑞航海团月度财务结算', details:{ settlement_date:date }
+        }),
+        onDateChanged: loadUserDate
+    });
+
+    function openKafariMap() {
+        if (viewingUserId) return kafariCampaign.open(viewingUserId, isCurrentAdmin());
+    }
+
+    async function prepareKafariDateChange(id, oldDate, date, settleCity) {
+        const days = KafariCampaign.toDay(date) - KafariCampaign.toDay(oldDate);
+        const finances = [];
+        let tech = null;
+        if (days > 0) {
+            tech = await advanceTechTreeResearch(id, days, { preview:true });
+            if (settleCity) {
+                const fromMonth = Math.floor(KafariCampaign.toDay(oldDate) / 30);
+                const toMonth = Math.floor(KafariCampaign.toDay(date) / 30);
+                if(fromMonth < toMonth){
+                    const rows = await calculateCityNetIncome(id, { preview:true });
+                    for (let month=fromMonth; month<toMonth; month++) {
+                        const period=KafariCampaign.toDate(month*30);
+                        finances.push(...rows.map(row=>({...row,year:period.year,month:period.month})));
+                    }
+                }
+            }
+        }
+        return { id, old_date:oldDate, tech, finances };
+    }
+
     // 1. 修改加载时间函数：顺便把时间填入输入框
     async function loadUserDate() {
         const { data: prof } = await supabaseClient.from('profiles').select('world_date').eq('id', viewingUserId).single();
@@ -7726,6 +7781,12 @@ let currentDate = { year: 1494, month: 2, day: 12 }; // 默认值
     const nD = parseInt(document.getElementById('time-day').value);
 
     if (!nY || !nM || !nD) return alert('日期格式不对');
+
+    try {
+        const linked = await kafariCampaign.changeDate(viewingUserId, {year:nY,month:nM,day:nD}, () =>
+            confirm('检测到跨月调整！是否结算卡法瑞航海团所有参团账号的城市财务？\n[确定] 结算财务并调整日期\n[取消] 调整日期，不结算财务'));
+        if (linked) { await refreshAfterTimeChange(); return; }
+    } catch (error) { alert(error.message || '卡法瑞日期同步失败'); return; }
 
     // --- 计算天数差：用于科研进度精确推进 ---
     const oldTotal = (currentDate.year * 360) + (currentDate.month * 30) + currentDate.day;
@@ -7879,20 +7940,20 @@ async function loadGold() {
         }
     }
 
-    async function applyStockDateChange(oldDate, newDate) {
-        if (!window.BaichengStocks || !viewingUserId || !oldDate || !newDate) return;
+    async function applyStockDateChange(oldDate, newDate, accountId = viewingUserId) {
+        if (!window.BaichengStocks || !accountId || !oldDate || !newDate) return;
         const diff = BaichengStocks.compareDates(newDate, oldDate);
         if (diff > 0) {
             await BaichengStocks.settleStocksBetween({
                 client: supabaseClient,
-                accountId: viewingUserId,
+                accountId,
                 fromDate: oldDate,
                 toDate: newDate
             });
         } else if (diff < 0) {
             await BaichengStocks.rollbackStocksToDate({
                 client: supabaseClient,
-                accountId: viewingUserId,
+                accountId,
                 targetDate: newDate
             });
         }
@@ -9727,16 +9788,17 @@ async function adjustUserGold(direction) {
         }
         hideLoading();
     }
-async function advanceTechTreeResearch(targetUserId, daysPassed) {
+async function advanceTechTreeResearch(targetUserId, daysPassed, options = {}) {
     if (!targetUserId || !daysPassed || daysPassed <= 0) return { completed: 0, advanced: 0 };
 
     const { data, error } = await supabaseClient
         .from('tech_tree_state')
-        .select('researched_ids, slots')
+        .select('researched_ids, slots, updated_at')
         .eq('user_id', targetUserId)
         .maybeSingle();
 
     if (error || !data) {
+        if (options.preview) { if (error) throw error; return null; }
         if (error) console.warn('[tech_tree_state] 推进失败或状态表未就绪:', error.message || error);
         return { completed: 0, advanced: 0 };
     }
@@ -9754,7 +9816,7 @@ async function advanceTechTreeResearch(targetUserId, daysPassed) {
         if (total > 0 && progress >= total) {
             researched.add(slot.current_research);
             completed++;
-            if (typeof logAction === 'function') {
+            if (!options.preview && typeof logAction === 'function') {
                 logAction('科技树突破', `[${slot.research_name || slot.current_research}] 研发已完成！`);
             }
             return {
@@ -9777,6 +9839,7 @@ async function advanceTechTreeResearch(targetUserId, daysPassed) {
         };
     });
 
+    if (options.preview) return { slots, researched_ids:Array.from(researched), updated_at:data.updated_at };
     const { error: updateError } = await supabaseClient
         .from('tech_tree_state')
         .upsert({
@@ -9822,6 +9885,11 @@ async function advanceTime() {
             if (month > 12) { month = 1; year++; }
             
             const nextDate = { year, month, day };
+
+            if (await kafariCampaign.changeDate(viewingUserId, nextDate)) {
+                await refreshAfterTimeChange();
+                return;
+            }
 
             // 2. 自动扣款逻辑 (只针对 viewingUserId)
             if (day === 1) {
@@ -9902,7 +9970,7 @@ if (typeof loadAdminResearch === 'function') {
     }
 
     // --- 计算城市月度净收支 ---
-async function calculateCityNetIncome(targetUserId) {
+async function calculateCityNetIncome(targetUserId, options = {}) {
     const {data:workspace,error:territoryError}=await supabaseClient.rpc('get_player_territories',{p_account_id:targetUserId});
     if(territoryError)throw territoryError;
     if(workspace.finance_share_version!==1)throw Error('领地分成接口尚未更新，请DM完整运行最新版 player_territories.sql。');
@@ -9918,10 +9986,11 @@ async function calculateCityNetIncome(targetUserId) {
     if(statsErr)throw statsErr;
     if (!cities || cities.length === 0) {
         console.error("未能找到任何领地统计数据:", statsErr);
-        return 0;
+        return options.preview ? [] : 0;
     }
 
     let totalEmpireNetIncome = 0; // 用来累计全领地的总利润
+    const settlementRows = [];
 
     // 2. 遍历每一个城市独立核算
     for (const city of cities.filter(city=>assignedTerritories.has(city.location))) {
@@ -9941,6 +10010,7 @@ async function calculateCityNetIncome(targetUserId) {
         const employees = empRes.data || [];
 
         const result=TerritoryFinance.calculate(city,incomes,expenses,employees,assignedTerritories.get(loc).profit_share_percent);
+        if (options.preview) { settlementRows.push({ location:loc, ...result }); continue; }
         totalEmpireNetIncome += result.player_net_income;
 
         // --- 自动写入历史记录表 (增加 location 字段) ---
@@ -9965,7 +10035,7 @@ async function calculateCityNetIncome(targetUserId) {
 
     console.log(`[结算完毕] 领地总计月利润: ${formatCurrency(totalEmpireNetIncome)}`);
     // 最终返回给外层时，再次确保是完美的两份小数
-    return TerritoryFinance.round(totalEmpireNetIncome);
+    return options.preview ? settlementRows : TerritoryFinance.round(totalEmpireNetIncome);
 }
 
 
