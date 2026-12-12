@@ -1855,7 +1855,9 @@ const SIM=(()=>{
   const allowed=u=>visibility==='all'||visibility==='known'&&u.known;
   const caption=u=>u.flee?'避险中':guardId(u)?'护航中':u.to==='港外巡逻'&&moving(u)?'巡逻中':evading(u)?'避让中':chaseId(u)?'截击中':u.state==='dead'&&renewable(u)?'整编中':status[u.state];
   const typeName={player:'本船',pirate:'海贼团',merchant:'商船',navy:'海军',gold:'黄金王国'};
-  const ink=u=>u.type!=='pirate'?color[u.type]:['#ffc1b6','#ffafa3','#ff908c','#ff9582','#ffd298'][u.rank];
+  const pirateInk=['#ffc1b6','#ffafa3','#ff908c','#ff9582','#ffd298'];
+  const ink=u=>u.type!=='pirate'?color[u.type]
+    :pirateInk[u.rank]??(u.group==='两王五将'?pirateInk[sovereign(u)?4:3]:color.pirate);
   const screen=(x,y)=>[(x-cx)*z+cw/2,(y-cy)*z+ch/2];
   const code=u=>u.group==='两王五将'?u.name:(u.name.split('海贼团')[0]||u.name).slice(0,4)+' #'+u.base;
   let markers=[],tags=[],choices=[],pointer=null;

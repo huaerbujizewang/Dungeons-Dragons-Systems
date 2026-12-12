@@ -250,7 +250,7 @@
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=3';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=4';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
