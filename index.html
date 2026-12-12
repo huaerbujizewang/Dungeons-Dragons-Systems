@@ -3037,14 +3037,15 @@
                         <option value="CAPTURED">CAPTURED (已捕获)</option>
                         <option value="REVOKED">REVOKED (已撤销)</option>
                     </select>
-                    <input type="text" id="adm-wanted-source" placeholder="悬赏组织">
+                    <input type="text" id="adm-wanted-target-org" placeholder="所属组织（可选）" aria-label="通缉目标所属组织">
+                    <input type="text" id="adm-wanted-source" placeholder="悬赏发布方" aria-label="悬赏发布方">
                 </div>
                 <button onclick="addWantedPoster()" style="width:100%; background:#c0392b; color:white; border:none; padding:8px; border-radius:4px; font-weight:bold;">签发 / 更新</button>
     
                 <hr style="margin:15px 0;">
 
                 <!-- 批量导入 -->
-                <h4 style="margin:0 0 5px 0;">批量导入 / 更新 (名字,金额,组织,状态可选)</h4>
+                <h4 style="margin:0 0 5px 0;">批量导入 / 更新（姓名,金额,悬赏发布方,状态,所属组织；后两项可选）</h4>
                 <textarea id="adm-wanted-bulk" placeholder="玛尔佐拉,34500,龙巫教&#10;路人甲,500,领主联盟,CAPTURED" style="width:100%; height:60px; font-size:0.8em;"></textarea>
                 <button onclick="bulkAddWanted()" style="width:100%; margin-top:5px; border:1px solid #c0392b; color:#c0392b; background:none; padding:5px;">批量签发 / 更新</button>
 
@@ -3064,6 +3065,8 @@
                             <option value="REVOKED">REVOKED (已撤销)</option>
                         </select>
                         <input type="number" id="adm-wanted-bulk-amount" step="0.01" placeholder="新赏金" style="padding:5px;">
+                        <input type="text" id="adm-wanted-bulk-target-org" placeholder="新所属组织" aria-label="新所属组织">
+                        <label><input type="checkbox" id="adm-wanted-bulk-clear-target-org" onchange="document.getElementById('adm-wanted-bulk-target-org').disabled = this.checked"> 清空归属</label>
                     </div>
                     <button onclick="bulkUpdateWantedPosters()" style="width:100%; margin-top:5px; background:#34495e; color:white; border:none; padding:6px; border-radius:4px;">批量应用修改</button>
                 </div>
@@ -10697,7 +10700,7 @@ async function loadLoginLogs() {
         try {
             let changed = 0;
             for (const line of lines) {
-                const [name, amount, source, status] = line.split(',').map(part => part.trim());
+                const [name, amount, source, status, targetOrg] = line.split(',').map(part => part.trim());
                 if (!name) continue;
 
                 const payload = {
@@ -10707,6 +10710,7 @@ async function loadLoginLogs() {
                     source_org: source || 'UNKNOWN',
                     status_text: normalizeWantedStatus(status)
                 };
+                if (targetOrg) payload.target_org = targetOrg;
 
                 const { error } = await upsertWantedPoster(payload);
                 if (error) throw error;
@@ -10758,6 +10762,7 @@ async function loadLoginLogs() {
                     <input class="adm-wanted-check" type="checkbox" value="${p.id}">
                     <span>
                         <strong>${escapeHTML(p.target_name)}</strong>
+                        ${p.target_org?.trim() ? `<span> · 所属组织：${escapeHTML(p.target_org.trim())}</span>` : ''}
                         <span style="color:#999;">${escapeHTML(normalizeWantedStatus(p.status_text))}</span>
                     </span>
                     <span style="font-weight:bold; color:#c0392b;">${formatCurrency(p.bounty_amount || 0)}</span>
@@ -10778,7 +10783,7 @@ async function loadLoginLogs() {
 
         let request = supabaseClient
             .from('wanted_posters')
-            .select('id, target_name, bounty_amount, status_text, source_org')
+            .select('id, target_name, bounty_amount, status_text, source_org, target_org')
             .eq('user_id', selectedUserId)
             .order('bounty_amount', { ascending: false });
 
@@ -10801,9 +10806,14 @@ async function loadLoginLogs() {
         const ids = getCheckedWantedPosterIds();
         const statusRaw = document.getElementById('adm-wanted-bulk-status').value;
         const amountRaw = document.getElementById('adm-wanted-bulk-amount').value;
+        const orgInput = document.getElementById('adm-wanted-bulk-target-org');
+        const clearOrg = document.getElementById('adm-wanted-bulk-clear-target-org');
         const patch = {};
 
         if (statusRaw) patch.status_text = normalizeWantedStatus(statusRaw);
+        const targetOrg = orgInput.value.trim();
+        if (clearOrg.checked) patch.target_org = null;
+        else if (targetOrg) patch.target_org = targetOrg;
         if (amountRaw !== '') {
             const amount = parseCurrencyInput(amountRaw);
             if (Number.isNaN(amount) || amount < 0) return alert('赏金必须是非负数字，最多两位小数');
@@ -10811,11 +10821,12 @@ async function loadLoginLogs() {
         }
 
         if (ids.length === 0) return alert('请先勾选要修改的通缉令');
-        if (Object.keys(patch).length === 0) return alert('请选择新状态，或填写新赏金');
+        if (Object.keys(patch).length === 0) return alert('请填写要修改的状态、赏金或所属组织');
 
         const changes = [];
         if (patch.status_text) changes.push(`状态=${patch.status_text}`);
         if (patch.bounty_amount !== undefined) changes.push(`赏金=${formatCurrency(patch.bounty_amount)}`);
+        if ('target_org' in patch) changes.push(patch.target_org ? `所属组织=${patch.target_org}` : '清空所属组织');
         if (!confirm(`确定修改 ${ids.length} 份通缉令？\n${changes.join('，')}`)) return;
 
         showLoading();
@@ -10832,6 +10843,8 @@ async function loadLoginLogs() {
             alert('批量修改完成');
             document.getElementById('adm-wanted-bulk-status').value = '';
             document.getElementById('adm-wanted-bulk-amount').value = '';
+            orgInput.value = '';
+            orgInput.disabled = clearOrg.checked = false;
             await searchWantedPosters();
         } catch (error) {
             alert('批量修改失败: ' + error.message);
@@ -10847,6 +10860,8 @@ async function loadLoginLogs() {
         const amount = parseCurrencyInput(document.getElementById('adm-wanted-amount').value);
         const status = normalizeWantedStatus(document.getElementById('adm-wanted-status').value);
         const source = document.getElementById('adm-wanted-source').value.trim();
+        const orgInput = document.getElementById('adm-wanted-target-org');
+        const targetOrg = orgInput.value.trim();
         const avatarEl = document.getElementById('adm-wanted-avatar');
         const avatar = avatarEl ? avatarEl.value.trim() : '';
 
@@ -10859,6 +10874,7 @@ async function loadLoginLogs() {
             status_text: status,
             source_org: source || '艾尔莫瑞尔政务厅'
         };
+        if (targetOrg) payload.target_org = targetOrg;
         if (avatar) payload.avatar_url = avatar;
 
         showLoading();
@@ -10871,6 +10887,7 @@ async function loadLoginLogs() {
             document.getElementById('adm-wanted-name').value = '';
             document.getElementById('adm-wanted-amount').value = '';
             document.getElementById('adm-wanted-source').value = '';
+            orgInput.value = '';
         } catch (error) {
             alert('签发失败: ' + error.message);
         } finally {

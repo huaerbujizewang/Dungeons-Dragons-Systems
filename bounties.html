@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>赏金名录 - 艾尔莫瑞尔</title>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <style>
@@ -10,7 +11,7 @@
         .container { max-width: 1200px; margin: 0 auto; }
         .back-btn { padding: 8px 15px; border: 1px solid #333; text-decoration: none; color: #333; border-radius: 4px; font-family: sans-serif; margin-bottom: 20px; display: inline-block; }
         
-        .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 40px; margin-top: 40px; }
+        .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 40px; margin-top: 40px; }
 
         /* --- 海贼王风格悬赏令 --- */
         .wanted-poster {
@@ -30,13 +31,15 @@
         .wanted-status { font-size: 1.2em; font-weight: bold; color: #3d2b1f; border-top: 2px solid #3d2b1f; border-bottom: 2px solid #3d2b1f; display: inline-block; padding: 2px 20px; margin-bottom: 15px; }
         .source-org-text {
             margin-top: 15px;
-            font-size: 0.75em;
+            font-size: 0.85em;
             color: #3d2b1f;
-            font-family: 'Wanted', 'Impact', sans-serif;
-            letter-spacing: 1px;
-            text-transform: uppercase; 
-            opacity: 0.8;
+            font-family: system-ui, sans-serif;
+            border-top: 1px solid rgba(61, 43, 31, 0.2);
+            padding-top: 10px;
+            overflow-wrap: anywhere;
         }
+        .target-org-text { margin: -7px 0 14px; color: #554232; font: 0.95em system-ui, sans-serif; overflow-wrap: anywhere; }
+        @media (max-width: 480px) { body { padding: 18px; } .poster-grid { gap: 22px; margin-top: 24px; } }
         /* 头像框 */
         .wanted-photo-frame { width: 100%; aspect-ratio: 1 / 1; border: 4px solid #3d2b1f; background: #dcc4a1; overflow: hidden; margin-bottom: 20px; position: relative; }
         .wanted-photo { width: 100%; height: 100%; object-fit: cover; filter: sepia(0.4) contrast(1.1) grayscale(0.2); }
@@ -132,6 +135,12 @@
         loadPosters();
     }
 
+    function escapePosterText(value) {
+        const span = document.createElement('span');
+        span.textContent = value;
+        return span.innerHTML;
+    }
+
     async function loadPosters() {
     const { data: posters } = await supabaseClient
         .from('wanted_posters')
@@ -148,6 +157,8 @@
     }
 
     posters.forEach(p => {
+        const targetOrg = String(p.target_org ?? '').trim();
+        const issuer = String(p.source_org ?? '').trim() || '未知';
         const statusText = normalizeWantedStatus(p.status_text);
         const isCaptured = statusText === 'CAPTURED';
         const isRevoked = statusText === 'REVOKED';
@@ -174,23 +185,14 @@
                     ${uploadOverlay}
                 </div>
 
-                <div class="wanted-name">${p.target_name}</div>
+                <div class="wanted-name">${escapePosterText(p.target_name)}</div>
+                ${targetOrg ? `<div class="target-org-text">所属组织：${escapePosterText(targetOrg)}</div>` : ''}
 
                 <div class="bounty-amount">
                     <span>REWARD</span>$${p.bounty_amount.toLocaleString()} GP
                 </div>
 
-                <div style="
-                    margin-top: 15px;
-                    font-size: 0.75em;
-                    color: #3d2b1f;
-                    font-family: 'Wanted', sans-serif;
-                    letter-spacing: 1px;
-                    border-top: 1px solid rgba(61, 43, 31, 0.2);
-                    padding-top: 10px;
-                ">
-                    ISSUED BY: ${p.source_org || 'UNKNOWN AUTHORITY'}
-                </div>
+                <div class="source-org-text">悬赏发布方：${escapePosterText(issuer)}</div>
 
                 <div class="admin-controls">
                     ${statusBtns}
