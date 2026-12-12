@@ -2,7 +2,7 @@
     'use strict';
 
     const epoch = 528;
-    const lastDay = (10000 - epoch) * 360 - 1;
+    const lastDay = 3599;
     const pollMs = 2200;
     function toDay(date) {
         const { year, month, day } = date || {};
@@ -13,9 +13,12 @@
         return { year: epoch + Math.floor(day / 360), month: 1 + Math.floor(day % 360 / 30), day: 1 + day % 30 };
     }
     const hourDay = hour => Math.floor(hour / 24);
+    const validDay = day => Number.isInteger(day) && day >= 0 && day <= lastDay;
+    const validHour = hour => Number.isInteger(hour) && hour >= 0 && validDay(hourDay(hour));
+    const dateError = () => new Error('航海团日期异常，已停止同步。请先恢复正确的跑团日期。');
     const missingMigration = error => error.code === 'PGRST202';
 
-    function create({ client, prepare, settleStocks, financeClient, onDateChanged }) {
+    function create({ client, getDates, prepare, settleStocks, financeClient, onDateChanged }) {
         let active;
         let serial = Promise.resolve();
         const enqueue = fn => {
@@ -31,15 +34,21 @@
         const read = (account, revision = -1, campaign = null) => rpc('kafari_read', {
             p_account: account, p_revision: revision, p_campaign: campaign
         });
-        const needsDate = (state, hour) => state.members.some(m => toDay(m.date) !== hourDay(hour));
+        const needsDate = (state, hour) => hourDay(state.hour) !== hourDay(hour);
+        function checkState(state) {
+            if (!validHour(state.hour) || state.members?.some(m => toDay(m.date) !== hourDay(state.hour))) throw dateError();
+        }
 
         async function commit(state, hour, options = {}) {
+            checkState(state);
+            if(!validHour(hour))throw dateError();
             const { snapshot = null, views = [], city = true } = options;
             let accounts = [], db = client, lease = null;
             try {
                 if (needsDate(state, hour)) {
                     lease = await rpc('kafari_claim',{p_campaign:state.id,p_revision:state.revision});
                     const latest = await read(state.account, state.revision, state.id);
+                    checkState(latest);
                     const day = hourDay(hour), date = toDate(day);
                     accounts = await Promise.all(latest.members.map(m => prepare(m.id, m.date, date, city)));
                     if (accounts.some(a => a.finances.length)) db = await financeClient(date);
@@ -66,6 +75,7 @@
         function showStatus(ui, message) { ui.status.textContent = message; }
 
         async function mount(state, first) {
+            checkState(state);
             const { runtime, ui } = state;
             if (!state.dm) {
                 state.hasOrder = !!state.order;
@@ -73,14 +83,15 @@
                 showStatus(ui, state.view ? (state.hasOrder ? '指令待执行' : '玩家视角 · 暂停') : '等待 DM 同步海图');
                 return;
             }
-            if (state.snapshot) runtime.load(JSON.stringify(state.snapshot));
+            let crownRestored=false;
+            if (state.snapshot) crownRestored=runtime.load(JSON.stringify(state.snapshot));
             else if (!first) runtime.resetCampaign(state.hour);
             const rosterChanged=runtime.campaignRoster(state.members.map(m => m.id), state.account);
             if (runtime.time() < state.hour) {
                 showStatus(ui, '正在对齐主站日期…');
                 await runtime.catchUp(state.hour);
             }
-            if (runtime.applyOrders(state.members) || rosterChanged || state.needs_view || needsDate(state, state.hour) || state.snapshot?.t !== state.hour) {
+            if (runtime.applyOrders(state.members) || crownRestored || rosterChanged || state.needs_view || state.snapshot?.t !== state.hour) {
                 state.dirty = true;
                 await save(state);
             } else showStatus(ui, '团存档已同步');
@@ -108,6 +119,7 @@
             if (active !== state || state.runtime.busy()) return;
             const latest = await read(state.account, state.revision, state.id);
             if (!latest || latest.dm !== state.dm) throw Object.assign(new Error('海图访问权限已变化，请重新打开'),{code:'42501'});
+            checkState(latest);
             if (latest.revision !== state.revision) {
                 if (state.dm) state.runtime.pause();
                 const dateChanged=hourDay(latest.hour)!==hourDay(state.hour);
@@ -157,9 +169,11 @@
             return { box, status, body, actions };
         }
 
-        async function pickRoster(ui, account, campaign) {
-            const rows = await rpc('kafari_roster', { p_campaign: campaign });
-            if (!rows.length) throw new Error('没有可选账号；请确认玩家已分配给本 DM，且跑团日期不早于蒂尔兰历 528 年 1 月 1 日。');
+        async function pickRoster(ui, account, campaign, campaignHour) {
+            let rows = await rpc('kafari_roster', { p_campaign: campaign });
+            const dates = await getDates(rows.map(r=>r.id));
+            rows = rows.map(row=>({...row,day:toDay(dates.get(row.id))})).filter(row=>validDay(row.day));
+            if (!rows.length) throw new Error('没有日期有效的参团账号。请选用蒂尔兰历 528 至 537 年的玩家档案。');
             return new Promise(resolve => {
                 const form = document.createElement('form'); form.className='kafari-roster';
                 const legend = document.createElement('h2'); legend.textContent = '本次参团账号'; form.append(legend);
@@ -167,7 +181,10 @@
                 const inputs = rows.map(row => {
                     const label = document.createElement('label'), input = document.createElement('input');
                     input.type = 'checkbox'; input.value = row.id; input.checked = row.selected || (!campaign && row.id === account);
-                    label.append(input, document.createTextNode(row.label)); list.append(label); return input;
+                    const date=toDate(row.day);
+                    input.disabled=campaign!=null&&row.day!==hourDay(campaignHour);
+                    label.append(input, document.createTextNode(`${row.label} · ${date.year}年${date.month}月${date.day}日`));
+                    list.append(label); return {input,day:row.day};
                 });
                 const submit = document.createElement('button'); submit.textContent = '保存名单'; form.append(submit);
                 const finish = value => { ui.box.removeEventListener('close', cancel); form.remove(); resolve(value); };
@@ -178,7 +195,9 @@
                 form.onsubmit = async e => {
                     e.preventDefault(); submit.disabled=true;
                     try {
-                        const result = await rpc('kafari_set_roster', { p_campaign: campaign, p_accounts: inputs.filter(x=>x.checked).map(x=>x.value) });
+                        const picked=inputs.filter(x=>x.input.checked&&!x.input.disabled);
+                        if(picked.length===0||new Set(picked.map(x=>x.day)).size!==1)throw new Error('请选择跑团日期一致的账号；保存名单不会改动玩家日期。');
+                        const result = await rpc('kafari_set_roster', { p_campaign: campaign, p_accounts: picked.map(x=>x.input.value) });
                         finish(result);
                     } catch (error) { showStatus(ui,error.message); submit.disabled=false; }
                 };
@@ -224,11 +243,12 @@
                     data = await read(account,-1,id);
                 }
                 if (!data) { showStatus(ui,'此账号尚未加入卡法瑞航海团'); return; }
+                checkState(data);
                 state = { ...data, account, ui, dirty:false, hasOrder:!!data.order };
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=1';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=2';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
@@ -236,7 +256,7 @@
                         if(!runtime)throw new Error('海图加载失败');
                         state.runtime=runtime;
                         runtime.configureCampaign({
-                            dm:state.dm, hour:state.hour, seed:state.seed,
+                            dm:state.dm, hour:state.hour,
                             hasOrder:()=>state.hasOrder,
                             beforeRun:()=>enqueue(async()=>{
                                 await poll(state);
@@ -271,7 +291,7 @@
                         roster.disabled=true;iframe.hidden=true;state.runtime.pause();
                         try {
                             await enqueue(()=>save(state));
-                            await pickRoster(ui,account,state.id);
+                            await pickRoster(ui,account,state.id,state.hour);
                             await enqueue(()=>poll(state));
                         }catch(e){report(state,e);}
                         finally{roster.disabled=false;iframe.hidden=false;}
@@ -290,8 +310,10 @@
                 catch(error){ if(missingMigration(error))return false; throw error; }
                 if(!state)return false;
                 const day=toDay(date);
-                if(day===null||day<0||day>lastDay)throw new Error('卡法瑞海图日期须在蒂尔兰历 528 年至 9999 年，每月 30 天。');
                 if(!state.dm)throw new Error('只有本团 DM 可以调整日期');
+                if(!state.members.some(m=>m.id===account))return false;
+                checkState(state);
+                if(!validDay(day))throw new Error('航海团只接受蒂尔兰历 528 至 537 年的跑团日期。');
                 if(active?.id===state.id&&active.runtime){
                     active.runtime.pause();await save(active);state=await read(account);
                 }

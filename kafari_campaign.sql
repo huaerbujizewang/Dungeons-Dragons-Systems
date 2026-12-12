@@ -3,7 +3,7 @@ begin;
 create table if not exists public.kafari_campaigns (
     id uuid primary key default gen_random_uuid(),
     dm_id uuid not null references public.profiles(id) on delete cascade,
-    hour integer not null check (hour between 0 and (10000 - 528) * 360 * 24 - 1),
+    hour integer not null check (hour between 0 and 86399),
     revision integer not null default 0
 );
 create table if not exists public.kafari_members (
@@ -15,7 +15,13 @@ create table if not exists public.kafari_members (
 );
 alter table public.kafari_campaigns add column if not exists write_lease uuid;
 alter table public.kafari_campaigns add column if not exists write_lease_until timestamptz;
-alter table public.kafari_campaigns add column if not exists seed bigint not null default floor(random() * 4294967296)::bigint;
+alter table public.kafari_campaigns add column if not exists seed bigint not null default 5281211;
+alter table public.kafari_campaigns alter column seed set default 5281211;
+do $$ begin
+    if not exists(select 1 from pg_constraint where conrelid = 'public.kafari_campaigns'::regclass and conname = 'kafari_campaign_story_clock') then
+        alter table public.kafari_campaigns add constraint kafari_campaign_story_clock check (hour between 0 and 86399) not valid;
+    end if;
+end $$;
 create index if not exists kafari_members_campaign on public.kafari_members(campaign_id);
 create table if not exists public.kafari_checkpoints (
     campaign_id uuid not null references public.kafari_campaigns(id) on delete cascade,
@@ -38,7 +44,7 @@ $$;
 create or replace function public.kafari_day(p_date jsonb)
 returns integer language sql immutable set search_path = '' as $$
     select case when p_date->>'year' ~ '^[0-9]{1,4}$' and p_date->>'month' ~ '^[0-9]{1,2}$' and p_date->>'day' ~ '^[0-9]{1,2}$'
-        then case when (p_date->>'month')::int between 1 and 12 and (p_date->>'day')::int between 1 and 30
+        then case when (p_date->>'year')::int between 528 and 537 and (p_date->>'month')::int between 1 and 12 and (p_date->>'day')::int between 1 and 30
         then ((p_date->>'year')::int - 528) * 360 + ((p_date->>'month')::int - 1) * 30 + (p_date->>'day')::int - 1 end end
 $$;
 
@@ -60,11 +66,12 @@ end $$;
 
 create or replace function public.kafari_set_roster(p_campaign uuid, p_accounts uuid[])
 returns uuid language plpgsql security definer set search_path = '' as $$
-declare c public.kafari_campaigns; start_day integer; allowed jsonb;
+declare c public.kafari_campaigns; start_day integer; last_day integer; allowed jsonb;
 begin
     if coalesce(cardinality(p_accounts), 0) not between 1 and 24 then raise exception '请选择 1 至 24 个参团账号'; end if;
     if p_campaign is not null then
         select * into strict c from public.kafari_campaigns where id = p_campaign for update;
+        if c.hour > 86399 then raise exception '航海团日期异常，已停止同步'; end if;
         if c.write_lease_until > now() then raise exception '航海团正在结算，请稍后再修改名单'; end if;
     end if;
     allowed := public.kafari_roster(p_campaign);
@@ -72,11 +79,13 @@ begin
         select 1 from jsonb_array_elements(allowed) r where r->>'id' = a.id::text)) then
         raise exception '账号不属于此 DM、已加入其他航海团，或日期无效';
     end if;
-    select max(public.kafari_day(p.world_date)) into start_day from public.profiles p where p.id = any(p_accounts);
+    select min(public.kafari_day(p.world_date)), max(public.kafari_day(p.world_date)) into start_day, last_day
+        from public.profiles p where p.id = any(p_accounts);
+    if start_day is null or start_day is distinct from last_day then raise exception '参团账号的跑团日期必须一致'; end if;
     if p_campaign is null then
-        insert into public.kafari_campaigns(dm_id, hour) values(auth.uid(), start_day * 24) returning * into c;
-    elsif start_day > c.hour / 24 then
-        raise exception '有成员日期比海图更晚；请先在主站推进航海团日期';
+        insert into public.kafari_campaigns(dm_id, hour, seed) values(auth.uid(), start_day * 24, 5281211) returning * into c;
+    elsif start_day <> c.hour / 24 then
+        raise exception '新成员的跑团日期必须与海图当前日期一致';
     end if;
     delete from public.kafari_members where campaign_id = c.id and account_id <> all(p_accounts);
     insert into public.kafari_members(account_id, campaign_id) select distinct a, c.id from unnest(p_accounts) a
@@ -90,11 +99,15 @@ end $$;
 
 create or replace function public.kafari_read(p_account uuid, p_revision integer default -1, p_campaign uuid default null)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
-declare c public.kafari_campaigns; m public.kafari_members; dm boolean; result jsonb;
+declare c public.kafari_campaigns; m public.kafari_members; dm boolean; result jsonb; own_campaigns uuid[];
 begin
     if p_account is distinct from auth.uid() and not exists(select 1 from public.profiles p
         where p.id = p_account and public.kafari_is_dm(p.assigned_dm_id)) then raise exception '没有该账号的海图权限' using errcode = '42501'; end if;
     select * into m from public.kafari_members where account_id = p_account;
+    if p_campaign is null and m.campaign_id is null and p_account = auth.uid() and public.kafari_is_dm(p_account) then
+        select array_agg(ca.id) into own_campaigns from public.kafari_campaigns ca where ca.dm_id = p_account;
+        if cardinality(own_campaigns) = 1 then p_campaign := own_campaigns[1]; end if;
+    end if;
     select * into c from public.kafari_campaigns where id = coalesce(p_campaign, m.campaign_id);
     if not found then return null; end if;
     dm := public.kafari_is_dm(c.dm_id);
@@ -122,7 +135,9 @@ begin
     if p_stop is null or (not p_stop and (p_destination is null or p_destination not between 0 and 10000000)) then raise exception '无效航点'; end if;
     update public.kafari_members set order_no = order_no + 1,
         ship_order = jsonb_build_object('dest',p_destination,'stop',p_stop)
-        where campaign_id = p_campaign and account_id = auth.uid() returning order_no into seq;
+        where campaign_id = p_campaign and account_id = auth.uid()
+        and exists(select 1 from public.kafari_campaigns c where c.id = p_campaign and c.hour between 0 and 86399)
+        returning order_no into seq;
     if not found then raise exception '只能指挥自己的船只'; end if;
     return seq;
 end $$;
@@ -133,6 +148,10 @@ declare c public.kafari_campaigns; token uuid := gen_random_uuid();
 begin
     select * into strict c from public.kafari_campaigns where id = p_campaign for update;
     if not public.kafari_is_dm(c.dm_id) then raise exception '只有本团 DM 能结算'; end if;
+    if c.hour > 86399 or exists(select 1 from public.kafari_members m join public.profiles p on p.id=m.account_id
+        where m.campaign_id=c.id and public.kafari_day(p.world_date) is distinct from c.hour/24) then
+        raise exception '航海团日期异常，已停止同步';
+    end if;
     if c.revision <> p_revision then raise exception '另一位 DM 已更新海图' using errcode = '40001'; end if;
     if c.write_lease_until > now() then raise exception '另一位 DM 正在结算' using errcode = '55P03'; end if;
     update public.kafari_campaigns set write_lease = token, write_lease_until = now() + interval '10 minutes' where id = c.id;
@@ -157,11 +176,14 @@ begin
     if c.write_lease_until > now() and p_lease is distinct from c.write_lease then raise exception '另一位 DM 正在结算' using errcode = '55P03'; end if;
     if p_lease is not null and (p_lease is distinct from c.write_lease or c.write_lease_until <= now()) then raise exception '结算授权已过期'; end if;
     if jsonb_typeof(p_accounts) is distinct from 'array' or jsonb_typeof(p_views) is distinct from 'array' then raise exception '海图同步数据无效'; end if;
-    if p_hour is null or p_hour not between 0 and (10000 - 528) * 360 * 24 - 1 then raise exception '海图日期超出范围'; end if;
+    if p_hour is null or p_hour not between 0 and 86399 or c.hour > 86399 then raise exception '航海团日期异常，已停止同步'; end if;
+    if exists(select 1 from public.kafari_members m join public.profiles p on p.id=m.account_id
+        where m.campaign_id=c.id and public.kafari_day(p.world_date) is distinct from c.hour/24) then
+        raise exception '参团账号日期异常，已停止同步';
+    end if;
     new_day := p_hour / 24;
     new_date := jsonb_build_object('year', 528 + new_day / 360, 'month', 1 + new_day % 360 / 30, 'day', 1 + new_day % 30);
-    if (p_hour / 24 <> c.hour / 24 or exists(select 1 from public.kafari_members m join public.profiles p on p.id = m.account_id
-        where m.campaign_id = c.id and p.world_date::jsonb is distinct from new_date)) and jsonb_array_length(p_accounts) <> (
+    if p_hour / 24 <> c.hour / 24 and jsonb_array_length(p_accounts) <> (
         select count(*) from public.kafari_members where campaign_id = c.id) then raise exception '日期变更必须结算所有参团账号'; end if;
     if jsonb_array_length(p_accounts) <> (select count(distinct j->>'id') from jsonb_array_elements(p_accounts) j) then raise exception '重复结算账号'; end if;
     if jsonb_array_length(p_accounts) > 0 and p_lease is null then raise exception '缺少日期结算授权'; end if;

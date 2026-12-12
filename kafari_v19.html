@@ -588,6 +588,19 @@ const SIM=(()=>{
     }
     relocate(u,throne);
   }
+  function restoreSunkCrown(){
+    const king=find(2),home=king&&baseOf(king),site=sites.find(a=>a[0]===14);
+    if(!sovereign(king)||!home||!site||home.islandIndex===14)return false;
+    const occupied=sim.bases.find(b=>b.islandIndex===14);
+    if(occupied){
+      const other=find(occupied.owner);
+      const used=new Set(sim.bases.filter(b=>b!==home).map(b=>b.islandIndex));
+      const previous=sites.find(a=>a[0]===home.islandIndex&&offshore(a,other.rank)&&!forbidden(a[4],other.avoid));
+      relocate(other,previous||chooseSite(other.rank,used,other.avoid));
+    }
+    relocate(king,site);
+    return true;
+  }
   function rebuildTerritory(){
     territory.clear();countsByOwner.clear();
     const occupied=new Set(sim.bases.map(b=>b.islandIndex));
@@ -1450,7 +1463,7 @@ const SIM=(()=>{
   }
   const sight=5;
   const managed=new URLSearchParams(location.search).has('campaign');
-  const lastCampaignHour=(10000-528)*360*24-1;
+  const lastCampaignHour=3600*24-1;
   let campaign=null, campaignShip=null, advancing=false, requestingRun=false, backlog=0, playerAngle=0;
   let playerView=false,dmCamera=null,playerCamera=null;
   const vessel=()=>sim.units.find(u=>u.type==='player'&&(!campaignShip||u.account===campaignShip));
@@ -1513,6 +1526,7 @@ const SIM=(()=>{
   function view(next){
     if(managed&&!campaign?.dm&&!next)return;
     if(next===playerView)return;
+    if(next&&campaign?.dm&&timer!==null){pause();campaign.changed(true);}
     if(next)closeReport();
     const camera={cx,cy,scale:z/fit,showLanes,showAnomaly,showIslandNames,showCities};
     if(next)dmCamera=camera;else playerCamera=camera;
@@ -1521,6 +1535,10 @@ const SIM=(()=>{
     cx=dest.cx;cy=dest.cy;z=dest.scale*fit;showLanes=dest.showLanes;$('laneKey').hidden=!showLanes;showAnomaly=dest.showAnomaly;showIslandNames=dest.showIslandNames;showCities=dest.showCities;
     for(const [key,value] of [['islandNames',showIslandNames],['cityNames',showCities],['lanes',showLanes],['anomaly',showAnomaly],['viewDM',!next],['viewPlayer',next]])$(key).setAttribute('aria-pressed',value);
     for(const key of ['simreport','simdm','simvisibility','simunitlist','simPort','simlogs','simlayer','simbase','simlabels','simnew','simsave','simload','simexport','simimport','anomaly','anomalyKey','dmKey'])$(key).hidden=next;
+    if(managed){
+      for(const key of ['simrun','simspeed','simload','simimport','simnew'])$(key).hidden=next||['simload','simimport','simnew'].includes(key);
+      document.querySelectorAll('[data-step]').forEach(b=>b.hidden=next);
+    }
     $('shipTools').hidden=$('shipKey').hidden=!next;
     $('simlog').hidden=true;$('simlogs').setAttribute('aria-pressed','false');
     $('simevents').replaceChildren();lastEvent=null;
@@ -1822,7 +1840,7 @@ const SIM=(()=>{
   }
   async function advance(h){
     if(managed){
-      if(!campaign?.dm||advancing||requestingRun)return;
+      if(!campaign?.dm||playerView||advancing||requestingRun)return;
       requestingRun=true;
       try{await campaign.beforeRun();await catchUp(Math.min(lastCampaignHour,sim.t+h));campaign.changed(true);}
       catch(e){notice(e.message);}finally{requestingRun=false;}
@@ -2613,7 +2631,7 @@ const SIM=(()=>{
     paint();timer=requestAnimationFrame(tick);
   }
   async function toggle(){
-    if(managed&&(!campaign?.dm||advancing||requestingRun))return;
+    if(managed&&(!campaign?.dm||playerView||advancing||requestingRun))return;
     if(timer!==null){pause();campaign?.changed(true);return;}
     if(moveMode)return;
     if(managed){
@@ -3018,11 +3036,15 @@ const SIM=(()=>{
       for(const u of sim.units)if(u.state==='dead'&&renewable(u)&&!(u.wait>0))u.wait=u.type==='pirate'?336:72;
       const missing=Math.max(0,localCount-sim.units.filter(isLocal).length);
       for(let i=0;i<missing;i++)merchant(true);
-      preparePlayer();crownSeat(false);rebuildTerritory();const shifted=moveInshoreBases();rebuildTerritory();
+      preparePlayer();crownSeat(false);rebuildTerritory();
+      const crownRestored=managed&&!sim.sunk_crown_restored&&restoreSunkCrown();
+      if(managed)sim.sunk_crown_restored=true;
+      const shifted=moveInshoreBases();rebuildTerritory();
       if(displaced.length||shifted||missing)editLog(`旧档调整 · 迁移 ${displaced.length+shifted} 处据点，补充 ${missing} 支商船队。`);
       if(!sim.report)beginLedger();
       phase=0;undoData=null;lastEvent=null;close();refresh();drawSoon();
       notice(displaced.length||shifted||missing?sim.events[0].msg:'已读取存档');
+      return crownRestored;
     }catch(e){sim=prev;rebuildTerritory();refresh();drawSoon();throw e;}
   }
   $('simsave').onclick=()=>{try{localStorage.setItem('kafari-sim-v17',snapshot());notice('已保存至最近整点');}catch(e){alert('浏览器不允许本地保存，请使用导出。')}};
@@ -3037,7 +3059,7 @@ const SIM=(()=>{
   function configureCampaign(options){
     if(!managed||campaign)throw Error('海图未准备好');
     campaign=options;
-    if(options.dm){$('subtitle').textContent='DM 海图';init(options.seed,options.hour||0);}
+    if(options.dm){$('subtitle').textContent='DM 海图';init(undefined,options.hour||0);sim.sunk_crown_restored=true;}
     else{sim={t:0,units:[],bases:[],events:[]};view(true);}
     for(const id of ['simload','simimport','simnew'])$(id).hidden=true;
     if(options.dm)$('simsave').onclick=()=>options.changed(true);
@@ -3125,7 +3147,7 @@ const SIM=(()=>{
   drawFleetKeys();if(!managed)init();markLanes();
   return {drawLanes,draw,select,close,advance,snapshot,load,route,nearest,islandInfo,portInfo,
     configureCampaign,campaignRoster,applyOrders,campaignView,loadCampaignView,catchUp,pause,
-    resetCampaign:hour=>{campaignShip=null;init(campaign.seed,hour);},time:()=>sim?.t,busy:()=>advancing,running:()=>timer!==null,notice};
+    resetCampaign:hour=>{campaignShip=null;init(undefined,hour);sim.sunk_crown_restored=true;},time:()=>sim?.t,busy:()=>advancing,running:()=>timer!==null,notice};
 })();
 
 if(new URLSearchParams(location.search).has('campaign'))window.kafariMap=SIM;

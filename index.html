@@ -24,7 +24,7 @@
     <script src="character-equipment.js?v=20261102-equipment2"></script>
     <link rel="stylesheet" href="character-equipment.css?v=20261102-equipment2">
     <script src="stocks.js?v=20261020-ledger"></script>
-    <script src="kafari-campaign.js?v=1"></script>
+    <script src="kafari-campaign.js?v=2"></script>
     <script src="assets/vendor/marked/marked.umd.js?v=17.0.5"></script>
     <script src="shop-loading.js?v=20261022-loading1"></script>
     <script src="shop-item-details.js?v=20261023-polish1"></script>
@@ -7720,6 +7720,15 @@ let currentDate = { year: 1494, month: 2, day: 12 }; // 默认值
 
     const kafariCampaign = KafariCampaign.create({
         client: supabaseClient,
+        getDates: async ids => {
+            const dates = new Map();
+            for(let start=0;start<ids.length;start+=100){
+                const {data,error}=await supabaseClient.from('profiles').select('id,world_date').in('id',ids.slice(start,start+100));
+                if(error)throw error;
+                for(const profile of data)dates.set(profile.id,profile.world_date);
+            }
+            return dates;
+        },
         prepare: prepareKafariDateChange,
         settleStocks: (account, previous, next) => applyStockDateChange(previous, next, account),
         financeClient: date => FinanceLedger.withContext(supabaseClient, {
