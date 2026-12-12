@@ -569,8 +569,8 @@ const SIM=(()=>{
   }
   const voyageLabel=m=>m==='本地贸易'?'往返贸易':m==='直接过境'?'过境贸易':m;
   function unitSummary(u){
-    if(u.type==='pirate')return (titles(u)?titles(u)+' · ':'')+pirateLevels[u.rank]+'海贼团';
-    if(u.type==='navy')return u.nation+' · '+navyLevels[u.rank]+'舰队';
+    if(u.type==='pirate')return (titles(u)?titles(u)+' · ':'')+pirateLevels[u.rank]+'海贼团 · 战力 '+power(u);
+    if(u.type==='navy')return u.nation+' · '+navyLevels[u.rank]+'舰队 · 战力 '+power(u);
     return (u.group?voyageLabel(u.group):u.nation)+' · '+(power(u)===4?'顶级护航':'战力 '+power(u));
   }
   const status={base:'驻留',sail:'航行',return:'返航',rest:'休整',port:'停靠',dead:'覆灭'};
@@ -1600,6 +1600,7 @@ const SIM=(()=>{
   const classPower=[0,0,0,.5,1.5,2.5];
   const cargoGP=u=>u.cargo?.reduce((n,item)=>n+item[1],0)||0;
   function power(u){
+    if(u.type==='pirate')return u.rank+.5;
     if(!merchantShip(u))return u.rank;
     if(u.type==='gold'||u.escort)return 4;
     return Math.max(u.guard??0,u.cargo?.reduce((n,item)=>Math.max(n,classPower[item[0]]),0)||0);
@@ -1645,8 +1646,8 @@ const SIM=(()=>{
        u.guard!==undefined&&(!Number.isInteger(u.guard)||u.guard<0||u.guard>4))throw Error('航次数据无效');
   }
   function winProb(p,t,ally=null){
-    const strength=ally?Math.max(power(t),ally.rank)+.35:power(t);
-    const delta=p.rank-strength,d=Math.abs(delta);
+    const strength=ally?Math.max(power(t),power(ally))+.35:power(t);
+    const delta=power(p)-strength,d=Math.abs(delta);
     const margin=d<=1?.4*d:.4+.09*Math.min(1,d-1);
     const adjust=(p.condition-(ally?Math.max(ally.condition,t.condition):t.condition))/250;
     return clamp(.5+Math.sign(delta)*margin+adjust,.01,.99);
@@ -2154,7 +2155,7 @@ const SIM=(()=>{
   const pirateSight=u=>5+u.rank;
   const evasions=new WeakMap();
   const naval=u=>u.type==='navy'||u.type==='gold';
-  const mustFlee=(u,v)=>u.type==='pirate'&&(v.type==='player'?u.rank===0:naval(v)&&v.rank>u.rank);
+  const mustFlee=(u,v)=>u.type==='pirate'&&(v.type==='player'?u.rank===0:naval(v)&&power(v)>power(u));
   function dangers(){
     return sim.units.filter(u=>u.type==='player'||naval(u)&&moving(u));
   }
