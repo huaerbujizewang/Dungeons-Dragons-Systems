@@ -134,6 +134,7 @@
                 if (state.runtime.applyOrders(latest.members)) state.dirty = true;
                 await save(state);
             } else if(!state.dm) {
+                state.order = latest.order || null;
                 state.hasOrder = !!latest.order;
                 if (state.hasOrder) showStatus(state.ui, '指令待执行');
             }
@@ -344,7 +345,7 @@
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=5';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=6';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
@@ -354,6 +355,7 @@
                         runtime.configureCampaign({
                             dm:state.dm, hour:state.hour,
                             hasOrder:()=>state.hasOrder,
+                            pendingOrder:()=>state.order,
                             beforeRun:()=>enqueue(async()=>{
                                 await poll(state);
                                 if(state.error)throw state.error;
@@ -367,6 +369,7 @@
                             },
                             order:async (dest,stop)=>{
                                 await rpc('kafari_order',{p_campaign:state.id,p_destination:dest,p_stop:stop});
+                                state.order={dest,stop};
                                 state.hasOrder=true;showStatus(ui,'指令待执行');
                             }
                         });
