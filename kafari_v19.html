@@ -89,6 +89,9 @@ button:disabled{opacity:.45;cursor:default}
 #shipTools button,#shipSet{border-color:#50887f;color:#abf3df}
 #shipTools #shipRoute{background:#86dfce;color:#0f2835;font-weight:650}
 #shipTools #shipBoost[aria-pressed=true]{background:#4a3f24;border-color:#e4c47f;color:#ffe7aa;opacity:1}
+#shipTools #shipPlay.pending{background:#4a3f24;border-color:#e4c47f;color:#ffe7aa;font-weight:650}
+#shipTools #shipPlay[aria-pressed=true]{background:#254d58;border-color:#84f2dc;color:#bffbf0;font-weight:650}
+#shipTools #shipPlaySpeed{max-width:94px}
 #courseDialog{width:min(380px,92vw);border:1px solid #577180;border-radius:10px;color:#d8e5e9;background:#142735;padding:18px;font-size:13px}
 #courseDialog::backdrop{background:#06162188}
 #courseDialog .courseOpts{display:grid;gap:8px;margin-top:12px}
@@ -169,7 +172,7 @@ button:disabled{opacity:.45;cursor:default}
 }
 </style></head>
 <body>
-<header><div><h1>卡法瑞航海图</h1><div id="subtitle" class="sub">528 年 · DM 海图</div></div><div id="views" role="group" aria-label="切换海图视角"><button id="viewDM" aria-pressed="true">DM 视角</button><button id="viewPlayer" aria-pressed="false">玩家视角</button></div><div class="flex"></div><div class="toolbar"><button id="minus" class="zoom" title="缩小">−</button><span id="zoomValue">1×</span><button id="plus" class="zoom" title="放大">+</button><button id="reset">全图</button><button id="depth" aria-pressed="true">海底地形</button><button id="reef" aria-pressed="true">珊瑚礁</button><button id="grid" aria-pressed="false">经纬网</button><button id="anomaly" aria-pressed="true">异常海域</button><button id="lanes" aria-pressed="false" title="显示港间、远洋贸易和过境航道">主要航道</button><button id="islandNames" aria-pressed="true">岛屿名</button><button id="cityNames" aria-pressed="true">城市</button></div></header><div id="simbar"><span id="simclock">第1日 00:00</span><button id="simrun">▶ 运行</button><button data-step="1">+1小时</button><button data-step="6">+6小时</button><button data-step="24">+1天</button><select id="simspeed" title="运行速度"><option value="1">1小时/秒</option><option value="6">6小时/秒</option><option value="24">1天/秒</option></select><div id="shipTools" hidden><button id="shipLocate">定位本船</button><button id="shipRoute">设定航点</button><button id="shipBoost" disabled title="开启短暂全速航行，航速提升至 22 km/h，持续 6 小时，结束后冷却 3 天（72 小时）">加速 22km/h</button><button id="shipStop" disabled>停船</button><span id="shipState"></span></div><button id="simreport" aria-haspopup="dialog" title="查看当前存档的航运与劫掠统计">统计报表</button><button id="simdm" aria-pressed="false">DM 编辑</button><button id="simlabels" aria-pressed="true" title="显示海贼团名称与编号">团名</button><button id="simlayer" aria-pressed="true">舰船</button><button id="simbase" aria-pressed="true">据点</button><select id="simvisibility" title="DM视野"><option value="all">全部舰船</option><option value="known">已标记舰船</option><option value="none">隐藏舰船</option></select><select id="simPort" title="查看港口停泊船队" aria-label="港口停泊船队"><option value="">选择港口</option></select><select id="simunitlist" title="舰队名单" style="max-width:145px"><option value="">选择舰队</option></select><button id="simlogs" aria-pressed="false">事件</button><button id="simsave">保存</button><button id="simload">读取</button><button id="simexport">导出</button><button id="simimport">导入</button><button id="simnew">重置模拟</button><input id="simfile" type="file" accept=".json,application/json" hidden></div>
+<header><div><h1>卡法瑞航海图</h1><div id="subtitle" class="sub">528 年 · DM 海图</div></div><div id="views" role="group" aria-label="切换海图视角"><button id="viewDM" aria-pressed="true">DM 视角</button><button id="viewPlayer" aria-pressed="false">玩家视角</button></div><div class="flex"></div><div class="toolbar"><button id="minus" class="zoom" title="缩小">−</button><span id="zoomValue">1×</span><button id="plus" class="zoom" title="放大">+</button><button id="reset">全图</button><button id="depth" aria-pressed="true">海底地形</button><button id="reef" aria-pressed="true">珊瑚礁</button><button id="grid" aria-pressed="false">经纬网</button><button id="anomaly" aria-pressed="true">异常海域</button><button id="lanes" aria-pressed="false" title="显示港间、远洋贸易和过境航道">主要航道</button><button id="islandNames" aria-pressed="true">岛屿名</button><button id="cityNames" aria-pressed="true">城市</button></div></header><div id="simbar"><span id="simclock">第1日 00:00</span><button id="simrun">▶ 运行</button><button data-step="1">+1小时</button><button data-step="6">+6小时</button><button data-step="24">+1天</button><select id="simspeed" title="运行速度"><option value="1">1小时/秒</option><option value="6">6小时/秒</option><option value="24">1天/秒</option></select><div id="shipTools" hidden><button id="shipLocate">定位本船</button><button id="shipRoute">设定航点</button><button id="shipBoost" disabled title="开启短暂全速航行，航速提升至 22 km/h，持续 6 小时，结束后冷却 3 天（72 小时）">加速 22km/h</button><button id="shipStop" disabled>停船</button><button id="shipPlay" hidden disabled>▶ 播放</button><select id="shipPlaySpeed" hidden title="回放速度" aria-label="回放速度"><option value="1">1小时/秒</option><option value="6" selected>6小时/秒</option><option value="24">24小时/秒</option></select><button id="shipLatest" hidden disabled title="直接跳到 DM 当前最新时刻">跳到最新</button><span id="shipState"></span></div><button id="simreport" aria-haspopup="dialog" title="查看当前存档的航运与劫掠统计">统计报表</button><button id="simdm" aria-pressed="false">DM 编辑</button><button id="simlabels" aria-pressed="true" title="显示海贼团名称与编号">团名</button><button id="simlayer" aria-pressed="true">舰船</button><button id="simbase" aria-pressed="true">据点</button><select id="simvisibility" title="DM视野"><option value="all">全部舰船</option><option value="known">已标记舰船</option><option value="none">隐藏舰船</option></select><select id="simPort" title="查看港口停泊船队" aria-label="港口停泊船队"><option value="">选择港口</option></select><select id="simunitlist" title="舰队名单" style="max-width:145px"><option value="">选择舰队</option></select><button id="simlogs" aria-pressed="false">事件</button><button id="simsave">保存</button><button id="simload">读取</button><button id="simexport">导出</button><button id="simimport">导入</button><button id="simnew">重置模拟</button><input id="simfile" type="file" accept=".json,application/json" hidden></div>
 <main id="viewport"><canvas id="map" tabindex="0" aria-label="可缩放海域地形图"></canvas><canvas id="traffic" aria-hidden="true"></canvas><details id="legend" class="hud" open><summary>图例</summary><div><i class="key" style="background:#d4a13e"></i>莱蒙尼亚共和国领土</div><div><i class="key" style="background:#93a83e"></i>乌尔岑公国领土</div><div><i class="key" style="background:#c9b27d"></i>外海岛屿</div><div><i class="key" style="background:#e0c58d"></i>珊瑚礁岛</div><div><i class="key" style="background:#6ba5a2"></i>浅滩与礁群</div><div><i class="key" style="background:#f7d37c"></i>莱蒙尼亚共和国城市</div><div><i class="key" style="background:#9fd6c0"></i>乌尔岑公国城市</div><div id="laneKey" hidden><i class="key" style="background:#93e8d6"></i>港间航道<br><i class="key" style="background:#f7cf89"></i>远洋贸易航道<br><i class="key" style="background:#a8d6ff"></i>过境航道</div><div id="anomalyKey"><i class="key" style="background:#8e83bf"></i>异常海域</div><div><canvas class="fleet-key" id="key-merchant" width="48" height="28" aria-hidden="true"></canvas>商船队</div><div><canvas class="fleet-key" id="key-navy" width="48" height="28" aria-hidden="true"></canvas>海军军舰</div><div><canvas class="fleet-key" id="key-gold" width="48" height="28" aria-hidden="true"></canvas>黄金王国护航编队</div><div><i class="key" style="background:#ee9295"></i>海贼团　▸ 舰队　□ 据点</div><div id="dmKey" class="minor muted">箭头旁为团名和据点号<br>橙线 · 海盗截击　蓝线 · 海军护航</div><div id="shipKey" hidden><i class="key" style="background:#68f4d9"></i>本船 · 虚线圈为瞭望范围<br>□ 两王五将据点</div></details><div id="pos">相对坐标</div><div id="info" class="hud"></div><div class="hud scale"><div id="scaleText"></div><div id="ruler"></div></div><div id="minibox" class="hud"><canvas id="mini" width="252" height="256" aria-label="地图导航"></canvas></div><details id="simlog" class="hud" hidden open><summary>航海日志</summary><nav id="logTabs" aria-label="日志分类"><button id="seaTab" aria-pressed="true">海域事件</button><button id="editTab" aria-pressed="false">DM 操作</button></nav><section id="simevents"></section></details><div id="simdetail" class="hud"></div><aside class="hud" id="dm" hidden>
   <div class="head"><strong>DM 编辑</strong><button id="quitDM" aria-label="关闭编辑">×</button></div>
   <div class="actions"><button id="shipSet">放置本船</button><button id="addPirate">＋ 海贼团</button><button id="addMerchant">＋ 商船队</button><button id="undo" disabled title="可撤销最近一次编辑，推进整点后失效">撤销</button></div>
@@ -1669,7 +1672,7 @@ const SIM=(()=>{
       if(ally)ally.condition=Math.max(30,ally.condition-rand(0,8));
     }
   }
-  const sight=15,BOOST_HOURS=6,BOOST_CD=72;
+  const sight=15,BOOST_HOURS=6,BOOST_CD=72,HISTORY_HOURS=168;
   const managed=new URLSearchParams(location.search).has('campaign');
   const lastCampaignHour=3600*24-1;
   const chartKinds={
@@ -1678,7 +1681,154 @@ const SIM=(()=>{
   };
   let chartSites=[],chartVisible=[],chartPreview=new Set(),chartSignature='',chartHits=[];
   let campaign=null, campaignShip=null, advancing=false, requestingRun=false, backlog=0, playerAngle=0;
-  let playerView=false,dmCamera=null,playerCamera=null;
+  let playerView=false,dmCamera=null,playerCamera=null,replay=null,replayTimer=null;
+  const CURSOR_KEY='kafari-replay-hour:';
+  const r2=n=>Math.round(n*100)/100, r3=n=>Math.round(n*1000)/1000;
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  function lerpAngle(a,b,t){
+    let d=(b-a)%(Math.PI*2);
+    if(d>Math.PI)d-=Math.PI*2;
+    else if(d<-Math.PI)d+=Math.PI*2;
+    return a+d*t;
+  }
+  function unitHeading(v){
+    if(merchantShip(v)||v.type==='player'&&v.course==='lane')return v.route.length?followCurve(v,0).angle:0;
+    let i=v.ri;
+    while(i<v.route.length){
+      const [tx,ty]=xy(v.route[i]),dx=tx-v.x,dy=ty-v.y;
+      if(dx*dx+dy*dy>1e-9)return Math.atan2(dy,dx);
+      i++;
+    }
+    return 0;
+  }
+  function ensurePlayerHistory(id){
+    if(!sim.history||typeof sim.history!=='object')sim.history={};
+    let h=sim.history[id];
+    if(!h||!Array.isArray(h.frames)||typeof h.routes!=='object'||!h.routes)h={frames:[],routes:{},nextRoute:1};
+    return sim.history[id]=h;
+  }
+  function capturePlayerFrame(u,rk){
+    const seen=[];
+    for(const v of sim.units){
+      if(v.type==='player'||v.state==='dead'||!inSight(v,u))continue;
+      seen.push([v.id,v.type,publicName(v),r2(v.x),r2(v.y),r3(unitHeading(v)),v.state,v.ships,v.type==='pirate'&&v.group==='两王五将'?1:0]);
+    }
+    return {
+      t:sim.t,
+      p:[u.x,u.y,r3(unitHeading(u)),u.state,u.boost||0,u.boostCd||0,u.course||'direct',u.to||'',u.ri||0,u.dest??-1],
+      rk,
+      v:seen
+    };
+  }
+  function recordHistoryFor(u,replace=false){
+    if(!u?.account)return;
+    const h=ensurePlayerHistory(u.account);
+    while(h.frames.length&&h.frames.at(-1).t>(replace?sim.t-1:sim.t))h.frames.pop();
+    if(!replace&&h.frames.at(-1)?.t===sim.t)return;
+    let rk=null;
+    if(u.route.length){
+      for(const [k,r] of Object.entries(h.routes)){
+        if(r.length===u.route.length&&r.every((c,i)=>c===u.route[i])){rk=k;break;}
+      }
+      if(!rk){rk=String(h.nextRoute++);h.routes[rk]=u.route.slice();}
+    }
+    h.frames.push(capturePlayerFrame(u,rk));
+    const cutoff=sim.t-HISTORY_HOURS;
+    if(h.frames.length&&h.frames[0].t<cutoff){
+      while(h.frames.length>1&&h.frames[0].t<cutoff)h.frames.shift();
+      const used=new Set(h.frames.map(x=>x.rk).filter(Boolean));
+      for(const k of Object.keys(h.routes))if(!used.has(k))delete h.routes[k];
+    }
+  }
+  function recordAllHistory(){
+    for(const u of sim.units)if(u.type==='player'&&u.account)recordHistoryFor(u);
+  }
+  const replayBehind=()=>replay?Math.max(0,(replay.frames.at(-1)?.t??0)-(replay.frames[replay.idx]?.t??0)):0;
+  function cursorRead(key){
+    if(!key)return null;
+    try{const v=Number(localStorage.getItem(CURSOR_KEY+key));return Number.isInteger(v)&&v>=0?v:null;}
+    catch{return null;}
+  }
+  function cursorWrite(key,t){
+    if(!key||!Number.isInteger(t)||t<0)return;
+    try{localStorage.setItem(CURSOR_KEY+key,String(t));}catch{}
+  }
+  function findFrameIndex(frames,t){
+    let lo=0,hi=frames.length-1,ans=0;
+    while(lo<=hi){
+      const mid=(lo+hi)>>1;
+      if(frames[mid].t<=t){ans=mid;lo=mid+1;}
+      else hi=mid-1;
+    }
+    return ans;
+  }
+  function stopReplayLoop(){
+    if(replayTimer!==null){cancelAnimationFrame(replayTimer);replayTimer=null;}
+    if(replay)replay.playing=false;
+    phase=0;
+  }
+  function applyReplayFrame(idx){
+    if(!replay||!replay.frames.length)return;
+    idx=clamp(idx,0,replay.frames.length-1);
+    replay.idx=idx;
+    const f=replay.frames[idx],p=f.p;
+    const routeList=f.rk&&replay.routes[f.rk]?replay.routes[f.rk]:[];
+    const units=[{
+      id:replay.pid||1,type:'player',x:p[0],y:p[1],cell:nearest(p[0],p[1]),
+      route:routeList,ri:p[8]||0,dest:p[9]>=0?p[9]:undefined,to:p[7]||'',from:'',
+      state:p[3]||'port',ships:1,course:p[6]||'direct',boost:p[4]||0,boostCd:p[5]||0
+    }];
+    for(const r of f.v||[]){
+      units.push({
+        id:r[0],type:r[1],name:r[2],x:r[3],y:r[4],angle:r[5],state:r[6],ships:r[7],
+        group:r[8]?'两王五将':undefined,route:[],ri:0
+      });
+    }
+    for(const b of replay.bases||[]){
+      if(units.some(x=>x.id===b.owner))continue;
+      const meta=replay.baseMeta.get(b.owner);
+      if(meta)units.push({id:b.owner,type:'pirate',name:meta.name,x:b.x,y:b.y,group:meta.group,state:'base',route:[],ri:0});
+    }
+    const nextF=replay.frames[idx+1];
+    replay.nextById=nextF?new Map((nextF.v||[]).map(row=>[row[0],row])):null;
+    sim={t:f.t,units,bases:replay.bases||[],events:[]};
+    playerAngle=p[2]||0;
+  }
+  function replayTick(t){
+    if(!replay||!replay.playing){replayTimer=null;return;}
+    let dt=Math.min(.25,Math.max(0,(t-lastFrame)/1000));lastFrame=t;
+    const atTail=replay.idx>=replay.frames.length-1;
+    if(!atTail){
+      phase+=dt*Number($('shipPlaySpeed').value||6);
+      let advanced=0;
+      while(phase>=1&&replay.idx<replay.frames.length-1){phase-=1;replay.idx++;advanced++;}
+      if(replay.idx>=replay.frames.length-1)phase=0;
+      if(advanced){
+        applyReplayFrame(replay.idx);
+        cursorWrite(replay.key,replay.frames[replay.idx].t);
+        if(t-lastUI>105||replay.idx>=replay.frames.length-1){refresh();lastUI=t;}
+        else $('simclock').textContent=now();
+      }
+    }else phase=0;
+    paint();
+    replayTimer=requestAnimationFrame(replayTick);
+  }
+  function toggleReplay(){
+    if(!replay||campaign?.dm)return;
+    if(replay.playing){
+      stopReplayLoop();applyReplayFrame(replay.idx);refresh();paint();return;
+    }
+    if(replay.idx>=replay.frames.length-1)return;
+    replay.playing=true;lastFrame=performance.now();lastUI=lastFrame;
+    refresh();replayTimer=requestAnimationFrame(replayTick);
+  }
+  function jumpReplayLatest(){
+    if(!replay||campaign?.dm)return;
+    stopReplayLoop();
+    applyReplayFrame(replay.frames.length-1);
+    cursorWrite(replay.key,replay.frames[replay.idx].t);
+    refresh();paint();
+  }
   const vessel=()=>sim.units.find(u=>u.type==='player'&&(!campaignShip||u.account===campaignShip));
   function preparePlayer(){
     for(const u of sim.units){
@@ -1723,6 +1873,7 @@ const SIM=(()=>{
     limit();drawSoon();
   }
   function orderPlayer(mode){
+    if(campaign&&!campaign.dm&&replayBehind()>0)return notice('回放历史航程中，请先播放完毕或点击「跳到最新」后再下达指令');
     pause();close();selected=null;ui.info.style.display='none';
     moveMode=mode;
     $('tasktext').textContent=mode==='relocatePlayer'?'点击海面放置本船':'请选择目的港或航行目标';
@@ -1967,6 +2118,7 @@ const SIM=(()=>{
   $('shipLocate').onclick=ownPosition;
   $('shipRoute').onclick=()=>orderPlayer('playerCourse');
   $('shipBoost').onclick=()=>{
+    if(campaign&&!campaign.dm&&replayBehind()>0)return notice('回放历史航程中，请先播放完毕或点击「跳到最新」后再下达指令');
     const u=vessel();
     if(!u||u.boost>0||u.boostCd>0)return;
     if(campaign&&!campaign.dm){submitBoostOrder();return;}
@@ -1974,8 +2126,11 @@ const SIM=(()=>{
     notice('已开启全速航行：航速 22 km/h，持续 6 小时（结束后冷却 3 天）');
     campaign?.changed(true);
   };
+  $('shipPlay').onclick=toggleReplay;
+  $('shipLatest').onclick=jumpReplayLatest;
   $('shipSet').onclick=()=>orderPlayer('relocatePlayer');
   $('shipStop').onclick=()=>{
+    if(campaign&&!campaign.dm&&replayBehind()>0)return notice('回放历史航程中，请先播放完毕或点击「跳到最新」后再下达指令');
     if(campaign&&!campaign.dm){submitShipOrder(null,true);return;}
     const u=vessel(),p=projected(u);
     u.x=p.x;u.y=p.y;anchor(u);undoData=null;cancelTask();refresh();paint();
@@ -2239,6 +2394,7 @@ const SIM=(()=>{
     evadeMerchants();
     checkTraffic();
     taskNavy();sampleSea();
+    if(campaign?.dm||sim.units.some(u=>u.type==='player'&&u.account))recordAllHistory();
   }
   async function advance(h){
     if(managed){
@@ -2250,7 +2406,7 @@ const SIM=(()=>{
     }
     for(let i=0;i<h;i++)hour();refresh();paint();
   }
-  function init(seed=5281211,startHour=0){routeCache.clear();portMix=null;sim={version:3,seed:seed>>>0,t:startHour,nextId:1,merchantNo:1,goldNo:1,nextGold:startHour+randSeed(seed),units:[],bases:[],events:[]};territory.clear();let used=new Set();seedingPirates=true;phase=0;undoData=null;for(const [name,ships,rank] of major)pirate(name,rank,ships,used,'两王五将');let crewIndex=0;for(const [group,n,rank,min,max] of [['中型',12,2,2,4],['小型',24,1,1,2],['不入流',48,0,1,1]])for(let i=1;i<=n;i++)pirate(crewName(crewIndex++),rank,rand(min,max),used,group);seedingPirates=false;let homes=['埃斯特雷港','埃斯特雷港','圣特尔莫','圣特尔莫','维耶霍港','维耶霍港'];homes.forEach((h,i)=>navy(`莱蒙尼亚海军第${fleetNumbers[i+1]}舰队`,stateL,i===0?4:i<2?3:2,rand(2,4),h,true));['卡法瑞','卡法瑞','维斯卡'].forEach((h,i)=>navy(`乌尔岑海军第${fleetNumbers[i+1]}舰队`,stateU,i===0?3:2,rand(2,3),h,true));crownSeat(true);rebuildTerritory();moveInshoreBases();rebuildTerritory();for(let i=0;i<localCount;i++)merchant(true);preparePlayer();for(const v of sim.units)if(v.type==='navy'&&moving(v)){teleportCell(v,byPort(v.home).cell);patrol(v,true);}taskNavy();beginLedger();for(const u of sim.units)if(merchantShip(u))recordCargo(u);selectedId=selectedBase=null;refresh();drawSoon();}
+  function init(seed=5281211,startHour=0){routeCache.clear();portMix=null;sim={version:3,seed:seed>>>0,t:startHour,nextId:1,merchantNo:1,goldNo:1,nextGold:startHour+randSeed(seed),units:[],bases:[],events:[],history:{}};territory.clear();let used=new Set();seedingPirates=true;phase=0;undoData=null;for(const [name,ships,rank] of major)pirate(name,rank,ships,used,'两王五将');let crewIndex=0;for(const [group,n,rank,min,max] of [['中型',12,2,2,4],['小型',24,1,1,2],['不入流',48,0,1,1]])for(let i=1;i<=n;i++)pirate(crewName(crewIndex++),rank,rand(min,max),used,group);seedingPirates=false;let homes=['埃斯特雷港','埃斯特雷港','圣特尔莫','圣特尔莫','维耶霍港','维耶霍港'];homes.forEach((h,i)=>navy(`莱蒙尼亚海军第${fleetNumbers[i+1]}舰队`,stateL,i===0?4:i<2?3:2,rand(2,4),h,true));['卡法瑞','卡法瑞','维斯卡'].forEach((h,i)=>navy(`乌尔岑海军第${fleetNumbers[i+1]}舰队`,stateU,i===0?3:2,rand(2,3),h,true));crownSeat(true);rebuildTerritory();moveInshoreBases();rebuildTerritory();for(let i=0;i<localCount;i++)merchant(true);preparePlayer();for(const v of sim.units)if(v.type==='navy'&&moving(v)){teleportCell(v,byPort(v.home).cell);patrol(v,true);}taskNavy();beginLedger();for(const u of sim.units)if(merchantShip(u))recordCargo(u);selectedId=selectedBase=null;refresh();drawSoon();}
   function randSeed(seed){return (7+(seed%8))*24;}
   function visible(u){return u.type!=='player'&&(playerView||showFleet&&visibility!=='none'&&(visibility==='all'||u.known))&&u.state!=='dead'&&(['sail','return'].includes(u.state)||u.type==='gold'&&u.state==='port');}
   const layer=$('traffic'),g=layer.getContext('2d'),moving=u=>u.state==='sail'||u.state==='return';
@@ -2457,10 +2613,8 @@ const SIM=(()=>{
     if(u.type==='merchant'&&!name.includes('商船'))return '商船 · '+name;
     return name;
   }
-  function projected(u){
-    if(playerView&&campaign&&!campaign.dm)return {x:u.x,y:u.y,i:u.ri,angle:u.type==='player'?playerAngle:u.angle||0};
-    if(merchantShip(u)||u.type==='player'&&u.course==='lane')return followCurve(u,phase*navSpeed(u)/S);
-    let x=u.x,y=u.y,i=u.ri,left=phase*navSpeed(u)/S,angle=0;
+  function directProjected(u,left,angle=0){
+    let x=u.x,y=u.y,i=u.ri;
     while(i<u.route.length){
       const [tx,ty]=xy(u.route[i]),dx=tx-x,dy=ty-y,len=Math.hypot(dx,dy);
       if(len>1e-9)angle=Math.atan2(dy,dx);
@@ -2468,6 +2622,30 @@ const SIM=(()=>{
       x=tx;y=ty;left-=len;i++;
     }
     return {x,y,i,angle};
+  }
+  function playerProjected(u){
+    const baseAngle=u.type==='player'?playerAngle:u.angle||0;
+    if(!replay||!replay.playing||phase<=0||replay.idx>=replay.frames.length-1)return {x:u.x,y:u.y,i:u.ri,angle:baseAngle};
+    const nextF=replay.frames[replay.idx+1];
+    if(u.type==='player'){
+      const np=nextF.p;
+      if(Math.hypot(np[0]-u.x,np[1]-u.y)>=12)return {x:u.x,y:u.y,i:u.ri,angle:baseAngle};
+      if(u.state==='sail'&&np[3]==='sail'&&u.dest===np[9]&&u.course===np[6]&&u.route.length){
+        if(u.course==='lane')return followCurve(u,phase*navSpeed(u)/S);
+        return directProjected(u,phase*navSpeed(u)/S,baseAngle);
+      }
+      return {x:lerp(u.x,np[0],phase),y:lerp(u.y,np[1],phase),i:u.ri,angle:lerpAngle(baseAngle,np[2],phase)};
+    }
+    const nv=replay.nextById?.get(u.id);
+    if(nv&&Math.hypot(nv[3]-u.x,nv[4]-u.y)<15){
+      return {x:lerp(u.x,nv[3],phase),y:lerp(u.y,nv[4],phase),i:0,angle:lerpAngle(baseAngle,nv[5],phase)};
+    }
+    return {x:u.x,y:u.y,i:u.ri,angle:baseAngle};
+  }
+  function projected(u){
+    if(playerView&&campaign&&!campaign.dm)return playerProjected(u);
+    if(merchantShip(u)||u.type==='player'&&u.course==='lane')return followCurve(u,phase*navSpeed(u)/S);
+    return directProjected(u,phase*navSpeed(u)/S);
   }
   function draw(){paint();}
   function paint(){
@@ -3111,18 +3289,29 @@ const SIM=(()=>{
     refreshPortInfo();
     if(playerView){
       const u=vessel(),pending=pendingOrderInfo(),boosting=u?.boost>0,cd=boosting?0:(u?.boostCd||0),pendingBoost=!boosting&&!cd&&pending.boost;
+      const behind=campaign&&!campaign.dm?replayBehind():0;
       let state=!u?'等待 DM 同步':moving(u)?`航行中 · ${u.to}${u.course==='lane'?'（航线）':''}`:'已停船';
       if(boosting)state+=` · 加速22km/h（剩${u.boost}h）`;
       else if(pendingBoost)state+=' · 已申请加速';
       else if(cd>0)state+=` · 加速冷却中（剩${formatCd(cd)}）`;
+      if(behind>0)state+=` · 回放中（距最新差 ${formatCd(behind)}）`;
       $('shipState').textContent=state;
-      $('shipLocate').disabled=$('shipRoute').disabled=!u;
-      $('shipStop').disabled=!u||!moving(u)&&!campaign?.hasOrder?.();
+      $('shipLocate').disabled=!u;
+      $('shipRoute').disabled=!u||behind>0;
+      $('shipStop').disabled=!u||behind>0||!moving(u)&&!campaign?.hasOrder?.();
       const boostBtn=$('shipBoost');
-      boostBtn.disabled=!u||boosting||pendingBoost||cd>0;
+      boostBtn.disabled=!u||behind>0||boosting||pendingBoost||cd>0;
       boostBtn.setAttribute('aria-pressed',String(boosting||pendingBoost));
       boostBtn.textContent=boosting?`加速中 (${u.boost}h)`:pendingBoost?'加速待执行':cd>0?`冷却中 (${formatCd(cd)})`:'加速 22km/h';
-      $('simstats').textContent=`航速 ${boosting?22:kmh} km/h · 瞭望范围约 ${Math.round(sight*S)} km`;
+      if(campaign&&!campaign.dm){
+        const playing=!!replay?.playing,playBtn=$('shipPlay');
+        playBtn.disabled=!replay||!behind&&!playing;
+        playBtn.classList.toggle('pending',behind>0&&!playing);
+        playBtn.setAttribute('aria-pressed',String(playing));
+        playBtn.textContent=playing?(behind>0?`⏸ 暂停 (余${behind}h)`:'⏸ 暂停'):behind>0?`▶ 播放 (+${behind}h)`:'▶ 播放';
+        $('shipLatest').disabled=!replay||!behind;
+      }
+      $('simstats').textContent=`航速 ${boosting?22:kmh} km/h · 瞭望范围约 ${Math.round(sight*S)} km`+(behind>0?` · 最新进度 ${formatTime(replay.frames.at(-1).t)}`:'');
       panels();return;
     }
     $('simstats').textContent=visibility==='none'?'舰船已隐藏':`在航　区域商船 ${counts.merchant} · 远洋商船 ${counts.outside} · 海贼团 ${counts.pirate} · 海军 ${counts.navy}`;
@@ -3559,6 +3748,14 @@ const SIM=(()=>{
         if(merchantShip(u)&&moving(u)&&u.cargo===undefined&&(u.state==='sail'||(u.type==='gold'||u.escort)&&byPort(u.from)))manifest(u);
       }
       for(const u of sim.units)if(u.state==='dead'&&renewable(u)&&!(u.wait>0))u.wait=u.type==='pirate'?336:72;
+      if(sim.history&&typeof sim.history==='object'){
+        for(const [id,h] of Object.entries(sim.history)){
+          if(!h||!Array.isArray(h.frames)||typeof h.routes!=='object'||!h.routes){delete sim.history[id];continue;}
+          h.frames=h.frames.filter(f=>f&&Number.isInteger(f.t)&&f.t>=sim.t-HISTORY_HOURS&&f.t<=sim.t&&Array.isArray(f.p));
+          const used=new Set(h.frames.map(f=>f.rk).filter(Boolean));
+          for(const k of Object.keys(h.routes))if(!used.has(k))delete h.routes[k];
+        }
+      }else sim.history={};
       const missing=Math.max(0,localCount-sim.units.filter(isLocal).length);
       for(let i=0;i<missing;i++)merchant(true);
       preparePlayer();crownSeat(false);rebuildTerritory();
@@ -3590,6 +3787,7 @@ const SIM=(()=>{
     if(options.dm)$('simsave').onclick=()=>options.changed(true);
     else{
       for(const id of ['views','simrun','simspeed'])$(id).hidden=true;
+      for(const id of ['shipPlay','shipPlaySpeed','shipLatest'])$(id).hidden=false;
       document.querySelectorAll('[data-step]').forEach(b=>b.hidden=true);
     }
     refreshChartSites();refresh();drawSoon();
@@ -3600,8 +3798,13 @@ const SIM=(()=>{
     const first=sim.units.find(u=>u.type==='player'&&!u.account);
     if(first&&ids.length&&!sim.units.some(u=>u.account===preferred))first.account=ids.includes(preferred)?preferred:ids[0];
     sim.units=sim.units.filter(u=>u.type!=='player'||known.has(u.account));
-    for(const id of ids)if(!sim.units.some(u=>u.account===id)){
-      create('player','本船',0,1,byPort('卡法瑞').cell,{state:'port',known:true,from:'卡法瑞',account:id});
+    if(sim.history)for(const k of Object.keys(sim.history))if(!known.has(k))delete sim.history[k];
+    for(const id of ids){
+      if(!sim.units.some(u=>u.account===id)){
+        create('player','本船',0,1,byPort('卡法瑞').cell,{state:'port',known:true,from:'卡法瑞',account:id});
+      }
+      const pu=sim.units.find(u=>u.type==='player'&&u.account===id);
+      if(pu)recordHistoryFor(pu,true);
     }
     campaignShip=ids.includes(preferred)?preferred:ids[0];
     refresh();drawSoon();
@@ -3647,14 +3850,59 @@ const SIM=(()=>{
       bases.push({owner:b.owner,x:b.x,y:b.y});
       if(!units.some(item=>item.id===v.id))units.push({id:v.id,type:'pirate',name:publicName(v),x:b.x,y:b.y,group:v.group,state:'base',route:[],ri:0});
     }
-    const dx=u.route.length?xy(u.route[Math.min(u.ri,u.route.length-1)]):null;
-    const angle=u.course==='lane'&&u.route.length?followCurve(u,0).angle:(dx?Math.atan2(dx[1]-u.y,dx[0]-u.x):0);
-    return {ack:u.orderNo,view:{t:sim.t,units,bases,angle}};
+    const angle=unitHeading(u);
+    recordHistoryFor(u,true);
+    const h=ensurePlayerHistory(u.account);
+    const frames=h.frames.map(f=>({t:f.t,p:f.p.slice(),rk:f.rk,v:f.v.map(row=>row.slice())}));
+    const routes={};
+    for(const [k,r] of Object.entries(h.routes))routes[k]=r.slice();
+    return {ack:u.orderNo,view:{t:sim.t,units,bases,angle,frames,routes}};
   }
   function loadCampaignView(data,hour){
-    const first=!vessel();
-    sim={t:hour,units:data?.units||[],bases:data?.bases||[],events:[]};
-    playerAngle=data?.angle||0;phase=0;
+    const first=!vessel(),key=campaign?.cursorKey?.()||'';
+    if(!data||!Array.isArray(data.units)||!data.units.length){
+      stopReplayLoop();replay=null;sim={t:hour,units:[],bases:[],events:[]};playerAngle=0;phase=0;refresh();drawSoon();return;
+    }
+    const pid=data.units.find(u=>u.type==='player')?.id||1;
+    const baseMeta=new Map();
+    for(const u of data.units)if(u.type==='pirate'&&u.group==='两王五将')baseMeta.set(u.id,{name:u.name,group:u.group});
+    let frames,routes;
+    if(Array.isArray(data.frames)&&data.frames.length){
+      frames=data.frames.slice().sort((a,b)=>a.t-b.t);
+      routes=data.routes||{};
+    }else{
+      const pu=data.units.find(u=>u.type==='player')||data.units[0];
+      const rk=pu.route?.length?'r0':null;
+      routes=rk?{r0:pu.route.slice()}:{};
+      const seen=[];
+      for(const u of data.units){
+        if(u.type==='player'||u.state==='base'&&!data.bases?.some(b=>b.owner===u.id&&Math.hypot(b.x-pu.x,b.y-pu.y)<=sight))continue;
+        seen.push([u.id,u.type,u.name,u.x,u.y,u.angle||0,u.state,u.ships||1,u.group==='两王五将'?1:0]);
+      }
+      frames=[{t:hour,p:[pu.x,pu.y,data.angle||0,pu.state||'port',pu.boost||0,pu.boostCd||0,pu.course||'direct',pu.to||'',pu.ri||0,pu.dest??-1],rk,v:seen}];
+    }
+    const maxT=frames.at(-1).t,minT=frames[0].t;
+    const sameStream=replay&&replay.key===key;
+    const prevT=sameStream?replay.frames[replay.idx]?.t:null;
+    const prevPlaying=sameStream&&replay.playing;
+    if(!sameStream||maxT<(prevT??0)){
+      stopReplayLoop();
+      let idx;
+      if(!key)idx=frames.length-1;
+      else{
+        const saved=cursorRead(key);
+        idx=saved===null?0:findFrameIndex(frames,saved);
+      }
+      replay={key,pid,frames,routes,bases:data.bases||[],baseMeta,idx,playing:false,nextById:null};
+      cursorWrite(key,frames[idx].t);
+    }else{
+      const keepPlaying=prevPlaying;
+      const idx=findFrameIndex(frames,prevT??minT);
+      replay={key,pid,frames,routes,bases:data.bases||[],baseMeta,idx,playing:keepPlaying,nextById:null};
+      if(!keepPlaying)phase=0;
+      if(prevT<minT)cursorWrite(key,frames[idx].t);
+    }
+    applyReplayFrame(replay.idx);
     if(first&&vessel())ownPosition();
     refresh();drawSoon();
   }

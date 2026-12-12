@@ -345,7 +345,7 @@
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=7';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=8';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
@@ -354,6 +354,7 @@
                         state.runtime=runtime;
                         runtime.configureCampaign({
                             dm:state.dm, hour:state.hour,
+                            cursorKey:()=>`${state.id}:${state.account}`,
                             hasOrder:()=>state.hasOrder,
                             pendingOrder:()=>state.order,
                             beforeRun:()=>enqueue(async()=>{
