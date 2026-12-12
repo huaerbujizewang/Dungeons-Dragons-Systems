@@ -169,7 +169,7 @@ button:disabled{opacity:.45;cursor:default}
 }
 </style></head>
 <body>
-<header><div><h1>卡法瑞航海图</h1><div id="subtitle" class="sub">528 年 · DM 海图</div></div><div id="views" role="group" aria-label="切换海图视角"><button id="viewDM" aria-pressed="true">DM 视角</button><button id="viewPlayer" aria-pressed="false">玩家视角</button></div><div class="flex"></div><div class="toolbar"><button id="minus" class="zoom" title="缩小">−</button><span id="zoomValue">1×</span><button id="plus" class="zoom" title="放大">+</button><button id="reset">全图</button><button id="depth" aria-pressed="true">海底地形</button><button id="reef" aria-pressed="true">珊瑚礁</button><button id="grid" aria-pressed="false">经纬网</button><button id="anomaly" aria-pressed="true">异常海域</button><button id="lanes" aria-pressed="false" title="显示港间、远洋贸易和过境航道">主要航道</button><button id="islandNames" aria-pressed="true">岛屿名</button><button id="cityNames" aria-pressed="true">城市</button></div></header><div id="simbar"><span id="simclock">第1日 00:00</span><button id="simrun">▶ 运行</button><button data-step="1">+1小时</button><button data-step="6">+6小时</button><button data-step="24">+1天</button><select id="simspeed" title="运行速度"><option value="1">1小时/秒</option><option value="6">6小时/秒</option><option value="24">1天/秒</option></select><div id="shipTools" hidden><button id="shipLocate">定位本船</button><button id="shipRoute">设定航点</button><button id="shipBoost" disabled title="开启短暂全速航行，航速提升至 22 km/h，持续 6 小时">加速 22km/h</button><button id="shipStop" disabled>停船</button><span id="shipState"></span></div><button id="simreport" aria-haspopup="dialog" title="查看当前存档的航运与劫掠统计">统计报表</button><button id="simdm" aria-pressed="false">DM 编辑</button><button id="simlabels" aria-pressed="true" title="显示海贼团名称与编号">团名</button><button id="simlayer" aria-pressed="true">舰船</button><button id="simbase" aria-pressed="true">据点</button><select id="simvisibility" title="DM视野"><option value="all">全部舰船</option><option value="known">已标记舰船</option><option value="none">隐藏舰船</option></select><select id="simPort" title="查看港口停泊船队" aria-label="港口停泊船队"><option value="">选择港口</option></select><select id="simunitlist" title="舰队名单" style="max-width:145px"><option value="">选择舰队</option></select><button id="simlogs" aria-pressed="false">事件</button><button id="simsave">保存</button><button id="simload">读取</button><button id="simexport">导出</button><button id="simimport">导入</button><button id="simnew">重置模拟</button><input id="simfile" type="file" accept=".json,application/json" hidden></div>
+<header><div><h1>卡法瑞航海图</h1><div id="subtitle" class="sub">528 年 · DM 海图</div></div><div id="views" role="group" aria-label="切换海图视角"><button id="viewDM" aria-pressed="true">DM 视角</button><button id="viewPlayer" aria-pressed="false">玩家视角</button></div><div class="flex"></div><div class="toolbar"><button id="minus" class="zoom" title="缩小">−</button><span id="zoomValue">1×</span><button id="plus" class="zoom" title="放大">+</button><button id="reset">全图</button><button id="depth" aria-pressed="true">海底地形</button><button id="reef" aria-pressed="true">珊瑚礁</button><button id="grid" aria-pressed="false">经纬网</button><button id="anomaly" aria-pressed="true">异常海域</button><button id="lanes" aria-pressed="false" title="显示港间、远洋贸易和过境航道">主要航道</button><button id="islandNames" aria-pressed="true">岛屿名</button><button id="cityNames" aria-pressed="true">城市</button></div></header><div id="simbar"><span id="simclock">第1日 00:00</span><button id="simrun">▶ 运行</button><button data-step="1">+1小时</button><button data-step="6">+6小时</button><button data-step="24">+1天</button><select id="simspeed" title="运行速度"><option value="1">1小时/秒</option><option value="6">6小时/秒</option><option value="24">1天/秒</option></select><div id="shipTools" hidden><button id="shipLocate">定位本船</button><button id="shipRoute">设定航点</button><button id="shipBoost" disabled title="开启短暂全速航行，航速提升至 22 km/h，持续 6 小时，结束后冷却 3 天（72 小时）">加速 22km/h</button><button id="shipStop" disabled>停船</button><span id="shipState"></span></div><button id="simreport" aria-haspopup="dialog" title="查看当前存档的航运与劫掠统计">统计报表</button><button id="simdm" aria-pressed="false">DM 编辑</button><button id="simlabels" aria-pressed="true" title="显示海贼团名称与编号">团名</button><button id="simlayer" aria-pressed="true">舰船</button><button id="simbase" aria-pressed="true">据点</button><select id="simvisibility" title="DM视野"><option value="all">全部舰船</option><option value="known">已标记舰船</option><option value="none">隐藏舰船</option></select><select id="simPort" title="查看港口停泊船队" aria-label="港口停泊船队"><option value="">选择港口</option></select><select id="simunitlist" title="舰队名单" style="max-width:145px"><option value="">选择舰队</option></select><button id="simlogs" aria-pressed="false">事件</button><button id="simsave">保存</button><button id="simload">读取</button><button id="simexport">导出</button><button id="simimport">导入</button><button id="simnew">重置模拟</button><input id="simfile" type="file" accept=".json,application/json" hidden></div>
 <main id="viewport"><canvas id="map" tabindex="0" aria-label="可缩放海域地形图"></canvas><canvas id="traffic" aria-hidden="true"></canvas><details id="legend" class="hud" open><summary>图例</summary><div><i class="key" style="background:#d4a13e"></i>莱蒙尼亚共和国领土</div><div><i class="key" style="background:#93a83e"></i>乌尔岑公国领土</div><div><i class="key" style="background:#c9b27d"></i>外海岛屿</div><div><i class="key" style="background:#e0c58d"></i>珊瑚礁岛</div><div><i class="key" style="background:#6ba5a2"></i>浅滩与礁群</div><div><i class="key" style="background:#f7d37c"></i>莱蒙尼亚共和国城市</div><div><i class="key" style="background:#9fd6c0"></i>乌尔岑公国城市</div><div id="laneKey" hidden><i class="key" style="background:#93e8d6"></i>港间航道<br><i class="key" style="background:#f7cf89"></i>远洋贸易航道<br><i class="key" style="background:#a8d6ff"></i>过境航道</div><div id="anomalyKey"><i class="key" style="background:#8e83bf"></i>异常海域</div><div><canvas class="fleet-key" id="key-merchant" width="48" height="28" aria-hidden="true"></canvas>商船队</div><div><canvas class="fleet-key" id="key-navy" width="48" height="28" aria-hidden="true"></canvas>海军军舰</div><div><canvas class="fleet-key" id="key-gold" width="48" height="28" aria-hidden="true"></canvas>黄金王国护航编队</div><div><i class="key" style="background:#ee9295"></i>海贼团　▸ 舰队　□ 据点</div><div id="dmKey" class="minor muted">箭头旁为团名和据点号<br>橙线 · 海盗截击　蓝线 · 海军护航</div><div id="shipKey" hidden><i class="key" style="background:#68f4d9"></i>本船 · 虚线圈为瞭望范围<br>□ 两王五将据点</div></details><div id="pos">相对坐标</div><div id="info" class="hud"></div><div class="hud scale"><div id="scaleText"></div><div id="ruler"></div></div><div id="minibox" class="hud"><canvas id="mini" width="252" height="256" aria-label="地图导航"></canvas></div><details id="simlog" class="hud" hidden open><summary>航海日志</summary><nav id="logTabs" aria-label="日志分类"><button id="seaTab" aria-pressed="true">海域事件</button><button id="editTab" aria-pressed="false">DM 操作</button></nav><section id="simevents"></section></details><div id="simdetail" class="hud"></div><aside class="hud" id="dm" hidden>
   <div class="head"><strong>DM 编辑</strong><button id="quitDM" aria-label="关闭编辑">×</button></div>
   <div class="actions"><button id="shipSet">放置本船</button><button id="addPirate">＋ 海贼团</button><button id="addMerchant">＋ 商船队</button><button id="undo" disabled title="可撤销最近一次编辑，推进整点后失效">撤销</button></div>
@@ -1669,7 +1669,7 @@ const SIM=(()=>{
       if(ally)ally.condition=Math.max(30,ally.condition-rand(0,8));
     }
   }
-  const sight=5;
+  const sight=15,BOOST_HOURS=6,BOOST_CD=72;
   const managed=new URLSearchParams(location.search).has('campaign');
   const lastCampaignHour=3600*24-1;
   const chartKinds={
@@ -1702,10 +1702,15 @@ const SIM=(()=>{
     const flags=Math.floor(o.dest/ORDER_LANE);
     return {lane:(flags&1)!==0,boost:(flags&2)!==0,hasRoute:true,cell:o.dest%ORDER_LANE};
   }
+  const formatCd=h=>h>=24?`${Math.floor(h/24)}天${h%24?`${h%24}h`:''}`:`${h}h`;
   function sailPlayer(u){
+    if(!(u.boost>0)&&u.boostCd>0)u.boostCd=Math.max(0,u.boostCd-1);
     if(u.state!=='sail')return;
     advanceAlong(u,1,false);
-    if(u.boost>0)u.boost=Math.max(0,u.boost-1);
+    if(u.boost>0){
+      u.boost=Math.max(0,u.boost-1);
+      if(!u.boost)u.boostCd=BOOST_CD;
+    }
     if(u.ri>=u.route.length)anchor(u);
   }
   function inSight(p,origin){
@@ -1771,7 +1776,7 @@ const SIM=(()=>{
   $('courseDialog').oncancel=()=>{pendingCourse=null;};
   function publicInfo(m){
     if(m.base)return m.u.name+' · 据点';
-    if(m.u.type==='player')return '本船 · '+(moving(m.u)?'航行中':'已停船')+(m.u.boost>0?` · 加速22km/h(剩${m.u.boost}h)`:'');
+    if(m.u.type==='player')return '本船 · '+(moving(m.u)?'航行中':'已停船')+(m.u.boost>0?` · 加速22km/h(剩${m.u.boost}h)`:m.u.boostCd>0?` · 加速冷却(${formatCd(m.u.boostCd)})`:'');
     return fleetName(m.u,true)+' · '+m.u.ships+' 艘';
   }
   function view(next){
@@ -1963,10 +1968,10 @@ const SIM=(()=>{
   $('shipRoute').onclick=()=>orderPlayer('playerCourse');
   $('shipBoost').onclick=()=>{
     const u=vessel();
-    if(!u||u.boost>0)return;
+    if(!u||u.boost>0||u.boostCd>0)return;
     if(campaign&&!campaign.dm){submitBoostOrder();return;}
-    u.boost=6;undoData=null;refresh();paint();
-    notice('已开启全速航行：航速 22 km/h，持续 6 小时');
+    u.boost=BOOST_HOURS;undoData=null;refresh();paint();
+    notice('已开启全速航行：航速 22 km/h，持续 6 小时（结束后冷却 3 天）');
     campaign?.changed(true);
   };
   $('shipSet').onclick=()=>orderPlayer('relocatePlayer');
@@ -3105,17 +3110,18 @@ const SIM=(()=>{
     $('simclock').textContent=now();
     refreshPortInfo();
     if(playerView){
-      const u=vessel(),pending=pendingOrderInfo(),boosting=u?.boost>0,pendingBoost=!boosting&&pending.boost;
+      const u=vessel(),pending=pendingOrderInfo(),boosting=u?.boost>0,cd=boosting?0:(u?.boostCd||0),pendingBoost=!boosting&&!cd&&pending.boost;
       let state=!u?'等待 DM 同步':moving(u)?`航行中 · ${u.to}${u.course==='lane'?'（航线）':''}`:'已停船';
       if(boosting)state+=` · 加速22km/h（剩${u.boost}h）`;
       else if(pendingBoost)state+=' · 已申请加速';
+      else if(cd>0)state+=` · 加速冷却中（剩${formatCd(cd)}）`;
       $('shipState').textContent=state;
       $('shipLocate').disabled=$('shipRoute').disabled=!u;
       $('shipStop').disabled=!u||!moving(u)&&!campaign?.hasOrder?.();
       const boostBtn=$('shipBoost');
-      boostBtn.disabled=!u||boosting||pendingBoost;
+      boostBtn.disabled=!u||boosting||pendingBoost||cd>0;
       boostBtn.setAttribute('aria-pressed',String(boosting||pendingBoost));
-      boostBtn.textContent=boosting?`加速中 (${u.boost}h)`:pendingBoost?'加速待执行':'加速 22km/h';
+      boostBtn.textContent=boosting?`加速中 (${u.boost}h)`:pendingBoost?'加速待执行':cd>0?`冷却中 (${formatCd(cd)})`:'加速 22km/h';
       $('simstats').textContent=`航速 ${boosting?22:kmh} km/h · 瞭望范围约 ${Math.round(sight*S)} km`;
       panels();return;
     }
@@ -3532,7 +3538,7 @@ const SIM=(()=>{
       incoming.version=3;
     }
     const own=incoming.units.filter(u=>u.type==='player');
-    if((!managed&&own.length>1)||(own.length>1&&new Set(own.map(u=>u.account)).size!==own.length)||own.some(u=>u.ships!==1||!['port','sail'].includes(u.state)||u.state==='sail'&&(!good(u.dest)||!u.route.length)||u.course!==undefined&&!['direct','lane'].includes(u.course)||u.boost!==undefined&&(!Number.isInteger(u.boost)||u.boost<0||u.boost>6)))throw Error('本船数据无效');
+    if((!managed&&own.length>1)||(own.length>1&&new Set(own.map(u=>u.account)).size!==own.length)||own.some(u=>u.ships!==1||!['port','sail'].includes(u.state)||u.state==='sail'&&(!good(u.dest)||!u.route.length)||u.course!==undefined&&!['direct','lane'].includes(u.course)||u.boost!==undefined&&(!Number.isInteger(u.boost)||u.boost<0||u.boost>BOOST_HOURS)||u.boostCd!==undefined&&(!Number.isInteger(u.boostCd)||u.boostCd<0||u.boostCd>BOOST_CD)))throw Error('本船数据无效');
     const displaced=[];
     for(const b of incoming.bases){
       const u=units.get(b.owner);
@@ -3610,14 +3616,14 @@ const SIM=(()=>{
       const {stop,dest}=member.order;
       if(stop)anchor(u);
       else if(dest===ORDER_BOOST_ONLY){
-        if(!(u.boost>0))u.boost=6;
+        if(!(u.boost>0)&&!(u.boostCd>0))u.boost=BOOST_HOURS;
       }else if(Number.isInteger(dest)&&dest>=0){
         const flags=Math.floor(dest/ORDER_LANE),cell=dest%ORDER_LANE;
         const course=(flags&1)?'lane':'direct',boost=(flags&2)!==0;
         if(cell>=0&&cell<count&&!forbidden(cell,false)){
           setRoute(u,cell,'sail',ports.find(p=>p.cell===cell)?.name||'指定航点',course);
         }
-        if(boost&&!(u.boost>0))u.boost=6;
+        if(boost&&!(u.boost>0)&&!(u.boostCd>0))u.boost=BOOST_HOURS;
       }
       u.orderNo=member.order_no;
     }
@@ -3626,7 +3632,7 @@ const SIM=(()=>{
   function campaignView(id){
     const u=sim.units.find(v=>v.type==='player'&&v.account===id);
     if(!u)return null;
-    const units=[{id:u.id,type:'player',x:u.x,y:u.y,cell:u.cell,route:u.route,ri:u.ri,dest:u.dest,to:u.to,from:u.from,state:u.state,ships:1,course:u.course||'direct',boost:u.boost||0}];
+    const units=[{id:u.id,type:'player',x:u.x,y:u.y,cell:u.cell,route:u.route,ri:u.ri,dest:u.dest,to:u.to,from:u.from,state:u.state,ships:1,course:u.course||'direct',boost:u.boost||0,boostCd:u.boostCd||0}];
     const bases=[];
     const append=v=>{
       if(units.some(item=>item.id===v.id))return;
@@ -3681,12 +3687,12 @@ const SIM=(()=>{
   async function submitBoostOrder(){
     try{
       const u=vessel();
-      if(!u||u.boost>0)return;
+      if(!u||u.boost>0||u.boostCd>0)return;
       const pending=pendingOrderInfo();
       if(pending.boost)return;
       const encoded=pending.hasRoute?pending.cell+(pending.lane?ORDER_LANE:0)+ORDER_BOOST:ORDER_BOOST_ONLY;
       await campaign.order(encoded,false);
-      refresh();notice('加速指令已提交（22 km/h · 持续 6 小时），等待 DM 推进');
+      refresh();notice('加速指令已提交（22 km/h · 持续 6 小时，结束后冷却 3 天），等待 DM 推进');
     }catch(e){notice(e.message);}
   }
   drawFleetKeys();if(!managed)init();markLanes();
