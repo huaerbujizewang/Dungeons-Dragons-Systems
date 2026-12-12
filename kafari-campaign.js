@@ -156,10 +156,10 @@
             parent.append(button); return button;
         }
 
-        function makeDialog() {
+        function makeDialog(label = '卡法瑞航海图') {
             const box = document.createElement('dialog'); box.className = 'kafari-dialog';
             const header = document.createElement('header'), title = document.createElement('strong');
-            title.textContent = '卡法瑞航海图'; header.append(title);
+            title.textContent = label; header.append(title);
             const actions = document.createElement('div'); actions.className = 'kafari-actions';
             const status = document.createElement('span'); status.setAttribute('role','status');
             header.append(status, actions);
@@ -172,6 +172,7 @@
         async function pickRoster(ui, account, campaign, campaignHour) {
             let rows = await rpc('kafari_roster', { p_campaign: campaign });
             const dates = await getDates(rows.map(r=>r.id));
+            if (!ui.box.open) return null;
             rows = rows.map(row=>({...row,day:toDay(dates.get(row.id))})).filter(row=>validDay(row.day));
             if (!rows.length) throw new Error('没有日期有效的参团账号。请选用蒂尔兰历 528 至 537 年的玩家档案。');
             return new Promise(resolve => {
@@ -204,7 +205,7 @@
             });
         }
 
-        async function open(account, isAdmin) {
+        async function open(account, isAdmin, existingOnly = false) {
             if (active || document.querySelector('.kafari-dialog')) return;
             const ui = makeDialog();
             let state;
@@ -236,13 +237,14 @@
             try {
                 let data = await read(account);
                 if (!ui.box.open) return;
-                if (!data && isAdmin) {
+                if (!data && isAdmin && !existingOnly) {
                     showStatus(ui,'选择共享这张海图的账号');
                     const id = await pickRoster(ui,account,null);
                     if (!id || !ui.box.open) return;
                     data = await read(account,-1,id);
                 }
                 if (!data) { showStatus(ui,'此账号尚未加入卡法瑞航海团'); return; }
+                if (existingOnly && !data.dm) throw new Error('此航海团不由当前 DM 管理。');
                 checkState(data);
                 state = { ...data, account, ui, dirty:false, hasOrder:!!data.order };
                 active = state;
@@ -303,6 +305,38 @@
             }
         }
 
+        async function readAdminState(account) {
+            const state = await read(account);
+            if (state && !state.dm) throw new Error('此航海团不由当前 DM 管理。');
+            if (state) checkState(state);
+            return state;
+        }
+
+        async function adminSummary(account) {
+            const state = await readAdminState(account);
+            return state ? { date:toDate(hourDay(state.hour)), members:state.members.length } : null;
+        }
+
+        async function editRoster(account) {
+            if (active || document.querySelector('.kafari-dialog')) return false;
+            const ui = makeDialog('卡法瑞航海团 · 参团名单');
+            ui.box.classList.add('kafari-roster-dialog');
+            addButton(ui.actions,'关闭',()=>ui.box.close());
+            ui.box.addEventListener('close',()=>ui.box.remove(),{once:true});
+            showStatus(ui,'正在读取参团名单…');
+            try {
+                const state = await readAdminState(account);
+                if (!ui.box.open) return false;
+                showStatus(ui,'');
+                const id = await pickRoster(ui,account,state?.id??null,state?.hour);
+                if (ui.box.open) ui.box.close();
+                return !!id;
+            } catch (error) {
+                showStatus(ui,missingMigration(error)?'数据库尚未安装卡法瑞航海团迁移。':error.message);
+                return false;
+            }
+        }
+
         async function changeDate(account, date, confirmCity) {
             return enqueue(async ()=>{
                 let state;
@@ -324,7 +358,7 @@
                 return true;
             });
         }
-        return { open, changeDate };
+        return { open, changeDate, adminSummary, editRoster };
     }
 
     const api={ create,toDay,toDate };

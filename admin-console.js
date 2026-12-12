@@ -3,7 +3,7 @@
     const pages=[
         ['players','玩家与资金','backpack'],['approvals','待办审批','scroll-text'],
         ['shop','商城供货','layout-grid'],['economy','时间与经济','gem'],['territories','领地分派','box'],['factions','势力关系','shield'],
-        ['checkins','打卡与赛事','circle'],['personnel','人员档案','box'],
+        ['checkins','打卡与赛事','circle'],['kafari','卡法瑞航海团','circle'],['personnel','人员档案','box'],
         ['monsters','怪物图鉴','swords'],['minigames','地牢战绩','swords'],['wanted','通缉令','shield'],
         ['research','科研工程','wand'],['images','图像素材','layout-grid']
     ];
@@ -16,6 +16,7 @@
         panel?.querySelectorAll('.admin-module').forEach(page=>{page.hidden=page.dataset.module!==id;});
         panel?.querySelectorAll('[data-admin-target]').forEach(button=>button.setAttribute('aria-current',button.dataset.adminTarget===id?'page':'false'));
         const mobile=document.getElementById('admin-page-mobile');if(mobile)mobile.value=id;
+        if(id==='kafari')root.loadKafariAdmin?.();
         try{localStorage.setItem('helios-admin-page',id);}catch{/* Optional navigation preference. */}
     }
     function mount(){

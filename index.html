@@ -24,7 +24,7 @@
     <script src="character-equipment.js?v=20261102-equipment2"></script>
     <link rel="stylesheet" href="character-equipment.css?v=20261102-equipment2">
     <script src="stocks.js?v=20261020-ledger"></script>
-    <script src="kafari-campaign.js?v=2"></script>
+    <script src="kafari-campaign.js?v=3"></script>
     <script src="assets/vendor/marked/marked.umd.js?v=17.0.5"></script>
     <script src="shop-loading.js?v=20261022-loading1"></script>
     <script src="shop-item-details.js?v=20261023-polish1"></script>
@@ -44,7 +44,7 @@
     <link rel="stylesheet" href="shop-source-books.css?v=20261021-books">
     <link rel="stylesheet" href="shop-scene.css?v=20261023-polish1">
     <link rel="stylesheet" href="admin-console.css?v=20261210-dmstats1">
-    <script src="admin-console.js?v=20261210-dmstats1"></script>
+    <script src="admin-console.js?v=20261212-kafari1"></script>
     <script src="dm-dungeon-stats.js?v=20261210-dmstats1"></script>
     <script src="shop-supply.js?v=20261024-addiction1"></script>
     <script src="shop-discounts.js?v=20261022-discounts1"></script>
@@ -628,6 +628,13 @@
         .kafari-roster-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:8px 16px; margin:16px 0; }
         .kafari-roster label { display:flex; align-items:center; gap:6px; overflow-wrap:anywhere; }
         .kafari-roster button + button { margin-left:6px; }
+        .kafari-roster-dialog { width:min(660px,100% - 20px); height:auto; max-height:calc(100% - 20px); }
+        .kafari-admin-summary { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px 16px; margin:0 0 16px; font-size:14px; }
+        .kafari-admin-summary dd { margin:0; overflow-wrap:anywhere; }
+        .kafari-admin-actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+        .kafari-admin-actions button { padding:8px 12px; border:1px solid #8ca799; border-radius:4px; color:#345b48; background:#fff; }
+        .kafari-admin-actions button:disabled { opacity:.5; cursor:not-allowed; }
+        .kafari-admin-actions #adm-kafari-roster { color:#fff; background:#326b4f; border-color:#326b4f; }
         .checkin-card-head { display:flex; justify-content:space-between; gap:8px; align-items:flex-start; }
         .checkin-no { color:#7f8c8d; font-size:0.78em; font-weight:bold; }
         .checkin-place { font-weight:bold; font-size:1.08em; color:#25322f; }
@@ -2861,6 +2868,18 @@
         
         <!-- 左侧列 -->
         <div style="display:flex; flex-direction:column; gap:20px;">
+
+            <section class="admin-box" data-admin-page="kafari" aria-label="航海团管理">
+                <dl class="kafari-admin-summary">
+                    <dt>跑团日期</dt><dd id="adm-kafari-date">未读取</dd>
+                    <dt>参团账号</dt><dd id="adm-kafari-count">未读取</dd>
+                </dl>
+                <div class="kafari-admin-actions">
+                    <button type="button" id="adm-kafari-roster" onclick="editKafariAdminRoster()" disabled>编辑参团名单</button>
+                    <button type="button" id="adm-kafari-open" onclick="openKafariAdminMap()" disabled>打开航海图</button>
+                </div>
+                <div id="adm-kafari-status" role="status"></div>
+            </section>
 
             <!-- 事务审批中心 -->
             <div id="approval-box" class="admin-box" data-admin-page="approvals" style="border:1px solid #e67e22; padding:15px; border-radius:8px; background:#fffcf0; display:none;">
@@ -7741,6 +7760,52 @@ let currentDate = { year: 1494, month: 2, day: 12 }; // 默认值
         if (viewingUserId) return kafariCampaign.open(viewingUserId, isCurrentAdmin());
     }
 
+    let kafariAdminRequest = 0;
+    function kafariAdminAccount() {
+        return document.getElementById('adm-user-list')?.value || myId;
+    }
+
+    async function loadKafariAdmin() {
+        if (!isCurrentAdmin() || document.getElementById('admin-panel').style.display !== 'block'
+            || document.getElementById('admin-module-kafari')?.hidden !== false) return;
+        const account = kafariAdminAccount();
+        if (!account) return;
+        const request = ++kafariAdminRequest;
+        const date = document.getElementById('adm-kafari-date');
+        const count = document.getElementById('adm-kafari-count');
+        const status = document.getElementById('adm-kafari-status');
+        const roster = document.getElementById('adm-kafari-roster');
+        const open = document.getElementById('adm-kafari-open');
+        roster.disabled = open.disabled = true;
+        date.textContent = count.textContent = '读取中…';
+        status.textContent = '';
+        try {
+            const summary = await kafariCampaign.adminSummary(account);
+            if (request !== kafariAdminRequest || account !== kafariAdminAccount()) return;
+            date.textContent = summary ? `蒂尔兰历 ${summary.date.year} 年 ${summary.date.month} 月 ${summary.date.day} 日` : '未建团';
+            count.textContent = summary ? `${summary.members} 个账号` : '0 个账号';
+            roster.textContent = summary ? '编辑参团名单' : '新建航海团';
+            roster.disabled = false;
+            open.disabled = !summary;
+        } catch (error) {
+            if (request !== kafariAdminRequest || account !== kafariAdminAccount()) return;
+            date.textContent = count.textContent = '不可用';
+            status.textContent = error.code === 'PGRST202' ? '数据库尚未安装卡法瑞航海团迁移。' : error.message;
+        }
+    }
+
+    async function editKafariAdminRoster() {
+        if (!await requireAdminRole()) return;
+        const account = kafariAdminAccount();
+        if (account && await kafariCampaign.editRoster(account)) await loadKafariAdmin();
+    }
+
+    async function openKafariAdminMap() {
+        if (!await requireAdminRole()) return;
+        const account = kafariAdminAccount();
+        if (account) await kafariCampaign.open(account, true, true);
+    }
+
     async function prepareKafariDateChange(id, oldDate, date, settleCity) {
         const days = KafariCampaign.toDay(date) - KafariCampaign.toDay(oldDate);
         const finances = [];
@@ -8157,6 +8222,7 @@ async function loadGold() {
 
         if (p.style.display === 'block') {
             AdminConsole.open();
+            loadKafariAdmin();
             ShopSupply.open(supabaseClient, myId, () => selectedUserId);
             ShopDiscounts.open(supabaseClient, myId, () => selectedUserId);
             window.DMDungeonStats?.open(supabaseClient, myId, () => selectedUserId, () => currentUserRole);
@@ -9204,6 +9270,7 @@ function reportShopPurchaseFailure(message, interaction, shopId, accountId) {
     async function loadUserDetail() {
         if (!await requireAdminRole()) return;
         selectedUserId = document.getElementById('adm-user-list').value;
+        loadKafariAdmin();
         const detailBox = document.getElementById('user-detail');
 
         if (!selectedUserId) {
