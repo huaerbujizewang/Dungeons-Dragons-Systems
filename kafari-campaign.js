@@ -83,15 +83,15 @@
                 showStatus(ui, state.view ? (state.hasOrder ? '指令待执行' : '玩家视角 · 暂停') : '等待 DM 同步海图');
                 return;
             }
-            let crownRestored=false;
-            if (state.snapshot) crownRestored=runtime.load(JSON.stringify(state.snapshot));
+            let saveUpdatedView=false;
+            if (state.snapshot) saveUpdatedView=runtime.load(JSON.stringify(state.snapshot));
             else if (!first) runtime.resetCampaign(state.hour);
             const rosterChanged=runtime.campaignRoster(state.members.map(m => m.id), state.account);
             if (runtime.time() < state.hour) {
                 showStatus(ui, '正在对齐主站日期…');
                 await runtime.catchUp(state.hour);
             }
-            if (runtime.applyOrders(state.members) || crownRestored || rosterChanged || state.needs_view || state.snapshot?.t !== state.hour) {
+            if (runtime.applyOrders(state.members) || saveUpdatedView || rosterChanged || state.needs_view || state.snapshot?.t !== state.hour) {
                 state.dirty = true;
                 await save(state);
             } else showStatus(ui, '团存档已同步');
@@ -250,7 +250,7 @@
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=2';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=3';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
