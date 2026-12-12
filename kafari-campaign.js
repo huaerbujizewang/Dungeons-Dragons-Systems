@@ -4,6 +4,7 @@
     const epoch = 528;
     const lastDay = 3599;
     const pollMs = 2200;
+    const siteCategories = ['材料产地','交易地点','遗迹','危险地点','特殊地点'];
     function toDay(date) {
         const { year, month, day } = date || {};
         if (![year, month, day].every(Number.isInteger) || month < 1 || month > 12 || day < 1 || day > 30) return null;
@@ -205,6 +206,99 @@
             });
         }
 
+        async function refreshChartSites(state, manual = false) {
+            if (state.siteRead) {
+                if (!manual) return state.siteRead;
+                await state.siteRead;
+            }
+            if (state.siteUnavailable && !manual) return;
+            state.siteRead = (async () => {
+                try {
+                    const chart = await rpc('kafari_read_chart_sites', { p_campaign:state.id });
+                    if (active !== state) return;
+                    const preview = state.members?.find(m=>m.id===state.account) || state.members?.[0];
+                    const previewGrants = chart.members?.find(m=>m.id===preview?.id)?.grants || [];
+                    state.runtime.setChartSites(chart.sites,previewGrants);
+                    state.siteUnavailable = false;
+                    return chart;
+                } catch (error) {
+                    if (missingMigration(error)) state.siteUnavailable = true;
+                    if (error.code === '42501' && active === state) state.runtime.setChartSites([],[]);
+                    if (manual) throw error;
+                }
+            })();
+            try { return await state.siteRead; }
+            finally { state.siteRead = null; }
+        }
+
+        async function editChartSiteAccess(state) {
+            if (document.querySelector('.kafari-roster-dialog[open]')) return;
+            const editor = makeDialog('卡法瑞 · 地点权限');
+            editor.box.classList.add('kafari-roster-dialog');
+            const close = addButton(editor.actions,'关闭',()=>editor.box.close());
+            editor.box.addEventListener('close',()=>editor.box.remove(),{once:true});
+            showStatus(editor,'正在读取地点权限…');
+            try {
+                const chart = await refreshChartSites(state,true);
+                if (!editor.box.open || !chart) return;
+                if (!chart.members?.length) { showStatus(editor,'航海团没有参团账号'); return; }
+
+                const form = document.createElement('form'); form.className = 'kafari-roster';
+                const accountLabel = document.createElement('label');
+                accountLabel.append(document.createTextNode('玩家账号'));
+                const accounts = document.createElement('select');
+                for(const m of chart.members)accounts.add(new Option(m.label,m.id));
+                accounts.value = chart.members.some(m=>m.id===state.account) ? state.account : chart.members[0].id;
+                accountLabel.append(accounts); form.append(accountLabel);
+                const fields = document.createElement('div'); fields.className = 'kafari-site-grants'; form.append(fields);
+                const save = document.createElement('button'); save.textContent = '保存地点权限'; form.append(save);
+                let base = new Set(), inputs = [];
+                function selectAccount() {
+                    const member = chart.members.find(m=>m.id===accounts.value);
+                    base = new Set(member.grants);
+                    inputs = [];
+                    fields.replaceChildren();
+                    for (const category of siteCategories) {
+                        const sites = chart.sites.filter(s=>s.category===category);
+                        if (!sites.length) continue;
+                        const group = document.createElement('fieldset');
+                        const title = document.createElement('legend'); title.textContent = category; group.append(title);
+                        for (const site of sites) {
+                            const label = document.createElement('label'), input = document.createElement('input');
+                            input.type = 'checkbox'; input.value = site.id; input.checked = base.has(site.id);
+                            label.append(input,document.createTextNode(site.name)); group.append(label); inputs.push(input);
+                        }
+                        fields.append(group);
+                    }
+                    showStatus(editor,`已开放 ${base.size} / ${chart.sites.length} 处`);
+                }
+                accounts.onchange = selectAccount;
+                selectAccount(); editor.body.append(form);
+                form.onsubmit = async event => {
+                    event.preventDefault();
+                    const checked = new Set(inputs.filter(i=>i.checked).map(i=>i.value));
+                    const grant = [...checked].filter(id=>!base.has(id));
+                    const revoke = [...base].filter(id=>!checked.has(id));
+                    if (!grant.length && !revoke.length) return;
+                    save.disabled = accounts.disabled = close.disabled = true;
+                    showStatus(editor,'正在保存…');
+                    try {
+                        await rpc('kafari_update_chart_site_grants', {
+                            p_campaign:state.id, p_account:accounts.value, p_grant:grant, p_revoke:revoke
+                        });
+                        const updated = await refreshChartSites(state,true);
+                        if (!updated) return;
+                        chart.members = updated.members;
+                        selectAccount();
+                        showStatus(editor,`已保存 · 已开放 ${base.size} / ${chart.sites.length} 处`);
+                    } catch (error) { showStatus(editor,error.message); }
+                    finally { save.disabled = accounts.disabled = close.disabled = false; }
+                };
+            } catch (error) {
+                showStatus(editor,missingMigration(error)?'数据库尚未安装卡法瑞地点与权限迁移。':error.message);
+            }
+        }
+
         async function open(account, isAdmin, existingOnly = false) {
             if (active || document.querySelector('.kafari-dialog')) return;
             const ui = makeDialog();
@@ -250,7 +344,7 @@
                 active = state;
                 showStatus(ui,'正在载入海图…');
                 const iframe = document.createElement('iframe');
-                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=4';
+                iframe.title = '卡法瑞航海图'; iframe.src = 'kafari_v19.html?campaign=5';
                 iframe.addEventListener('load', ()=>{
                     if(active!==state)return;
                     enqueue(async ()=>{
@@ -277,11 +371,13 @@
                             }
                         });
                         await mount(state,true);
+                        refreshChartSites(state);
                     }).catch(e=>report(state,e)).finally(()=>{
                         if(active!==state||!state.runtime||state.interval||state.revoked)return;
-                        let polling=false;
+                        let polling=false, siteTicks=0;
                         state.interval=setInterval(()=>{
                             if(polling||document.hidden||iframe.hidden)return;
+                            if(++siteTicks%3===0)refreshChartSites(state);
                             polling=true;enqueue(()=>poll(state)).catch(e=>report(state,e)).finally(()=>{polling=false;});
                         },pollMs);
                     });
@@ -299,6 +395,8 @@
                         finally{roster.disabled=false;iframe.hidden=false;}
                     });
                     ui.actions.insertBefore(roster,closeButton);
+                    const permissions=addButton(ui.actions,'地点权限',()=>{if(state.runtime)editChartSiteAccess(state);});
+                    ui.actions.insertBefore(permissions,closeButton);
                 }
             } catch(error) {
                 showStatus(ui,missingMigration(error)?'数据库尚未安装卡法瑞航海团迁移。':error.message);

@@ -66,6 +66,11 @@ button:disabled{opacity:.45;cursor:default}
 #tip{z-index:3;white-space:pre-line;font-size:12px;line-height:1.6;padding:6px 10px;color:#f6e4bd;max-width:260px;overflow-wrap:anywhere}
 #task,#toast{left:50%;transform:translateX(-50%);width:max-content;max-width:90%;z-index:3;font-size:12px;color:#f6dfac}
 #task{pointer-events:auto;top:12px}
+#chartSitesDialog{width:min(480px,calc(100% - 24px));max-height:min(550px,calc(100% - 24px));box-sizing:border-box;overflow:auto}
+#chartSitesList{display:grid;gap:5px}
+#chartSitesList h3{font-size:13px;color:#bdd3dd;margin:10px 0 2px}
+#chartSitesList button{display:flex;width:100%;gap:8px;text-align:left;align-items:center;margin:0}
+#chartSitesList .site-glyph{width:14px;flex:none;text-align:center}
 #cancelTask{margin-left:8px!important}
 #toast{bottom:18px}
 #editor{width:min(376px,92vw);border:1px solid #577180;border-radius:10px;color:#d8e5e9;background:#142735;padding:18px;font-size:13px}
@@ -167,6 +172,10 @@ button:disabled{opacity:.45;cursor:default}
 <div class="hud" id="tip" hidden></div>
 <div class="hud" id="task" hidden><span id="tasktext"></span><button id="cancelTask">取消</button></div>
 <div class="hud" id="toast" hidden role="status"></div>
+<dialog id="chartSitesDialog" aria-labelledby="chartSitesTitle">
+  <div class="head"><strong id="chartSitesTitle">海图地点</strong><button type="button" id="chartSitesClose" aria-label="关闭地点">×</button></div>
+  <div id="chartSitesList"></div>
+</dialog>
 <dialog id="reportDialog" aria-labelledby="reportTitle">
   <div class="repHead">
     <div class="repTitle"><strong id="reportTitle">海域统计报表</strong><span id="reportClock"></span></div>
@@ -813,16 +822,16 @@ const SIM=(()=>{
     }
     return moved;
   }
-  function chooseSite(rank,used,avoid){
-    const min=[1,5,20,60,150][rank],free=sites.filter(a=>(seedingPirates||offshore(a,rank))&&!territory.has(a[0])&&!used.has(a[0])&&!forbidden(a[4],avoid));
+  function chooseSite(rank,used,avoid,reserveChartSites=false){
+    const min=[1,5,20,60,150][rank],free=sites.filter(a=>(seedingPirates||offshore(a,rank))&&!territory.has(a[0])&&!used.has(a[0])&&!forbidden(a[4],avoid)&&(!reserveChartSites||!chartSiteReserved(a)));
     let opts=free.filter(a=>a[3]>=min);
     if(!opts.length)opts=free;
     if(!opts.length)throw Error('没有可分配的岛屿');
     return weighted(opts,a=>a[3]**[.12,.35,.85,2.1,3.5][rank]);
   }
   function siteData(a){return {islandIndex:a[0],x:a[1],y:a[2],area:a[3],cell:a[4]};}
-  function basePick(rank,used,avoid){
-    const a=chooseSite(rank,used,avoid),b={id:sim.bases.length+1,...siteData(a)};
+  function basePick(rank,used,avoid,reserveChartSites=false){
+    const a=chooseSite(rank,used,avoid,reserveChartSites),b={id:sim.bases.length+1,...siteData(a)};
     used.add(a[0]);sim.bases.push(b);return b;
   }
   function relocate(u,a){
@@ -1647,6 +1656,11 @@ const SIM=(()=>{
   const sight=5;
   const managed=new URLSearchParams(location.search).has('campaign');
   const lastCampaignHour=3600*24-1;
+  const chartKinds={
+    '材料产地':{color:'#9be4bb',glyph:'◆'},'交易地点':{color:'#ffe197',glyph:'■'},
+    '遗迹':{color:'#a3d6ff',glyph:'●'},'危险地点':{color:'#ffaaa0',glyph:'▲'},'特殊地点':{color:'#dec3ff',glyph:'★'}
+  };
+  let chartSites=[],chartVisible=[],chartPreview=new Set(),chartSignature='',chartHits=[];
   let campaign=null, campaignShip=null, advancing=false, requestingRun=false, backlog=0, playerAngle=0;
   let playerView=false,dmCamera=null,playerCamera=null;
   const vessel=()=>sim.units.find(u=>u.type==='player'&&(!campaignShip||u.account===campaignShip));
@@ -1729,7 +1743,7 @@ const SIM=(()=>{
     $('tip').textContent='';$('toast').hidden=true;$('toast').textContent='';
     $('subtitle').textContent=next?'玩家海图':'DM 海图';
     selected=null;ui.info.style.display='none';
-    close();refresh();limit();drawSoon();
+    close();refreshChartSites();refresh();limit();drawSoon();
   }
   function circleRectArcs(x,y,R,L,T,Ri,B){
     const angs=[],eps=1e-6;
@@ -2164,6 +2178,115 @@ const SIM=(()=>{
   const ink=u=>u.type!=='pirate'?color[u.type]
     :pirateInk[u.rank]??(u.group==='两王五将'?pirateInk[sovereign(u)?4:3]:color.pirate);
   const screen=(x,y)=>[(x-cx)*z+cw/2,(y-cy)*z+ch/2];
+  const chartSitesButton=document.createElement('button');
+  chartSitesButton.type='button';chartSitesButton.textContent='地点';chartSitesButton.hidden=true;
+  chartSitesButton.setAttribute('aria-haspopup','dialog');$('shipTools').after(chartSitesButton);
+  chartSitesButton.onclick=()=>{renderChartSitesList();$('chartSitesDialog').showModal();};
+  $('chartSitesClose').onclick=()=>$('chartSitesDialog').close();
+
+  function chartRegionContains(site,x,y){
+    if(!site.outline||!inside(site.bounds,x,y,x,y))return false;
+    let insideRegion=false;
+    for(let i=0,j=site.outline.length-1;i<site.outline.length;j=i++){
+      const [ax,ay]=site.outline[j],[bx,by]=site.outline[i];
+      if((ay>y)!==(by>y)&&x<ax+(bx-ax)*(y-ay)/(by-ay))insideRegion=!insideRegion;
+    }
+    return insideRegion;
+  }
+  function chartSiteReserved(a){
+    return chartSites.some(site=>site.island===a[0]||chartRegionContains(site,a[1],a[2]));
+  }
+  function setChartSites(rows,previewGrants=[]){
+    const signature=JSON.stringify([rows,previewGrants]);
+    if(signature===chartSignature)return;
+    chartSignature=signature;
+    chartPreview=new Set(previewGrants);
+    chartSites=rows.map(site=>{
+      if(!site.outline)return site;
+      const xs=site.outline.map(p=>p[0]),ys=site.outline.map(p=>p[1]);
+      return {...site,bounds:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)]};
+    });
+    refreshChartSites();drawSoon();
+  }
+  function refreshChartSites(){
+    chartVisible=playerView&&campaign?.dm?chartSites.filter(site=>chartPreview.has(site.id)):chartSites;
+    chartHits=[];
+    chartSitesButton.hidden=!managed||!campaign;
+    if(selected?.type==='chart-site'&&!chartVisible.some(site=>site.id===selected.data.id)){
+      selected=null;ui.info.style.display='none';
+    }
+    if($('chartSitesDialog').open)renderChartSitesList();
+  }
+  function renderChartSitesList(){
+    const list=$('chartSitesList');list.replaceChildren();
+    if(!chartVisible.length){elem(list,'p','暂无开放地点','muted');return;}
+    for(const [category,{color,glyph}] of Object.entries(chartKinds)){
+      const rows=chartVisible.filter(site=>site.category===category);
+      if(!rows.length)continue;
+      elem(list,'h3',category);
+      for(const site of rows){
+        const locate=button(list,'',()=>{
+          $('chartSitesDialog').close();
+          cx=site.x;cy=site.y;z=Math.min(MAX,Math.max(z,fit*(site.outline?2:4)));limit();
+          openChartSite(site);
+        });
+        const symbol=elem(locate,'span',glyph,'site-glyph');symbol.style.color=color;symbol.setAttribute('aria-hidden','true');
+        elem(locate,'span',site.name);
+      }
+    }
+  }
+  function openChartSite(site){
+    close();selected={type:'chart-site',data:site};
+    ui.info.classList.remove('port-info');ui.info.replaceChildren();
+    const head=elem(ui.info,'div','','port-info-head');
+    elem(head,'strong',site.name);
+    button(head,'关闭',()=>{selected=null;ui.info.style.display='none';drawSoon();});
+    elem(ui.info,'div',site.category,'muted');
+    elem(ui.info,'p',site.description);
+    elem(ui.info,'div',positionText(site.x,site.y),'muted');
+    ui.info.style.display='block';drawSoon();
+  }
+  function chartSiteAt(px,py,includeRegion){
+    const mark=chartHits.find(hit=>inside(hit.rect,px,py,px,py));
+    if(mark)return mark.site;
+    if(!includeRegion)return null;
+    const [x,y]=world(px,py);
+    return chartVisible.find(site=>chartRegionContains(site,x,y))||null;
+  }
+  function paintChartSites(inView){
+    chartHits=[];
+    if(!chartVisible.length)return [];
+    const [l,t]=world(0,0),[r,b]=world(cw,ch);
+    g.save();
+    for(const site of chartVisible){
+      if(!site.outline||!inside(site.bounds,l,t,r,b))continue;
+      g.beginPath();g.moveTo(...screen(...site.outline[0]));
+      for(const point of site.outline.slice(1))g.lineTo(...screen(...point));
+      g.closePath();g.fillStyle='#9d78d532';g.fill();
+      g.strokeStyle='#debef2d0';g.lineWidth=1.4;g.setLineDash([7,5]);g.stroke();g.setLineDash([]);
+    }
+    const rects=[];
+    for(const site of chartVisible){
+      const [x,y]=screen(site.x,site.y);
+      if(!inView(x,y))continue;
+      const {glyph,color}=chartKinds[site.category];
+      g.beginPath();g.arc(x,y,7,0,Math.PI*2);g.fillStyle='#102430';g.fill();
+      g.strokeStyle=color;g.lineWidth=1.2;g.stroke();
+      g.textAlign='center';g.textBaseline='middle';g.font='600 11px system-ui,sans-serif';g.fillStyle=color;g.fillText(glyph,x,y);
+      const dot=[x-9,y-9,x+9,y+9];
+      chartHits.push({site,rect:dot});rects.push(dot);
+      if(!site.outline&&z/fit<2.5&&selected?.data?.id!==site.id)continue;
+      const width=Math.ceil(g.measureText(site.name).width)+10;
+      const position=[[x+10,y-8],[x-width-10,y-8],[x-width/2,y-26],[x-width/2,y+10]]
+        .find(([a,b])=>a>=0&&a+width<=cw&&b>=0&&b+16<=ch&&!rects.some(rect=>inside(rect,a,b,a+width,b+16)));
+      if(!position)continue;
+      const [a,b]=position,rect=[a,b,a+width,b+16];
+      g.fillStyle='#0b2130e8';g.beginPath();g.roundRect(a,b,width,16,3);g.fill();
+      g.fillStyle=color;g.fillText(site.name,a+width/2,b+8);
+      chartHits.push({site,rect});rects.push(rect);
+    }
+    g.restore();return rects;
+  }
   const code=u=>u.group==='两王五将'?u.name:(u.name.split('海贼团')[0]||u.name).slice(0,4)+' #'+u.base;
   let markers=[],tags=[],choices=[],pointer=null;
   const offsets=new Map();
@@ -2274,6 +2397,7 @@ const SIM=(()=>{
     if(!ship)return;
     const origin=projected(ship);
     if(playerView)drawSight(origin);else{paintTerritory(focus);showPirateSight(focus);}
+    const chartRects=paintChartSites(inView);
     if(moveMode==='base'){
       const [x,y]=screen(...exclusion),w=(exclusion[2]-exclusion[0])*z,h=(exclusion[3]-exclusion[1])*z;
       g.fillStyle='#e85a5733';g.fillRect(x,y,w,h);g.strokeStyle='#ff988c';g.strokeRect(x,y,w,h);
@@ -2364,10 +2488,10 @@ const SIM=(()=>{
       }
     }
     if(playerView||showFleet&&visibility!=='none')drawShip(ship,origin);
-    const rects=markers.map(m=>{
+    const rects=[...chartRects,...markers.map(m=>{
       const r=!m.base&&militaryMarker(m.u.type)?10:5;
       return [m.x-r,m.y-r,m.x+r,m.y+r];
-    });
+    })];
     if(showIslandNames)for(const n of namedIslands){const [x,y]=screen(n.x,n.y);rects.push([x-n.name.length*7,y-8,x+n.name.length*7,y+8]);}
     if(showCities)for(const c of cities){const [x,y]=screen(c.x,c.y);rects.push([x-4,y-12,x+(z/fit>=1.45?c.name.length*11+7:4),y+4]);}
     const labeled=markers.filter(m=>playerView?m.u.type==='pirate':m.u===focus||labels&&m.u.type==='pirate'&&(!m.base||sovereign(m.u)||z/fit>=3.5&&m.u.rank>=3));
@@ -2425,6 +2549,8 @@ const SIM=(()=>{
       const near=hits(x,y);
       msg=near.slice(0,4).map(m=>playerView||m.u.type==='player'?publicInfo(m):(({u,base})=>(base?'□ '+u.name:fleetName(u))+(base?' · 据点':' · '+caption(u))+' · '+u.ships+' 艘'+(cargoGP(u)?' · '+gp(cargoGP(u)):''))(m)).join('\n');
       if(near.length>4)msg+='\n另有 '+(near.length-4)+' 支舰队';
+      const site=chartSiteAt(x,y,!near.length);
+      if(site)msg=[site.name+' · '+site.category,msg].filter(Boolean).join('\n');
     }
     if(!msg){tip.hidden=true;return;}
     if(tip.textContent!==msg)tip.textContent=msg;
@@ -2438,6 +2564,8 @@ const SIM=(()=>{
     const [px,py]=screen(x,y);
     if(moveMode==='playerCourse'||moveMode==='relocatePlayer'){playerPoint(x,y);return true;}
     if(moveMode){place(x,y,px,py);return true;}
+    const site=chartSiteAt(px,py,false);
+    if(site){openChartSite(site);return true;}
     const city=showCities&&cities.find(c=>byPort(c.name)&&Math.hypot(c.x-x,c.y-y)*z<=sizeRadius[c.size]+1);
     if(city){close();showCityInfo(city);return true;}
     const near=hits(px,py);
@@ -2453,6 +2581,8 @@ const SIM=(()=>{
       const k=near.findIndex(m=>m.u.id===selectedId&&m.base===!!selectedBase);
       let m=near[(k+1)%near.length];if(m.u.type==='player')m=near[(k+2)%near.length];choose(m.u,false,m.base);return true;
     }
+    const region=chartSiteAt(px,py,true);
+    if(region){openChartSite(region);return true;}
     close();return false;
   }
   let toastTimer;
@@ -2766,7 +2896,7 @@ const SIM=(()=>{
     if(mode==='base'){
       const used=new Set(sim.bases.map(b=>b.islandIndex));
       const owner=find(selectedId);
-      choices=(court(owner)?[throne,...sites]:sites).filter(a=>offshore(a,owner.rank)&&!used.has(a[0])&&(!territory.has(a[0])||territory.get(a[0])===owner)&&!forbidden(a[4],owner.avoid));
+      choices=(court(owner)?[throne,...sites]:sites).filter(a=>offshore(a,owner.rank)&&!used.has(a[0])&&(!territory.has(a[0])||territory.get(a[0])===owner)&&!forbidden(a[4],owner.avoid)&&!chartSiteReserved(a));
       if(!choices.length){moveMode=false;notice('没有可用岛屿');return;}
     }
     $('tasktext').textContent=mode==='base'?'点击青色标记的岛屿迁址 · 已排除离主岛过近的岛屿':mode==='course'?'点击海面指定航点，抵达后返航':'点击海面移动舰队';
@@ -2859,7 +2989,7 @@ const SIM=(()=>{
     change(()=>{
       let u=editing;
       if(creating==='pirate'){
-        const b=basePick(rank,new Set(sim.bases.map(x=>x.islandIndex)),rank===0);
+        const b=basePick(rank,new Set(sim.bases.map(x=>x.islandIndex)),rank===0,true);
         b.name=name+'据点';
         u=create('pirate',name,rank,ships,b.cell,{base:b.id,avoid:rank===0,group:pirateLevels[rank],from:b.name,wait:24});
         b.owner=u.id;
@@ -3384,7 +3514,7 @@ const SIM=(()=>{
       for(const id of ['views','simrun','simspeed'])$(id).hidden=true;
       document.querySelectorAll('[data-step]').forEach(b=>b.hidden=true);
     }
-    refresh();drawSoon();
+    refreshChartSites();refresh();drawSoon();
   }
   function campaignRoster(ids,preferred){
     const prior=sim.units.filter(u=>u.type==='player').map(u=>u.account);
@@ -3463,7 +3593,7 @@ const SIM=(()=>{
   }
   drawFleetKeys();if(!managed)init();markLanes();
   return {drawLanes,draw,select,close,advance,snapshot,load,route,nearest,islandInfo,portInfo,
-    configureCampaign,campaignRoster,applyOrders,campaignView,loadCampaignView,catchUp,pause,
+    configureCampaign,campaignRoster,applyOrders,campaignView,loadCampaignView,catchUp,pause,setChartSites,
     resetCampaign:hour=>{campaignShip=null;init(undefined,hour);sim.sunk_crown_restored=true;},time:()=>sim?.t,busy:()=>advancing,running:()=>timer!==null,notice};
 })();
 
