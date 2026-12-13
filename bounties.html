@@ -45,9 +45,8 @@
         .text-wanted-list { border-top:1px solid #97aca5; }
         .text-wanted-entry { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 16px; align-items:start; padding:14px 0; border-bottom:1px solid #c6d2ca; }
         .text-wanted-entry h3 { margin:0; font-size:1rem; overflow-wrap:anywhere; }
-        .text-wanted-meta,.text-wanted-body { grid-column:1/-1; overflow-wrap:anywhere; }
+        .text-wanted-meta { grid-column:1/-1; overflow-wrap:anywhere; }
         .text-wanted-meta { display:flex; flex-wrap:wrap; gap:4px 14px; color:#4e625a; font-size:.85rem; }
-        .text-wanted-body { margin:0; white-space:pre-wrap; }
         .text-wanted-amount { color:#704824; font-weight:700; text-align:right; overflow-wrap:anywhere; }
         .text-wanted-controls { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:6px; }
         .text-wanted-entry.revoked .text-wanted-amount { color:#52615c; }
@@ -167,14 +166,12 @@
     function renderTextWanted(p) {
         const status = normalizeWantedStatus(p.status_text);
         const label = status === 'CAPTURED' ? '已捕获' : status === 'REVOKED' ? '已撤销' : '通缉中';
-        const body = String(p.notice_text ?? '').trim();
         const affiliation = String(p.target_org ?? '').trim();
         return `<article class="text-wanted-entry ${status === 'REVOKED' ? 'revoked' : ''}">
             <h3>${escapePosterText(p.target_name)}</h3>
             <span class="text-wanted-amount">${p.bounty_amount.toLocaleString()} GP</span>
             <div class="text-wanted-meta"><span>${label}</span>${affiliation ? `<span>所属组织：${escapePosterText(affiliation)}</span>` : ''}
                 <span>悬赏发布方：${escapePosterText(String(p.source_org ?? '').trim() || '未知')}</span></div>
-            ${body ? `<p class="text-wanted-body">${escapePosterText(body)}</p>` : ''}
             ${isAdmin ? `<div class="text-wanted-controls">${wantedStatusButtons(p.id)}</div>` : ''}
         </article>`;
     }
@@ -182,7 +179,7 @@
     async function loadPosters() {
     const { data: posters } = await supabaseClient
         .from('wanted_posters')
-        .select('*')
+        .select('id, target_name, bounty_amount, status_text, avatar_url, source_org, target_org, presentation')
         .eq('user_id', currentViewingId)
         .order('bounty_amount', { ascending: false });
 
