@@ -39,6 +39,18 @@
             overflow-wrap: anywhere;
         }
         .target-org-text { margin: -7px 0 14px; color: #554232; font: 0.95em system-ui, sans-serif; overflow-wrap: anywhere; }
+        .poster-grid:empty { display:none; }
+        .text-wanted { margin-top:36px; color:#263c39; font-family:system-ui,sans-serif; }
+        .text-wanted h2 { margin:0 0 10px; font-size:1.1rem; }
+        .text-wanted-list { border-top:1px solid #97aca5; }
+        .text-wanted-entry { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 16px; align-items:start; padding:14px 0; border-bottom:1px solid #c6d2ca; }
+        .text-wanted-entry h3 { margin:0; font-size:1rem; overflow-wrap:anywhere; }
+        .text-wanted-meta,.text-wanted-body { grid-column:1/-1; overflow-wrap:anywhere; }
+        .text-wanted-meta { display:flex; flex-wrap:wrap; gap:4px 14px; color:#4e625a; font-size:.85rem; }
+        .text-wanted-body { margin:0; white-space:pre-wrap; }
+        .text-wanted-amount { color:#704824; font-weight:700; text-align:right; overflow-wrap:anywhere; }
+        .text-wanted-controls { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:6px; }
+        .text-wanted-entry.revoked .text-wanted-amount { color:#52615c; }
         @media (max-width: 480px) { body { padding: 18px; } .poster-grid { gap: 22px; margin-top: 24px; } }
         /* 头像框 */
         .wanted-photo-frame { width: 100%; aspect-ratio: 1 / 1; border: 4px solid #3d2b1f; background: #dcc4a1; overflow: hidden; margin-bottom: 20px; position: relative; }
@@ -107,6 +119,10 @@
     <div id="poster-grid" class="poster-grid">
         <p style="text-align:center; grid-column:1/-1;">正在同步位面通缉名单...</p>
     </div>
+    <section id="text-wanted" class="text-wanted" aria-labelledby="text-wanted-title" hidden>
+        <h2 id="text-wanted-title">文字悬赏</h2>
+        <div id="text-wanted-list" class="text-wanted-list"></div>
+    </section>
 </div>
 
 <!-- 隐藏的上传 input -->
@@ -141,6 +157,28 @@
         return span.innerHTML;
     }
 
+    function wantedStatusButtons(id) {
+        return isAdmin ? `
+            <button class="btn-active" onclick="setPosterStatus(${id}, 'DEAD OR ALIVE')">通缉中</button>
+            <button class="btn-capture" onclick="setPosterStatus(${id}, 'CAPTURED')">已捕获</button>
+            <button class="btn-del" onclick="setPosterStatus(${id}, 'REVOKED')">设为已撤销</button>` : '';
+    }
+
+    function renderTextWanted(p) {
+        const status = normalizeWantedStatus(p.status_text);
+        const label = status === 'CAPTURED' ? '已捕获' : status === 'REVOKED' ? '已撤销' : '通缉中';
+        const body = String(p.notice_text ?? '').trim();
+        const affiliation = String(p.target_org ?? '').trim();
+        return `<article class="text-wanted-entry ${status === 'REVOKED' ? 'revoked' : ''}">
+            <h3>${escapePosterText(p.target_name)}</h3>
+            <span class="text-wanted-amount">${p.bounty_amount.toLocaleString()} GP</span>
+            <div class="text-wanted-meta"><span>${label}</span>${affiliation ? `<span>所属组织：${escapePosterText(affiliation)}</span>` : ''}
+                <span>悬赏发布方：${escapePosterText(String(p.source_org ?? '').trim() || '未知')}</span></div>
+            ${body ? `<p class="text-wanted-body">${escapePosterText(body)}</p>` : ''}
+            ${isAdmin ? `<div class="text-wanted-controls">${wantedStatusButtons(p.id)}</div>` : ''}
+        </article>`;
+    }
+
     async function loadPosters() {
     const { data: posters } = await supabaseClient
         .from('wanted_posters')
@@ -149,14 +187,21 @@
         .order('bounty_amount', { ascending: false });
 
     const grid = document.getElementById('poster-grid');
+    const section = document.getElementById('text-wanted');
+    const list = document.getElementById('text-wanted-list');
     grid.innerHTML = '';
+    section.hidden = true;
+    list.replaceChildren();
 
     if (!posters || posters.length === 0) {
         grid.innerHTML = "<p style='text-align:center; grid-column:1/-1; color:#999;'>此位面目前清白无暇。</p>";
         return;
     }
 
+    const textPosters = [];
+    const photoPosters = [];
     posters.forEach(p => {
+        if (p.presentation === 'text') { textPosters.push(renderTextWanted(p)); return; }
         const targetOrg = String(p.target_org ?? '').trim();
         const issuer = String(p.source_org ?? '').trim() || '未知';
         const statusText = normalizeWantedStatus(p.status_text);
@@ -167,15 +212,7 @@
             : (isRevoked ? `<div class="revoked-stamp">REVOKED</div>` : '');
         
         const uploadOverlay = isAdmin ? `<div class="upload-overlay" onclick="triggerUpload(${p.id})">点击上传头像</div>` : '';
-        const revokeBtn = isAdmin ? `<button class="btn-del" onclick="setPosterStatus(${p.id}, 'REVOKED')">设为已撤销</button>` : '';
-        
-        const statusBtns = isAdmin ? `
-            <button class="btn-active" onclick="setPosterStatus(${p.id}, 'DEAD OR ALIVE')">通缉中</button>
-            <button class="btn-capture" onclick="setPosterStatus(${p.id}, 'CAPTURED')">已捕获</button>
-            ${revokeBtn}
-        ` : '';
-
-        grid.innerHTML += `
+        photoPosters.push(`
             <div class="wanted-poster ${isRevoked ? 'revoked' : ''}">
                 ${stampHtml}
                 <div class="wanted-status">${statusText}</div>
@@ -195,10 +232,13 @@
                 <div class="source-org-text">悬赏发布方：${escapePosterText(issuer)}</div>
 
                 <div class="admin-controls">
-                    ${statusBtns}
+                    ${wantedStatusButtons(p.id)}
                 </div>
-            </div>`;
+            </div>`);
     });
+    grid.innerHTML = photoPosters.join('');
+    list.innerHTML = textPosters.join('');
+    section.hidden = !textPosters.length;
 }
 
 
