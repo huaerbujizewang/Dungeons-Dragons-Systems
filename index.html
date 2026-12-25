@@ -1845,6 +1845,8 @@
     .mount-admin-fields input, .mount-admin-fields select { padding: 7px; min-width: 0; }
     @media (max-width: 620px) { .mount-profile { grid-template-columns: 1fr; } .mount-portrait, .mount-portrait-fallback { max-width: 220px; } }
     </style>
+<link rel="stylesheet" href="sheet-gear.css">
+<script src="sheet-gear.js"></script>
 </head>
 <body>
 
@@ -2664,6 +2666,7 @@
                 <div id="core-sheet-spells"></div>
             </div>
             <label>履历 / 档案文本<textarea id="core-sheet-resume" rows="7"></textarea></label>
+            <label>装备（可选，JSON 数组）<textarea id="core-sheet-equipment" rows="4"></textarea></label>
         </div>
 
         <div class="sheet-editor-actions">
@@ -7150,6 +7153,7 @@ async function equipItem(){return CharacterEquipment.refresh();}
             hp: raw.hp || '',
             speed: raw.speed || '',
             props: Array.isArray(raw.props) ? raw.props : [],
+            equipment: Array.isArray(raw.equipment) ? raw.equipment : [],
             stats,
             resume: raw.resume || '',
             traits: Array.isArray(raw.traits) ? raw.traits : [],
@@ -7322,6 +7326,14 @@ async function equipItem(){return CharacterEquipment.refresh();}
         };
 
         const bonus = collectCoreEditorRows('core-sheet-bonus-actions');
+        const gearText = document.getElementById('core-sheet-equipment').value.trim();
+        if (gearText) {
+            let equipment;
+            try { equipment = JSON.parse(gearText); }
+            catch { throw new Error('装备 JSON 格式有误'); }
+            if (!Array.isArray(equipment) || equipment.some(item => !item?.name)) throw new Error('装备应为数组，每件装备需填写 name');
+            if (equipment.length) block.equipment = equipment;
+        }
         const reactions = collectCoreEditorRows('core-sheet-reactions');
         const legendary = collectCoreEditorRows('core-sheet-legendary-actions');
         const spellList = collectCoreEditorRows('core-sheet-spells');
@@ -7363,6 +7375,7 @@ async function equipItem(){return CharacterEquipment.refresh();}
         document.getElementById('core-spells-header').value = block.spells?.header || '';
         setCoreEditorRows('core-sheet-spells', block.spells?.list || []);
         document.getElementById('core-sheet-resume').value = block.resume || '';
+        document.getElementById('core-sheet-equipment').value = block.equipment?.length ? JSON.stringify(block.equipment, null, 2) : '';
     }
 
     function renderCoreStandList() {
@@ -11191,19 +11204,19 @@ async function loadLoginLogs() {
         const statsHtml = Object.keys(data.stats).map(key => `
             <div class="stat-box">
                 <strong>${key.toUpperCase()}</strong>
-                <span>${data.stats[key].score} (${data.stats[key].mod})</span>
+                <span>${SheetGear.stat(data, key, data.stats[key].score)} (${data.stats[key].mod})</span>
             </div>
         `).join('');
 
         // 2. 渲染通用属性行
         const propsHtml = data.props.map(p => `
-            <div class="property-line"><strong>${p.label}:</strong> ${p.value}</div>
+            <div class="property-line"><strong>${p.label}:</strong> ${SheetGear.stat(data, p.label, p.value)}</div>
         `).join('');
 
         // 3. 渲染特性 (Traits)
         const traitsHtml = data.traits ? data.traits.map(t => `
             <div class="trait-section">
-                <span class="trait-name">${t.name}.</span> ${t.desc.replace(/\n/g, '<br>')}
+                <span class="trait-name">${SheetGear.ability(data, 'traits', t.name)}.</span> ${SheetGear.description(t.desc)}
             </div>
         `).join('') : '';
 
@@ -11212,7 +11225,7 @@ async function loadLoginLogs() {
             <div class="action-header">动作</div>
             ${data.actions.map(a => `
                 <div class="trait-section">
-                    <span class="trait-name">${a.name}.</span> ${a.desc.replace(/\n/g, '<br>')}
+                    <span class="trait-name">${SheetGear.ability(data, 'actions', a.name)}.</span> ${SheetGear.description(a.desc)}
                 </div>
             `).join('')}
         ` : '';
@@ -11222,7 +11235,7 @@ async function loadLoginLogs() {
             <div class="action-header">附赠动作</div>
             ${data.bonus_actions.map(a => `
                 <div class="trait-section">
-                    <span class="trait-name">${a.name}.</span> ${a.desc.replace(/\n/g, '<br>')}
+                    <span class="trait-name">${SheetGear.ability(data, 'bonus_actions', a.name)}.</span> ${SheetGear.description(a.desc)}
                 </div>
             `).join('')}
         ` : '';
@@ -11232,7 +11245,7 @@ async function loadLoginLogs() {
             <div class="action-header">反应</div>
             ${data.reactions.map(r => `
                 <div class="trait-section">
-                    <span class="trait-name">${r.name}.</span> ${r.desc.replace(/\n/g, '<br>')}
+                    <span class="trait-name">${SheetGear.ability(data, 'reactions', r.name)}.</span> ${SheetGear.description(r.desc)}
                 </div>
             `).join('')}
         ` : '';
@@ -11243,7 +11256,7 @@ async function loadLoginLogs() {
             <div class="trait-section" style="margin-bottom:10px;">${data.legendary_desc || '该生物可以采取 3 个传奇动作，在另一生物的回合结束时选择执行。'}</div>
             ${data.legendary_actions.map(l => `
                 <div class="trait-section">
-                    <span class="trait-name">${l.name}.</span> ${l.desc.replace(/\n/g, '<br>')}
+                    <span class="trait-name">${SheetGear.ability(data, 'legendary_actions', l.name)}.</span> ${SheetGear.description(l.desc)}
                 </div>
             `).join('')}
         ` : '';
@@ -11278,15 +11291,16 @@ async function loadLoginLogs() {
                 </div>
                 <hr class="tapered-rule">
                 
-                <div class="property-line"><strong>护甲等级:</strong> ${data.ac}</div>
-                <div class="property-line"><strong>生命值:</strong> ${data.hp}</div>
-                <div class="property-line"><strong>速度:</strong> ${data.speed}</div>
+                <div class="property-line"><strong>护甲等级:</strong> ${SheetGear.stat(data, 'ac', data.ac)}</div>
+                <div class="property-line"><strong>生命值:</strong> ${SheetGear.stat(data, 'hp', data.hp)}</div>
+                <div class="property-line"><strong>速度:</strong> ${SheetGear.stat(data, 'speed', data.speed)}</div>
                 
                 <hr class="red-rule">
                 <div class="stat-grid">${statsHtml}</div>
                 <hr class="red-rule">
                 
                 ${propsHtml}
+                    ${SheetGear.row(data)}
                 
                 <hr class="tapered-rule">
                 ${traitsHtml}
@@ -13037,7 +13051,7 @@ function goToStandImg(index) {
                     <div class="ability-box">
                         <span class="ability-title">${k.toUpperCase()}</span>
                         <span class="ability-mod">${s.mod}</span>
-                        <span class="ability-score">${s.score}</span>
+                        <span class="ability-score">${SheetGear.stat(data, k, s.score)}</span>
                     </div>`;
             });
         } else {
@@ -13052,7 +13066,7 @@ function goToStandImg(index) {
                 propsDiv.innerHTML += `
                     <div class="props-row">
                         <div class="props-key">${p.label}</div>
-                        <div class="props-val">${p.value}</div>
+                        <div class="props-val">${SheetGear.stat(data, p.label, p.value)}</div>
                     </div>`;
             });
         }
@@ -13062,7 +13076,10 @@ function goToStandImg(index) {
         listDiv.innerHTML = '';
 
         // 内部辅助函数：渲染带标题的板块
+        SheetGear.combatStats(data);
+        propsDiv.insertAdjacentHTML('beforeend', SheetGear.row(data, true));
         const renderSection = (title, list, typeClass) => {
+            const section = ({ action:'actions', bonus:'bonus_actions', reaction:'reactions', legendary:'legendary_actions' })[typeClass] || 'traits';
             if (!list || list.length === 0) return;
 
             // 1. 渲染分类标题
@@ -13070,15 +13087,12 @@ function goToStandImg(index) {
 
             // 2. 渲染卡片
             list.forEach(item => {
-                let desc = item.desc || '';
-                // 处理换行符
-                desc = desc.replace(/\n/g, '<br>'); 
-                // 处理句首小标题加粗 (例如 "死咒。xxx" -> "<b>死咒。</b>xxx")
+                const desc = SheetGear.description(item.desc);
                 desc = desc.replace(/^([^。]+。)/gm, '<b>$1</b>');
 
                 listDiv.innerHTML += `
                     <div class="trait-card ${typeClass}">
-                        <div class="trait-title">${item.name}</div>
+                        <div class="trait-title">${SheetGear.ability(data, section, item.name)}</div>
                         <div class="trait-desc">${desc}</div>
                     </div>`;
             });

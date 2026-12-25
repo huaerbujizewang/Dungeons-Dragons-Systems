@@ -2731,6 +2731,8 @@
             }
         }
     </style>
+<link rel="stylesheet" href="sheet-gear.css">
+<script src="sheet-gear.js"></script>
 </head>
 <body>
     <div class="page-shell">
@@ -4618,7 +4620,7 @@
                 return `
                     <div class="stat-box">
                         <strong>${statLabels[key]}</strong>
-                        <span>${escapeHTML(stat.score)} ${stat.mod ? `(${escapeHTML(stat.mod)})` : ""}</span>
+                        <span>${SheetGear.stat(data, key, stat.score)} ${stat.mod ? `(${escapeHTML(stat.mod)})` : ""}</span>
                     </div>
                 `;
             }).join("");
@@ -4635,39 +4637,39 @@
                 ...basicInfo,
                 ...(data.props || []).map(normalizeProperty)
             ].map(prop => `
-                <div class="property-line"><strong>${escapeHTML(prop.label)}：</strong>${escapeHTML(prop.value)}</div>
+                <div class="property-line"><strong>${escapeHTML(prop.label)}：</strong>${SheetGear.stat(data, prop.label, prop.value)}</div>
             `).join("");
 
-            const renderTraitList = items => (items || []).map(item => `
+            const renderTraitList = section => (data[section] || []).map(item => `
                 <div class="trait-section">
-                    <span class="trait-name">${escapeHTML(item.name)}.</span> ${formatStatText(item.desc)}
+                    <span class="trait-name">${SheetGear.ability(data, section, item.name)}.</span> ${formatStatText(item.desc)}
                 </div>
             `).join("");
 
             const actionsHtml = data.actions && data.actions.length ? `
                 <div class="action-header">动作</div>
-                ${renderTraitList(data.actions)}
+                ${renderTraitList('actions')}
             ` : "";
 
             const bonusHtml = data.bonus_actions && data.bonus_actions.length ? `
                 <div class="action-header">附赠动作</div>
-                ${renderTraitList(data.bonus_actions)}
+                ${renderTraitList('bonus_actions')}
             ` : "";
 
             const reactionsHtml = data.reactions && data.reactions.length ? `
                 <div class="action-header">反应</div>
-                ${renderTraitList(data.reactions)}
+                ${renderTraitList('reactions')}
             ` : "";
 
             const legendaryHtml = data.legendary_actions && data.legendary_actions.length ? `
                 <div class="action-header">传奇动作</div>
                 ${data.legendary_desc ? `<div class="trait-section">${formatStatText(data.legendary_desc)}</div>` : ""}
-                ${renderTraitList(data.legendary_actions)}
+                ${renderTraitList('legendary_actions')}
             ` : "";
 
             const mythicHtml = data.mythic_actions && data.mythic_actions.length ? `
                 <div class="action-header">神话动作</div>
-                ${renderTraitList(data.mythic_actions)}
+                ${renderTraitList('mythic_actions')}
             ` : "";
 
             const renderSpellList = list => Array.isArray(list)
@@ -4697,7 +4699,7 @@
             ` : "";
 
             const privateDetailsHtml = [
-                renderTraitList(data.traits),
+                renderTraitList('traits'),
                 actionsHtml,
                 bonusHtml,
                 reactionsHtml,
@@ -4724,13 +4726,14 @@
                     </div>
                     <hr class="tapered-rule">
                     ${resumeText ? `<div class="trait-section"><em>${escapeHTML(resumeText)}</em></div>` : ""}
-                    <div class="property-line"><strong>护甲等级：</strong>${escapeHTML(data.ac || "")}</div>
-                    <div class="property-line"><strong>生命值：</strong>${escapeHTML(data.hp || "")}</div>
-                    <div class="property-line"><strong>速度：</strong>${escapeHTML(data.speed || "")}</div>
+                    <div class="property-line"><strong>护甲等级：</strong>${SheetGear.stat(data, 'ac', data.ac || "")}</div>
+                    <div class="property-line"><strong>生命值：</strong>${SheetGear.stat(data, 'hp', data.hp || "")}</div>
+                    <div class="property-line"><strong>速度：</strong>${SheetGear.stat(data, 'speed', data.speed || "")}</div>
                     <hr class="red-rule">
                     <div class="stat-grid">${statsHtml}</div>
                     <hr class="red-rule">
                     ${propsHtml}
+                    ${SheetGear.row(data)}
                     <hr class="tapered-rule">
                     ${renderProtectedStatDetails(data, privateDetailsHtml)}
                 </div>
@@ -4775,7 +4778,7 @@
         }
 
         function formatStatText(value) {
-            return escapeHTML(value || "").replace(/\n/g, "<br>");
+            return SheetGear.description(value);
         }
 
         function escapeHTML(value) {

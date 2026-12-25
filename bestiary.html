@@ -249,6 +249,8 @@
     transform: scale(1.3); width: 12px; border-radius: 4px; 
 }
     </style>
+<link rel="stylesheet" href="sheet-gear.css">
+<script src="sheet-gear.js"></script>
 </head>
 <body>
 
@@ -781,7 +783,7 @@
                     <div class="ability-box">
                         <span class="ability-title">${k.toUpperCase()}</span>
                         <span class="ability-mod">${s.mod}</span>
-                        <span class="ability-score">${s.score}</span>
+                        <span class="ability-score">${SheetGear.stat(data, k, s.score)}</span>
                     </div>`;
             });
         }
@@ -793,21 +795,24 @@
                 propsDiv.innerHTML += `
                     <div class="props-row">
                         <div class="props-key">${p.label}</div>
-                        <div class="props-val">${p.value}</div>
+                        <div class="props-val">${SheetGear.stat(data, p.label, p.value)}</div>
                     </div>`;
             });
         }
 
         // 能力/动作
         const listDiv = document.getElementById('combat-abilities-list');
+        SheetGear.combatStats(data);
+        propsDiv.insertAdjacentHTML('beforeend', SheetGear.row(data, true));
         const renderSection = (title, list, typeClass) => {
+            const section = ({ action:'actions', bonus:'bonus_actions', reaction:'reactions', legendary:'legendary_actions' })[typeClass] || 'traits';
             if (!list || list.length === 0) return;
             listDiv.innerHTML += `<div class="combat-section-title ${typeClass}">${title}</div>`;
             list.forEach(item => {
-                let desc = (item.desc || '').replace(/\n/g, '<br>').replace(/^([^。]+。)/gm, '<b>$1</b>');
+                const desc = SheetGear.description(item.desc);
                 listDiv.innerHTML += `
                     <div class="trait-card ${typeClass}">
-                        <div class="trait-title">${item.name}</div>
+                        <div class="trait-title">${SheetGear.ability(data, section, item.name)}</div>
                         <div class="trait-desc">${desc}</div>
                     </div>`;
             });
