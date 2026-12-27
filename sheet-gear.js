@@ -1,8 +1,33 @@
 const SheetGear = (() => {
     const labels = { ac:'护甲等级', hp:'生命值', speed:'速度', str:'力量', dex:'敏捷', con:'体质', int:'智力', wis:'感知', cha:'魅力', traits:'特性', actions:'动作', bonus_actions:'附赠动作', reactions:'反应', legendary_actions:'传奇动作', mythic_actions:'神话动作' };
     const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    const items = data => Array.isArray(data.equipment) ? data.equipment.filter(item => item?.name) : [];
-    const effects = item => Array.isArray(item.effects) ? item.effects.filter(e => e?.target && e.value != null) : [];
+    const empty = { items: [], stats: new Map(), abilities: new Map() };
+    const byEquipment = new WeakMap();
+
+    function index(data) {
+        const equipment = data.equipment;
+        if (!Array.isArray(equipment) || !equipment.length) return empty;
+        const cached = byEquipment.get(equipment);
+        if (cached) return cached;
+        // Each loaded card has its own equipment array. Editing saves a newly parsed array.
+        const result = { items: [], stats: new Map(), abilities: new Map() };
+        for (const item of equipment) {
+            if (!item?.name) continue;
+            const rawEffects = item.effects;
+            const effects = Array.isArray(rawEffects) ? rawEffects.filter(e => e?.target && e.value != null) : [];
+            result.items.push({ item, effects });
+            for (const effect of effects) {
+                if (!result.stats.has(effect.target)) result.stats.set(effect.target, []);
+                result.stats.get(effect.target).push(item.name + '：' + effect.value);
+                if (!result.abilities.has(effect.target)) result.abilities.set(effect.target, new Map());
+                const byName = result.abilities.get(effect.target);
+                if (!byName.has(effect.value)) byName.set(effect.value, new Set());
+                byName.get(effect.value).add(item.name);
+            }
+        }
+        byEquipment.set(equipment, result);
+        return result;
+    }
 
     function description(value) {
         return String(value ?? '').split(/\r\n?|\n/).map(line => {
@@ -19,26 +44,25 @@ const SheetGear = (() => {
     }
 
     function stat(data, key, value) {
-        const lines = [];
-        for (const item of items(data)) {
-            for (const effect of effects(item)) {
-                if (effect.target === key || effect.target === labels[key]) lines.push(item.name + '：' + effect.value);
-            }
-        }
+        const sources = index(data).stats;
+        const direct = sources.get(key);
+        const named = sources.get(labels[key]);
+        if (!direct && !named) return esc(value);
+        const lines = direct && named ? direct.concat(named) : direct || named;
         return tip(value, lines.length ? (labels[key] || key) + '：' + value + '\n' + lines.join('\n') : '');
     }
 
     function ability(data, section, name) {
-        const sources = items(data).filter(item => effects(item).some(e => e.target === section && e.value === name));
-        return tip(name, sources.length ? '装备赋予：' + sources.map(item => item.name).join('、') : '');
+        const sources = index(data).abilities.get(section)?.get(name);
+        return tip(name, sources ? '装备赋予：' + Array.from(sources).join('、') : '');
     }
 
     function row(data, combat = false) {
-        const list = items(data);
+        const list = index(data).items;
         if (!list.length) return '';
-        const content = list.map(item => {
+        const content = list.map(({ item, effects }) => {
             const lines = [item.type, item.rarity, item.attunement ? '需要同调' : ''].filter(Boolean);
-            const detail = [item.name, lines.join(' · '), item.desc, ...effects(item).map(e => (labels[e.target] || e.target) + '：' + e.value)];
+            const detail = [item.name, lines.join(' · '), item.desc, ...effects.map(e => (labels[e.target] || e.target) + '：' + e.value)];
             return tip(item.name + (item.quantity > 1 ? ' ×' + item.quantity : ''), detail.filter(Boolean).join('\n'));
         }).join('、');
         return combat ? '<div class="props-row"><div class="props-key">装备</div><div class="props-val">' + content + '</div></div>'
@@ -46,7 +70,9 @@ const SheetGear = (() => {
     }
 
     function combatStats(data) {
+        const { stats } = index(data);
         for (const key of ['ac','hp','speed']) {
+            if (!stats.has(key) && !stats.has(labels[key])) continue;
             const el = document.getElementById('combat-' + key);
             el.innerHTML = stat(data, key, el.textContent);
         }
