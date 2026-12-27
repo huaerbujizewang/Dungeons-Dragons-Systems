@@ -838,7 +838,7 @@
         .stand-thumb-card button { width:100%; margin-top:5px; font-size:0.75em; padding:5px; border-radius:4px; border:1px solid #e67e22; color:#e67e22; background:#fffaf2; }
         
         /* 弹窗 & Loading */
-        .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); z-index: 2000; align-items: center; justify-content: center; backdrop-filter: blur(2px); }
+        .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.72); z-index: 2000; align-items: center; justify-content: center; }
         .modal-box { background: #fff; padding: 25px; border-radius: 12px; width: 400px; max-height: 80vh; overflow-y: auto; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }
         .item-select-list div { padding: 12px; border-bottom: 1px solid #f0f0f0; cursor: pointer; display: flex; justify-content: space-between; transition: 0.1s; }
         .item-select-list div:hover { background: #f8f9fa; padding-left: 15px; }
@@ -1130,33 +1130,38 @@
 
     /* 左侧立绘区 */
     .dossier-left {
-        width: 350px; position: relative; background: #111;
+        width: 350px; position: relative; background: radial-gradient(circle at 50% 35%, rgba(241, 196, 15, 0.12), #111 72%);
         overflow: hidden; flex-shrink: 0;
         border-right: 1px solid #333;
     }
+    .dossier-left::after {
+        content: ''; position: absolute; inset: 0;
+        background: linear-gradient(to bottom, transparent 78%, #111 100%);
+        pointer-events: none; z-index: 1;
+    }
     .dossier-stand-img {
-        width: 100%; height: 100%; object-fit: cover;
-        mask-image: linear-gradient(to bottom, black 80%, transparent 100%);
-        -webkit-mask-image: linear-gradient(to bottom, black 80%, transparent 100%);
+        position: relative; z-index: 0; width: 100%; height: 100%; object-fit: cover;
+
+
         transition: transform 0.3s;
     }
     .dossier-stand-img:hover { transform: scale(1.02); }
     .dossier-bg-blur {
         position: absolute; top:0; left:0; width:100%; height:100%;
         background-size: cover; background-position: center;
-        filter: blur(20px) brightness(0.4); z-index: 0;
+        display: none;
     }
     .dossier-watermark {
         position: absolute; bottom: -20px; left: -20px;
         font-size: 8em; font-weight: 900; color: rgba(255,255,255,0.03);
-        z-index: 1; pointer-events: none; white-space: nowrap;
+        z-index: 2; pointer-events: none; white-space: nowrap;
         font-family: Impact, sans-serif;
     }
 
     /* 右侧信息区 */
     .dossier-right {
         flex: 1; display: flex; flex-direction: column;
-        background: url('data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiPgo8cmVjdCB3aWR0aD0iNCIgaGVpZ2h0PSI0IiBmaWxsPSIjMWExYTFhIi8+CjxwYXRoIGQ9Ik0wIDBoNHYxSDB6IiBmaWxsPSIjMjIyIi8+Cjwvc3ZnPg==');
+        background: repeating-linear-gradient(to bottom, #222 0 1px, #1a1a1a 1px 4px);
     }
 
     /* 头部 */
@@ -1183,7 +1188,7 @@
 
     /* 内容滚动区 */
     .dossier-content {
-        flex: 1; overflow-y: auto; padding: 25px 30px; position: relative;
+        flex: 1; min-height: 0; overflow-y: auto; padding: 25px 30px; position: relative; background: #1a1a1a; contain: paint; overscroll-behavior-y: contain;
     }
     .dossier-pane { display: none; animation: fadeIn 0.3s; }
     .dossier-pane.active { display: block; }
@@ -1388,7 +1393,7 @@
         font-weight: bold;
         transition: all 0.3s;
         display: flex; align-items: center;
-        backdrop-filter: blur(5px);
+
         box-shadow: 0 4px 6px rgba(0,0,0,0.3);
     }
 
@@ -1403,8 +1408,8 @@
     #sys-help-modal {
         display: none; /* 默认隐藏 */
         align-items: center; justify-content: center;
-        background: rgba(0,0,0,0.7);
-        backdrop-filter: blur(2px);
+        background: rgba(0,0,0,0.75);
+
     }
 
     /* --- 军推控制台与卡牌系统 --- */
@@ -1559,7 +1564,7 @@
     cursor: pointer; font-size: 1.2em; z-index: 10;
     transition: all 0.2s; display: none; /* 默认隐藏，有多张图时才显示 */
     display: flex; align-items: center; justify-content: center;
-    backdrop-filter: blur(4px);
+
 }
 .stand-nav-btn:hover { background: #f1c40f; color: #000; border-color: #f1c40f; transform: translateY(-50%) scale(1.1); }
 .stand-nav-btn.left { left: 15px; }
@@ -12899,7 +12904,7 @@ async function getRobustIP() {
     const targetUrl = currentStandUrls[currentStandIndex];
     imgEl.onload = () => { imgEl.style.opacity = 1; };
     imgEl.src = targetUrl;
-    blurBg.style.backgroundImage = `url('${targetUrl}')`;
+    blurBg.style.backgroundImage = 'none';
     if (imgEl.complete) imgEl.style.opacity = 1;
 
     // 3. 更新按钮和指示器
