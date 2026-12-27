@@ -22,7 +22,8 @@ export function attach(allowed, gear) {
         const restore = [];
         let lastInput = -Infinity, longest = 0, frames = 0, scrolls = 0, wheels = 0, inputLag = 0;
         let previous = started, raf;
-        const gaps = [], tasks = [], errors = [];
+        const gaps = [], tasks = [], animationFrames = [], errors = [];
+        let longFrameCount = 0, networkCount = 0;
         const ms = value => Math.round(value * 100) / 100;
         function measure(obj, key) {
             const fn = obj[key];
@@ -54,7 +55,8 @@ export function attach(allowed, gear) {
         };
         listen(window,'error',e => record(e.message + ' L' + e.lineno + ':' + e.colno));
         listen(window,'unhandledrejection',e => record(e.reason?.message || 'Promise rejected'));
-        const observer = window.PerformanceObserver?.supportedEntryTypes?.includes('longtask')
+        const supported = window.PerformanceObserver?.supportedEntryTypes || [];
+        const observer = supported.includes('longtask')
             ? new PerformanceObserver(list => collect(list.getEntries())) : null;
         function collect(entries) {
             for (const item of entries) {
@@ -62,6 +64,40 @@ export function attach(allowed, gear) {
             }
         }
         observer?.observe({type:'longtask'});
+        function collectFrames(entries) {
+            for (const item of entries) {
+                if (item.startTime < started) continue;
+                longFrameCount++;
+                if (animationFrames.length === 8 && item.duration <= animationFrames[7][1]) continue;
+                const end = item.startTime + item.duration;
+                const scripts = (item.scripts || []).reduce((top, script) => !top || script.duration > top.duration ? script : top, null);
+                const script = scripts ? [ms(scripts.duration), scripts.sourceFunctionName || '', safeSource(scripts.sourceURL)] : null;
+                animationFrames.push([ms(item.startTime-started), ms(item.duration), ms(item.blockingDuration),
+                    item.renderStart > 0 ? ms(end-item.renderStart) : null,
+                    item.styleAndLayoutStart > 0 ? ms(end-item.styleAndLayoutStart) : null, script]);
+                animationFrames.sort((a,b) => b[1]-a[1]);
+                if (animationFrames.length > 8) animationFrames.pop();
+            }
+        }
+        function safeSource(value) {
+            if (!value) return '';
+            try {
+                const url = new URL(value, location.href);
+                return url.origin === location.origin ? url.pathname.split('/').pop() : '[外部脚本]';
+            } catch { return ''; }
+        }
+        const frameObserver = supported.includes('long-animation-frame')
+            ? new PerformanceObserver(list => collectFrames(list.getEntries())) : null;
+        frameObserver?.observe({type:'long-animation-frame'});
+        function collectRequests(entries) {
+            for (const item of entries) {
+                if (item.startTime < started || !['fetch','xmlhttprequest'].includes(item.initiatorType)) continue;
+                networkCount++;
+            }
+        }
+        const requestObserver = supported.includes('resource')
+            ? new PerformanceObserver(list => collectRequests(list.getEntries())) : null;
+        requestObserver?.observe({type:'resource'});
         function frame() {
             if (!allowed() || modal.style.display === 'none') return stop(false);
             const now = performance.now(), dt = now - previous;
@@ -78,6 +114,8 @@ export function attach(allowed, gear) {
             cancelAnimationFrame(raf);
             controller.abort();
             if (observer) { collect(observer.takeRecords()); observer.disconnect(); }
+            if (frameObserver) { collectFrames(frameObserver.takeRecords()); frameObserver.disconnect(); }
+            if (requestObserver) { collectRequests(requestObserver.takeRecords()); requestObserver.disconnect(); }
             restore.forEach(fn => fn());
             button.textContent = '性能诊断';
             if (!allowed()) { button.remove(); return; }
@@ -89,6 +127,10 @@ export function attach(allowed, gear) {
                 '以下为最慢 8 项 [开始时间, 持续时间]，单位 ms',
                 '帧间隔 ≥100 ms：' + gaps.length + ' 次 ' + slowest(gaps),
                 observer ? '主线程长任务 ≥50 ms：' + tasks.length + ' 次 ' + slowest(tasks) : '浏览器不支持主线程长任务监测',
+                frameObserver
+                    ? '浏览器长动画帧 ≥50 ms：' + longFrameCount + ' 次。最慢项 [开始, 总时长, 阻塞, 渲染阶段, 布局阶段起至帧尾, 最慢脚本 [时长, 函数, 文件]]：' + JSON.stringify(animationFrames)
+                    : '浏览器不支持长动画帧监测',
+                requestObserver ? '采样期间启动并完成的 Fetch/XHR：' + networkCount + ' 次' : '浏览器不支持资源计时',
                 '函数：调用次数 / 滚动附近次数 / 总耗时 / 最长耗时 (ms)',
                 ...Object.entries(stats).map(([k,v])=>k + ': ' + [v.calls,v.scrollCalls,ms(v.total),ms(v.max)].join(' / ')),
                 '脚本错误：' + (errors.join('\n') || '无')

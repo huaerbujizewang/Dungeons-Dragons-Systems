@@ -83,7 +83,10 @@
         .dossier-tab-btn { padding: 12px 25px; background: transparent; color: #666; border: none; cursor: pointer; font-weight: bold; font-size: 0.9em; transition: 0.2s; border-bottom: 3px solid transparent; }
         .dossier-tab-btn:hover { color: #fff; background: #222; }
         .dossier-tab-btn.active { color: #e74c3c; border-bottom-color: #e74c3c; background: #1a1a1a; }
-        .dossier-content { flex: 1; overflow-y: auto; padding: 25px 30px; position: relative; }
+        .dossier-content {
+            flex: 1; min-height: 0; overflow-y: auto; padding: 25px 30px; position: relative;
+            contain: paint; overscroll-behavior-y: contain;
+        }
         .dossier-pane { display: none; animation: fadeIn 0.3s; }
         .dossier-pane.active { display: block; }
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
@@ -369,6 +372,7 @@
     let canDiagnose = false;
     let allEnemies = [];
     let currentFaction = '全部';
+    let dossierView = null;
 
     const threatWeights = { '首领': 3, '精英': 2, '杂兵': 1 };
     const basicPaneTemplate = document.getElementById('dossier-pane-basic').innerHTML;
@@ -583,7 +587,7 @@
     // --- 5. 档案弹窗逻辑 ---
     function openEnemyDossier(enemyId) {
         if (canDiagnose) {
-            import('./dossier-diagnostics.js').then(m => m.attach(() => canDiagnose, SheetGear)).catch(console.error);
+            import('./dossier-diagnostics.js?v=frames2').then(m => m.attach(() => canDiagnose, SheetGear)).catch(console.error);
         }
         // 使用 == 解决字符串与数字匹配失败的Bug
         const enemy = allEnemies.find(e => e.id == enemyId);
@@ -592,13 +596,19 @@
         if (!enemy.stat_block || Object.keys(enemy.stat_block).length === 0) return alert('档案数据空白：DM 尚未录入该怪物的 JSON 面板。');
 
         const modal = document.getElementById('dossier-modal');
-        resetDossierUI(); 
+        const masked = isCombatMasked(enemy);
+        const reuse = dossierView?.enemy === enemy && dossierView.masked === masked;
+        if (!reuse) {
+            dossierView = { enemy, masked, combatReady: false };
+            document.getElementById('dossier-pane-basic').innerHTML = basicPaneTemplate;
+            document.getElementById('dossier-pane-combat').innerHTML = '';
+        }
+        resetDossierPortrait();
         
         modal.style.display = 'flex';
         switchDossierTab('basic');
         
         const data = enemy.stat_block;
-        const basic = data.basic_info || {};
         const isCoc = isCoc7thBlock(data);
 
         // 1. 头部与立绘处理
@@ -639,31 +649,20 @@
         document.getElementById('dossier-meta').innerText = data.meta || '未知实体';
         document.getElementById('dossier-stars').innerText = '⚠️'.repeat(threatWeights[enemy.threat_level] || 1);
 
-        // 2. Tab 1: 基础档案
-        if (isCoc) {
-            renderCoc7thBasicTab(enemy.name || data.name, data, enemy);
-        } else {
-            renderDndBasicTab(enemy.name || data.name, data, enemy);
+        if (!reuse) {
+            if (isCoc) {
+                renderCoc7thBasicTab(enemy.name || data.name, data, enemy);
+            } else {
+                renderDndBasicTab(enemy.name || data.name, data, enemy);
+            }
+            document.getElementById('resume-content').innerText = isCoc
+                ? getCoc7thResumeText(data)
+                : (data.resume || "【系统提示】\n未检索到该实体的详细侦查情报。");
         }
-
-        // 3. Tab 2: 战斗属性
-        if (isCombatMasked(enemy)) {
-            renderCombatIntelLocked();
-        } else {
-            renderCombatTab(data);
-        }
-
-        // 4. Tab 3: 情报
-        document.getElementById('resume-content').innerText = isCoc
-            ? getCoc7thResumeText(data)
-            : (data.resume || "【系统提示】\n未检索到该实体的详细侦查情报。");
     }
 
     function renderDndBasicTab(displayName, data, enemy) {
         const basic = data.basic_info || {};
-        const pane = document.getElementById('dossier-pane-basic');
-        if (pane.innerHTML !== basicPaneTemplate) pane.innerHTML = basicPaneTemplate;
-
         document.getElementById('info-name').innerText = displayName || '--';
         document.getElementById('info-race').innerText = data.meta || '--';
         document.getElementById('info-origin').innerText = basic.origin || enemy.faction || '未知区域';
@@ -714,23 +713,13 @@
         return data?.resume || data?.background?.appearance || "【系统提示】\n未检索到该实体的详细侦查情报。";
     }
 
-    function resetDossierUI() {
-        document.getElementById('dossier-pane-basic').innerHTML = basicPaneTemplate;
-        document.getElementById('dossier-pane-combat').innerHTML = combatPaneTemplate;
+    function resetDossierPortrait() {
         document.getElementById('dossier-stand-img').src = ''; 
         document.getElementById('dossier-stand-img').classList.remove('loaded');
         document.getElementById('dossier-bg-blur').style.backgroundImage = 'none';
         document.getElementById('stand-nav-left').style.display = 'none';
         document.getElementById('stand-nav-right').style.display = 'none';
         document.getElementById('stand-indicators').innerHTML = '';
-        ['combat-hp', 'combat-ac', 'combat-speed'].forEach(id => document.getElementById(id).innerText = '--');
-        ['combat-hp-note', 'combat-ac-note', 'combat-speed-note'].forEach(id => document.getElementById(id).innerText = '');
-        const statsGrid = document.getElementById('combat-stats-grid');
-        statsGrid.classList.remove('coc-ability-grid');
-        statsGrid.style.gridTemplateColumns = '';
-        statsGrid.innerHTML = '';
-        document.getElementById('combat-props').innerHTML = '';
-        document.getElementById('combat-abilities-list').innerHTML = '';
     }
 
     function renderCombatIntelLocked() {
@@ -781,35 +770,29 @@
         const grid = document.getElementById('combat-stats-grid');
         grid.classList.remove('coc-ability-grid');
         grid.style.gridTemplateColumns = '';
-        if (data.stats) {
-            statKeys.forEach(k => {
-                const s = data.stats[k] || { score: 10, mod: '+0' };
-                grid.innerHTML += `
-                    <div class="ability-box">
-                        <span class="ability-title">${k.toUpperCase()}</span>
-                        <span class="ability-mod">${s.mod}</span>
-                        <span class="ability-score">${SheetGear.stat(data, k, s.score)}</span>
-                    </div>`;
-            });
-        }
+        grid.innerHTML = data.stats ? statKeys.map(k => {
+            const s = data.stats[k] || { score: 10, mod: '+0' };
+            return `
+                <div class="ability-box">
+                    <span class="ability-title">${k.toUpperCase()}</span>
+                    <span class="ability-mod">${escapeHTML(s.mod)}</span>
+                    <span class="ability-score">${SheetGear.stat(data, k, s.score)}</span>
+                </div>`;
+        }).join('') : '';
 
         // Props (豁免/技能/感官)
         const propsDiv = document.getElementById('combat-props');
-        if (data.props) {
-            data.props.forEach(p => {
-                propsDiv.innerHTML += `
-                    <div class="props-row">
-                        <div class="props-key">${p.label}</div>
-                        <div class="props-val">${SheetGear.stat(data, p.label, p.value)}</div>
-                    </div>`;
-            });
-        }
+        const props = Array.isArray(data.props) ? data.props : [];
+        propsDiv.innerHTML = props.map(p => `
+            <div class="props-row">
+                <div class="props-key">${escapeHTML(p.label)}</div>
+                <div class="props-val">${SheetGear.stat(data, p.label, p.value)}</div>
+            </div>`).join('') + SheetGear.row(data, true);
 
         // 能力/动作
         const listDiv = document.getElementById('combat-abilities-list');
         let abilitiesHtml = '';
         SheetGear.combatStats(data);
-        propsDiv.insertAdjacentHTML('beforeend', SheetGear.row(data, true));
         const renderSection = (title, list, typeClass) => {
             const section = ({ action:'actions', bonus:'bonus_actions', reaction:'reactions', legendary:'legendary_actions' })[typeClass] || 'traits';
             if (!list || list.length === 0) return;
@@ -964,12 +947,25 @@
     }
 
     function switchDossierTab(tabName) {
+        const pane = document.getElementById(`dossier-pane-${tabName}`);
+        if (tabName === 'combat' && dossierView) {
+            const masked = isCombatMasked(dossierView.enemy);
+            if (!dossierView.combatReady || masked !== dossierView.masked) {
+                if (masked) renderCombatIntelLocked();
+                else {
+                    pane.innerHTML = combatPaneTemplate;
+                    renderCombatTab(dossierView.enemy.stat_block);
+                }
+                dossierView.masked = masked;
+                dossierView.combatReady = true;
+            }
+        }
+        const changed = !pane.classList.contains('active');
         document.querySelectorAll('.dossier-tab-btn').forEach(btn => {
-            btn.classList.remove('active');
-            if (btn.getAttribute('onclick').includes(tabName)) btn.classList.add('active');
+            btn.classList.toggle('active', btn.getAttribute('onclick').includes(`('${tabName}')`));
         });
-        document.querySelectorAll('.dossier-pane').forEach(pane => pane.classList.remove('active'));
-        document.getElementById(`dossier-pane-${tabName}`).classList.add('active');
+        document.querySelectorAll('.dossier-pane').forEach(tab => tab.classList.toggle('active', tab === pane));
+        if (changed) pane.parentElement.scrollTop = 0;
     }
 
     function closeModal(id) { 
