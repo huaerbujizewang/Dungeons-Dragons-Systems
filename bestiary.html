@@ -580,6 +580,9 @@
 
     // --- 5. 档案弹窗逻辑 ---
     function openEnemyDossier(enemyId) {
+        if (ADMIN_ROLES.includes(currentUserRole)) {
+            import('./dossier-diagnostics.js').then(m => m.attach(() => ADMIN_ROLES.includes(currentUserRole), SheetGear)).catch(console.error);
+        }
         // 使用 == 解决字符串与数字匹配失败的Bug
         const enemy = allEnemies.find(e => e.id == enemyId);
         

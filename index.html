@@ -12739,6 +12739,9 @@ async function getRobustIP() {
     // 1. 打开档案弹窗
     async function openDossierModal(empId) {
     const modal = document.getElementById('dossier-modal');
+    if (isCurrentAdmin()) {
+        import('./dossier-diagnostics.js').then(m => m.attach(isCurrentAdmin, SheetGear)).catch(console.error);
+    }
     
     // --- 在请求数据前，先清空/重置所有 UI 元素 ---
     resetDossierUI(); 
