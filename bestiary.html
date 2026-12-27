@@ -366,6 +366,7 @@
     let currentStandIndex = 0;
     let currentUserEmail = null;
     let currentUserRole = 'player';
+    let canDiagnose = false;
     let allEnemies = [];
     let currentFaction = '全部';
 
@@ -386,11 +387,12 @@
         const uid = urlParams.get('uid');
         
         let targetEmail = session.user.email; 
-        const { data: selfProfile } = await supabaseClient
-            .from('profiles')
-            .select('role_level')
-            .eq('id', session.user.id)
-            .maybeSingle();
+        // Diagnostics use the signed-in administrator, never the player being viewed.
+        const [{ data: selfProfile }, { data: admin }] = await Promise.all([
+            supabaseClient.from('profiles').select('role_level').eq('id', session.user.id).maybeSingle(),
+            supabaseClient.from('admin_users').select('role_level').eq('id', session.user.id).maybeSingle()
+        ]);
+        canDiagnose = ADMIN_ROLES.includes(admin?.role_level);
         currentUserRole = selfProfile?.role_level || 'player';
         
         if (uid && uid !== 'undefined' && uid !== 'null') {
@@ -580,8 +582,8 @@
 
     // --- 5. 档案弹窗逻辑 ---
     function openEnemyDossier(enemyId) {
-        if (ADMIN_ROLES.includes(currentUserRole)) {
-            import('./dossier-diagnostics.js').then(m => m.attach(() => ADMIN_ROLES.includes(currentUserRole), SheetGear)).catch(console.error);
+        if (canDiagnose) {
+            import('./dossier-diagnostics.js').then(m => m.attach(() => canDiagnose, SheetGear)).catch(console.error);
         }
         // 使用 == 解决字符串与数字匹配失败的Bug
         const enemy = allEnemies.find(e => e.id == enemyId);
