@@ -802,15 +802,16 @@
 
         // 能力/动作
         const listDiv = document.getElementById('combat-abilities-list');
+        let abilitiesHtml = '';
         SheetGear.combatStats(data);
         propsDiv.insertAdjacentHTML('beforeend', SheetGear.row(data, true));
         const renderSection = (title, list, typeClass) => {
             const section = ({ action:'actions', bonus:'bonus_actions', reaction:'reactions', legendary:'legendary_actions' })[typeClass] || 'traits';
             if (!list || list.length === 0) return;
-            listDiv.innerHTML += `<div class="combat-section-title ${typeClass}">${title}</div>`;
+            abilitiesHtml += `<div class="combat-section-title ${typeClass}">${title}</div>`;
             list.forEach(item => {
                 const desc = SheetGear.description(item.desc);
-                listDiv.innerHTML += `
+                abilitiesHtml += `
                     <div class="trait-card ${typeClass}">
                         <div class="trait-title">${SheetGear.ability(data, section, item.name)}</div>
                         <div class="trait-desc">${desc}</div>
@@ -826,7 +827,7 @@
 
         // 施法
         if (data.spells && data.spells.list && data.spells.list.length > 0) {
-            listDiv.innerHTML += `<div class="combat-section-title" style="border-left-color:#3498db; color:#3498db;">施法 / SPELLS</div>`;
+            abilitiesHtml += `<div class="combat-section-title" style="border-left-color:#3498db; color:#3498db;">施法 / SPELLS</div>`;
             let spellHtml = `<div class="trait-card" style="border-left-color:#3498db;">
                 <div class="trait-desc" style="margin-bottom:10px; font-style:italic; color:#aaa;">${data.spells.header || ''}</div>`;
             data.spells.list.forEach(s => {
@@ -837,8 +838,9 @@
                     </div>`;
             });
             spellHtml += '</div>';
-            listDiv.innerHTML += spellHtml;
+            abilitiesHtml += spellHtml;
         }
+        listDiv.innerHTML = abilitiesHtml;
     }
 
     function renderCoc7thCombatTab(data) {
@@ -1070,15 +1072,14 @@ function stopEldritchGlitch() {
         // 淡出
         imgEl.style.opacity = 0;
         
-        // 延迟换图并淡入
-        setTimeout(() => {
-            const targetUrl = currentStandUrls[currentStandIndex];
-            imgEl.src = targetUrl;
-            blurBg.style.backgroundImage = `url('${targetUrl}')`;
-            
-            imgEl.onload = () => { imgEl.style.opacity = 1; };
-            if (imgEl.complete) imgEl.style.opacity = 1;
-        }, 150);
+
+
+        const targetUrl = currentStandUrls[currentStandIndex];
+        imgEl.src = targetUrl;
+        blurBg.style.backgroundImage = `url('${targetUrl}')`;
+        
+        imgEl.onload = () => { imgEl.style.opacity = 1; };
+        if (imgEl.complete) imgEl.style.opacity = 1;
 
         // 刷新按钮与圆点
         if (currentStandUrls.length > 1) {

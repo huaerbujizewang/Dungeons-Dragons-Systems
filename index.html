@@ -12892,17 +12892,12 @@ async function getRobustIP() {
     // 1. 制造淡出效果
     imgEl.style.opacity = 0;
     
-    // 2. 延迟 150ms 后更换图片并淡入
-    setTimeout(() => {
-        const targetUrl = currentStandUrls[currentStandIndex];
-        imgEl.src = targetUrl;
-        blurBg.style.backgroundImage = `url('${targetUrl}')`;
-        
-        imgEl.onload = () => { imgEl.style.opacity = 1; };
-        
-        // 如果是从缓存读取可能不触发 onload，加个保险
-        if (imgEl.complete) imgEl.style.opacity = 1;
-    }, 150);
+
+    const targetUrl = currentStandUrls[currentStandIndex];
+    imgEl.onload = () => { imgEl.style.opacity = 1; };
+    imgEl.src = targetUrl;
+    blurBg.style.backgroundImage = `url('${targetUrl}')`;
+    if (imgEl.complete) imgEl.style.opacity = 1;
 
     // 3. 更新按钮和指示器
     if (currentStandUrls.length > 1) {
@@ -13073,9 +13068,9 @@ function goToStandImg(index) {
 
         // --- E. 能力详情 (特性/动作/法术) ---
         const listDiv = document.getElementById('combat-abilities-list');
-        listDiv.innerHTML = '';
 
         // 内部辅助函数：渲染带标题的板块
+        let abilitiesHtml = '';
         SheetGear.combatStats(data);
         propsDiv.insertAdjacentHTML('beforeend', SheetGear.row(data, true));
         const renderSection = (title, list, typeClass) => {
@@ -13083,14 +13078,13 @@ function goToStandImg(index) {
             if (!list || list.length === 0) return;
 
             // 1. 渲染分类标题
-            listDiv.innerHTML += `<div class="combat-section-title ${typeClass}">${title}</div>`;
+            abilitiesHtml += `<div class="combat-section-title ${typeClass}">${title}</div>`;
 
             // 2. 渲染卡片
             list.forEach(item => {
                 const desc = SheetGear.description(item.desc);
-                desc = desc.replace(/^([^。]+。)/gm, '<b>$1</b>');
 
-                listDiv.innerHTML += `
+                abilitiesHtml += `
                     <div class="trait-card ${typeClass}">
                         <div class="trait-title">${SheetGear.ability(data, section, item.name)}</div>
                         <div class="trait-desc">${desc}</div>
@@ -13113,7 +13107,7 @@ function goToStandImg(index) {
         // --- F. 施法列表 (Spells) ---
         if (data.spells && data.spells.list && data.spells.list.length > 0) {
             // 施法标题
-            listDiv.innerHTML += `<div class="combat-section-title" style="border-left-color:#3498db; color:#3498db;">施法 / SPELLS</div>`;
+            abilitiesHtml += `<div class="combat-section-title" style="border-left-color:#3498db; color:#3498db;">施法 / SPELLS</div>`;
 
             // 施法总览卡片
             let spellHtml = `<div class="trait-card" style="border-left-color:#3498db;">
@@ -13128,8 +13122,9 @@ function goToStandImg(index) {
                     </div>`;
             });
             spellHtml += '</div>';
-            listDiv.innerHTML += spellHtml;
+            abilitiesHtml += spellHtml;
         }
+        listDiv.innerHTML = abilitiesHtml;
     }
 
     function renderCoc7thCombatTab(data) {
